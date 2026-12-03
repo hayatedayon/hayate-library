@@ -1,0 +1,22 @@
+# Cargo が作るもの。コンパイルしたファイルと実行ファイルが入る
+/target/
+node_modules/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+
+# 動作確認 (scripts/agent/) のデータ・ログ・スクリーンショット
+.agent-run/
+
+# scripts/tools/install.js が入れる検査と SBOM の道具
+.tools/
+
+# npm run sbom が作る SBOM (リリースの成果物に添えるもの)
+/sbom/
+*.tsuzuri/
+
+# Python のキャッシュ (scripts/landing/build.py を動かすとできる)
+__pycache__/
+*.py[cod]

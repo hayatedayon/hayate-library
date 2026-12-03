@@ -1,0 +1,161 @@
+{
+  "_comment": "検査と SBOM の道具の版と、公式のリリースの実行ファイルの SHA-256。betterleaks と actionlint はリリースの checksums.txt と、cargo-cyclonedx はリリースの .sha256 と、そのほかは GitHub がリリースの資産に付ける digest と照合済み。上げるときは版・資産の名前・SHA-256 を一緒に直す。CI は scripts/tools/install.js でこれを読む。",
+  "betterleaks": {
+    "repo": "betterleaks/betterleaks",
+    "tag": "v1.10.0",
+    "version": "1.10.0",
+    "assets": {
+      "linux-x64": {
+        "name": "betterleaks_1.10.0_linux_x64.tar.gz",
+        "sha256": "9d9ad503cd5d80d18a939352266c3fcca52f10da9b83cd5cfe646989b13940fe",
+        "member": "betterleaks"
+      },
+      "darwin-arm64": {
+        "name": "betterleaks_1.10.0_darwin_arm64.tar.gz",
+        "sha256": "91eaea97709d3308c7712574a56260539c65fbd0672711537aa68d566ea630b3",
+        "member": "betterleaks"
+      },
+      "darwin-x64": {
+        "name": "betterleaks_1.10.0_darwin_x64.tar.gz",
+        "sha256": "71b3f30602856e622008c248b1b47b2ba15b227f4a033e8bfdfa05a21ec7d531",
+        "member": "betterleaks"
+      },
+      "win32-x64": {
+        "name": "betterleaks_1.10.0_windows_x64.zip",
+        "sha256": "bafd52abcb440c2a06ea36d5e1fff217315db0aac517e60d74e64b2bb9f18468",
+        "member": "betterleaks.exe"
+      }
+    }
+  },
+  "actionlint": {
+    "repo": "rhysd/actionlint",
+    "tag": "v1.7.12",
+    "version": "1.7.12",
+    "assets": {
+      "linux-x64": {
+        "name": "actionlint_1.7.12_linux_amd64.tar.gz",
+        "sha256": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+        "member": "actionlint"
+      },
+      "darwin-arm64": {
+        "name": "actionlint_1.7.12_darwin_arm64.tar.gz",
+        "sha256": "aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f",
+        "member": "actionlint"
+      },
+      "darwin-x64": {
+        "name": "actionlint_1.7.12_darwin_amd64.tar.gz",
+        "sha256": "5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644",
+        "member": "actionlint"
+      },
+      "win32-x64": {
+        "name": "actionlint_1.7.12_windows_amd64.zip",
+        "sha256": "6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9",
+        "member": "actionlint.exe"
+      }
+    }
+  },
+  "zizmor": {
+    "repo": "zizmorcore/zizmor",
+    "tag": "v1.32.0",
+    "version": "1.32.0",
+    "assets": {
+      "linux-x64": {
+        "name": "zizmor-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b",
+        "member": "zizmor"
+      },
+      "darwin-arm64": {
+        "name": "zizmor-aarch64-apple-darwin.tar.gz",
+        "sha256": "6efed18c4539a663fd3c851a2be9533fd8456c4e646d9416206da059154a0d3c",
+        "member": "zizmor"
+      },
+      "darwin-x64": {
+        "name": "zizmor-x86_64-apple-darwin.tar.gz",
+        "sha256": "6983143c719ada6845a69cc4dd2bacc215f971662fecd8bbd2678388e5ce5969",
+        "member": "zizmor"
+      },
+      "win32-x64": {
+        "name": "zizmor-x86_64-pc-windows-msvc.zip",
+        "sha256": "d284a16e09d9df4ce2c000357e7b59bd531be093bea5718a1ce225b449b59d49",
+        "member": "zizmor.exe"
+      }
+    }
+  },
+  "shellcheck": {
+    "repo": "koalaman/shellcheck",
+    "tag": "v0.11.0",
+    "version": "0.11.0",
+    "assets": {
+      "linux-x64": {
+        "name": "shellcheck-v0.11.0.linux.x86_64.tar.xz",
+        "sha256": "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198",
+        "member": "shellcheck-v0.11.0/shellcheck"
+      },
+      "darwin-arm64": {
+        "name": "shellcheck-v0.11.0.darwin.aarch64.tar.xz",
+        "sha256": "56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79",
+        "member": "shellcheck-v0.11.0/shellcheck"
+      },
+      "darwin-x64": {
+        "name": "shellcheck-v0.11.0.darwin.x86_64.tar.xz",
+        "sha256": "3c89db4edcab7cf1c27bff178882e0f6f27f7afdf54e859fa041fca10febe4c6",
+        "member": "shellcheck-v0.11.0/shellcheck"
+      },
+      "win32-x64": {
+        "name": "shellcheck-v0.11.0.zip",
+        "sha256": "8a4e35ab0b331c85d73567b12f2a444df187f483e5079ceffa6bda1faa2e740e",
+        "member": "shellcheck.exe"
+      }
+    }
+  },
+  "cyclonedx": {
+    "repo": "CycloneDX/cyclonedx-cli",
+    "tag": "v0.33.1",
+    "version": "0.33.1",
+    "assets": {
+      "linux-x64": {
+        "name": "cyclonedx-linux-x64",
+        "sha256": "bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746"
+      },
+      "darwin-arm64": {
+        "name": "cyclonedx-osx-arm64",
+        "sha256": "750c148780154833f6401f9067d08c5a4c31567b6ee3c26c062c3a95c62d741c"
+      },
+      "darwin-x64": {
+        "name": "cyclonedx-osx-x64",
+        "sha256": "0ea92306fc7d7c30ed112a7463781a200585a3bf1cdaf77229181c5aabd1d4b6"
+      },
+      "win32-x64": {
+        "name": "cyclonedx-win-x64.exe",
+        "sha256": "9b360974c41a5d612eb026fb5e3bb1fa28e08865f7a4f915665b8bc94bd3bc31"
+      }
+    }
+  },
+  "cargo-cyclonedx": {
+    "repo": "CycloneDX/cyclonedx-rust-cargo",
+    "tag": "cargo-cyclonedx-0.5.10",
+    "version": "0.5.10",
+    "assets": {
+      "linux-x64": {
+        "name": "cargo-cyclonedx-x86_64-unknown-linux-gnu.tar.xz",
+        "sha256": "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f",
+        "member": "cargo-cyclonedx-x86_64-unknown-linux-gnu/cargo-cyclonedx"
+      },
+      "darwin-arm64": {
+        "name": "cargo-cyclonedx-aarch64-apple-darwin.tar.xz",
+        "sha256": "4c39e13494d51c9d7f63e2923e7afdb5648a7a806a9ed7684dbe3786d2e2d1da",
+        "member": "cargo-cyclonedx-aarch64-apple-darwin/cargo-cyclonedx"
+      },
+      "darwin-x64": {
+        "name": "cargo-cyclonedx-x86_64-apple-darwin.tar.xz",
+        "sha256": "5f14c5123796e278a7a655686162ef7158421836658540270bddfc481e51641c",
+        "member": "cargo-cyclonedx-x86_64-apple-darwin/cargo-cyclonedx"
+      },
+      "win32-x64": {
+        "name": "cargo-cyclonedx-x86_64-pc-windows-msvc.zip",
+        "sha256": "b0cdf58875a4b3c83e13fbea19eb6a85d63498aeab90f50456179173c370b3ce",
+        "member": "cargo-cyclonedx.exe"
+      }
+    }
+  }
+}

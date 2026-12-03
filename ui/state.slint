@@ -1,0 +1,569 @@
+// 画面と Rust (src/ui/) のあいだで受け渡す値と操作。
+//
+// 画面は値を表示して、操作を callback で Rust に知らせるだけ。一覧の読み込み・表紙の
+// 読み込み・本を開くといった処理は、すべて Rust 側 (src/ui/) が持つ。
+//
+// 書籍のメタデータ (題名・著者・説明文など) は誰でも作れる metadata.opf 由来の信頼できない
+// 値だが、ここでは Text に文字として出すだけなので、HTML やマークアップとして解釈されることは無い。
+
+export enum ViewMode { large, medium, small, list }
+
+/// 操作の結果の知らせ。文言は Messages.status (messages.slint) が code から作る
+export enum StatusKind { none, busy, ok, error }
+
+export struct Status {
+    kind: StatusKind,
+    /// errors.* のコード (src/error.rs の UserError) か、知らせのコード (messages.slint)
+    code: string,
+    /// 文言に埋め込む値 (判定したファイルの種類など)
+    detail: string,
+}
+
+/// 一覧の 1 件。本 1 冊か、シリーズでまとめたもの
+export struct Card {
+    /// 読み込んだ一覧の中での番号
+    index: int,
+    /// 本の ID。シリーズなら、表紙に使う代表の巻
+    id: int,
+    title: string,
+    authors: string,
+    /// リストに出すシリーズと巻数 ("風の旅人 #2")
+    series-label: string,
+    /// "epub" / "cbz" / "txt"
+    format: string,
+    has-cover: bool,
+    cover: image,
+    /// 0: Hayate Reader の記録なし、1: 読みかけ、2: 読了
+    reading: int,
+    percent: int,
+    is-series: bool,
+    series-name: string,
+    /// シリーズの冊数
+    count: int,
+    /// 表紙の無い本に作る表紙の色。題名から決まる (src/ui/list/model.rs の tint_for)
+    tint: color,
+}
+
+/// 一覧の上の「続きを読む」の 1 冊 (読みかけの本)
+export struct ShelfItem {
+    id: int,
+    title: string,
+    authors: string,
+    percent: int,
+    has-cover: bool,
+    cover: image,
+    tint: color,
+}
+
+/// 一覧の 1 行ぶんのカード。表紙を並べる見せ方では 1 行に何枚も並ぶ
+export struct CardRow {
+    cards: [Card],
+}
+
+/// 絞り込みの候補 1 つ
+export struct Choice {
+    name: string,
+    count: int,
+    selected: bool,
+}
+
+/// 登録したライブラリ 1 つ
+export struct LibraryEntry {
+    id: string,
+    path: string,
+    /// 利用者が付けた名前。空なら付けていない
+    name: string,
+    /// 名前を付けていないときに出す名前 (フォルダの名前。src/ui/list/libraries.rs の library_short_names)
+    default-name: string,
+    /// フォルダが今あるか (NAS をつないでいないときは false)
+    exists: bool,
+    current: bool,
+}
+
+/// Hayate Reader で付けたしおり・メモ・マーカー 1 つ
+export struct Mark {
+    id: string,
+    highlight: bool,
+    /// マーカーの色 (yellow / green / blue / pink)。ほかは色を付けない
+    color: string,
+    /// 見出し。無ければ空 (ページ番号か「しおり」「マーカー」にする)
+    label: string,
+    page: int,
+    percent: int,
+    excerpt: string,
+    note: string,
+    /// 付けた日 (YYYY-MM-DD)。分からなければ空
+    date: string,
+}
+
+/// 本をまたいだ検索で当たった、しおり・メモ・マーカー 1 件
+export struct MarkHit {
+    /// 本の ID
+    book-id: int,
+    /// Reader に「この位置で開く」と頼むときの名前
+    mark-id: string,
+    title: string,
+    authors: string,
+    /// 0: しおり、1: メモ (しおりにメモがあるもの)、2: マーカー
+    kind: int,
+    /// マーカーの色 (yellow / green / blue / pink)。ほかは色を付けない
+    color: string,
+    /// しおりの見出し・マーカーのある章の名前。無ければ空
+    label: string,
+    /// ページの書き出し・マーカーを引いた文字列 (一致したところの前後)
+    passage: string,
+    note: string,
+    /// `passage`・`note`・`label` を、検索語に一致したところで分けた欠片 (いつも 17 個。
+    /// 一致しない・一致する・一致しない … の順で、使わない後ろは空。つなげると元の文字列)。
+    /// 一致が無いものは、先頭の欠片だけが文字列
+    passage-parts: [string],
+    note-parts: [string],
+    label-parts: [string],
+    /// 付けた日時 (表示用)。分からなければ空
+    date: string,
+    page: int,
+    percent: int,
+}
+
+/// 詳細に出す本
+export struct BookInfo {
+    id: int,
+    title: string,
+    authors: string,
+    publisher: string,
+    series: string,
+    series-index: string,
+    published-date: string,
+    format: string,
+    reading: int,
+    percent: int,
+    has-cover: bool,
+    cover: image,
+    /// 手で付けた読書状態。0: 自動、1: 未読、2: 読みかけ、3: 読了
+    mark: int,
+    tags: [string],
+    /// 説明文。HTML から文字だけを取り出したもの (src/ui/html_text.rs)
+    description: string,
+    has-next: bool,
+    next-title: string,
+}
+
+/// スキャンの進み具合の 1 行
+export struct ScanLine {
+    shown: bool,
+    /// 0: 始めている、1: 進行中、2: 終わった、3: 失敗した
+    phase: int,
+    scanned: int,
+    total: int,
+    updated: int,
+    removed: int,
+    errors: int,
+    error: Status,
+}
+
+/// ライセンスの条文のひとかたまり。数百 KB を 1 つの Text にすると重いので、分けて ListView に並べる
+export struct LicenseChunk {
+    /// 0: このアプリ、1: アプリに含まれるソフトウェア、2: AppImage に同梱したライブラリ
+    section: int,
+    /// 節の最初のかたまりなら、見出しを付ける
+    first: bool,
+    text: string,
+}
+
+// ==================================================
+// 一覧
+// ==================================================
+export global Library {
+    in property <[CardRow]> rows;
+    in property <int> item-count;
+    in-out property <ViewMode> view: ViewMode.medium;
+    /// キーボードで選んでいるカードの番号 (読み込んだ一覧の中での番号)。無ければ -1
+    in-out property <int> selected-index: -1;
+    /// 一覧のスクロール位置 (0 か負の値)。Rust が戻す (シリーズから戻ったとき・キーボードで移ったとき)
+    in-out property <length> content-y;
+    /// 一覧の見えている高さ。grid.slint が入れる
+    in-out property <length> visible-height;
+
+    // 一覧の並べ方。行の高さをそろえておくと、見えている行が位置から計算だけで分かる
+    // (ListView が見えている行のカードだけを作り、Rust は見えている行の表紙だけを読む)
+    /// 一覧の幅。grid.slint が入れる
+    in-out property <length> list-width: 800px;
+    /// 狭いウィンドウ。余白と最小のカード幅を小さくする (幅 600px 以下)
+    out property <bool> narrow: list-width <= 600px;
+    /// ヘッダー・統計・シリーズの見出しの左右の余白
+    out property <length> side: narrow ? 16px : 24px;
+    out property <length> pad: !narrow ? 24px : view == ViewMode.list ? 12px : 16px;
+    out property <length> gap: view == ViewMode.large ? 24px : view == ViewMode.medium ? (narrow ? 12px : 20px) : view == ViewMode.small ? 12px : 6px;
+    out property <length> min-card: view == ViewMode.large ? (narrow ? 160px : 220px)
+        : view == ViewMode.medium ? (narrow ? 120px : 160px)
+        : (narrow ? 90px : 110px);
+    out property <int> columns: view == ViewMode.list ? 1 : max(1, floor((list-width - 2 * pad + gap) / (min-card + gap)));
+    // カードと表紙の枠は、画面の画素の整数倍にそろえる。表紙はこの大きさちょうどで展開して
+    // 1 画素ずつ描く (src/ui/images.rs)。端数があると、描くときに拡大縮小されてにじむ
+    out property <length> card-width: snap(view == ViewMode.list ? list-width - 2 * pad : (list-width - 2 * pad - (columns - 1) * gap) / columns);
+    /// 表紙の下の題名と著者の高さ。題名と著者（小の表示では出さない）に 2 行ぶんずつをとる
+    /// (どちらも 2 行ぶんの高さを、フォントの実際の行の高さでとる。card.slint)
+    out property <length> info-height: view == ViewMode.large ? 99px : view == ViewMode.medium ? 95px : 50px;
+    /// 表紙の枠。カードの枠 (1px) の内側
+    out property <length> cover-width: view == ViewMode.list ? 48px : snap(card-width - 2px);
+    out property <length> cover-height: snap(cover-width * 1.5);
+    out property <length> card-height: view == ViewMode.list ? cover-height + 2px : cover-height + info-height + 2px;
+    out property <length> row-height: card-height + gap;
+
+    /// 画面の拡大率。Rust が入れる (global では拡大率が分からないため)
+    in property <float> scale-factor: 1;
+
+    /// 画面の画素の整数倍に切り下げる
+    pure function snap(length: length) -> length {
+        return floor(length / 1px * scale-factor) / scale-factor * 1px;
+    }
+
+    in-out property <int> sort-index;
+    /// 表示 (0: 表紙 (大)、1: 表紙 (中)、2: 表紙 (小)、3: リスト)
+    in property <int> view-index: 1;
+    in property <bool> group-series;
+    in property <[LibraryEntry]> libraries;
+    /// ヘッダーのライブラリの切り替えに出す短い名前 (フォルダの名前。src/ui/list/libraries.rs の
+    /// library_short_names)
+    in property <[string]> library-names;
+    /// 切り替えの一覧で名前の下に出す場所 (パス)
+    in property <[string]> library-paths;
+    /// 今つながっていない (フォルダが見つからない) ライブラリ
+    in property <[bool]> library-missing;
+    /// 今見ているライブラリの、上の一覧の中の番号
+    in property <int> library-index;
+
+    // ヘッダーの統計
+    in property <bool> stats-loaded;
+    in property <int> total-books;
+    in property <int> total-authors;
+    in property <int> total-series;
+    in property <Status> stats-error;
+
+    // スキャン
+    in property <bool> scanning;
+    in property <ScanLine> scan-line;
+
+    // シリーズを開いているとき
+    in property <bool> series-open;
+    in property <string> series-name;
+    in property <int> series-total;
+    in property <string> continue-title;
+
+    /// 本が無いときの案内。0: 出さない、1: 本がまだ無い、2: ライブラリのフォルダが無い、
+    /// 3: 検索や絞り込みに合う本が無い
+    in property <int> empty;
+    /// 検索している言葉 (入力が止まって引いたもの)
+    in property <string> query;
+    /// 検索か絞り込みで一覧を狭めているか
+    in property <bool> narrowed;
+    /// 今の一覧に合う本 (シリーズでまとめたときは、まとまり) の数
+    in property <int> result-count;
+    /// 一覧の上の「続きを読む」(読みかけの本。最近読んだ順)
+    in property <[ShelfItem]> shelf;
+    /// 「続きを読む」の本を直接開いたときの知らせ (開いている・開いた・開けなかった)。
+    /// 統計の行に、しばらく出す
+    in property <Status> open-status;
+    in property <string> missing-path;
+
+    // 絞り込み
+    in property <bool> filters-open;
+    in property <int> filter-count;
+    /// 0: すべて、1: 未読、2: 読みかけ、3: 読了
+    in property <int> status-filter;
+    in property <bool> favorite-filter;
+    in property <int> min-rating-filter;
+    in property <int> collection-filter-index;
+    in property <[string]> collection-filter-names;
+    in property <[Choice]> tags;
+    /// 著者と出版社の選択肢。先頭は「すべての著者」「すべての出版社」(Messages から Rust が作る)
+    in property <[string]> author-names;
+    in property <[string]> publisher-names;
+    in property <int> author-index;
+    in property <int> publisher-index;
+
+    /// 検索の対象。0: 本、1: しおり・メモ・マーカー (本をまたいで探す。MarkSearch)
+    in property <int> search-target: 0;
+    callback search-edited(string);
+    callback search-target-selected(int);
+    callback sort-selected(int);
+    callback view-selected(int);
+    callback library-selected(int);
+    callback toggle-group-series();
+    callback toggle-filters();
+    callback status-filter-selected(int);
+    callback favorite-filter-toggled();
+    callback rating-filter-selected(int);
+    callback collection-filter-selected(int);
+    callback author-selected(int);
+    callback publisher-selected(int);
+    callback tag-toggled(string);
+    callback clear-filters();
+    callback scan();
+    /// スキャンの知らせの × を押した
+    callback dismiss-scan-line();
+    callback open-settings();
+    /// カードを押した (番号)
+    callback card-activated(int);
+    callback back-from-series();
+    callback continue-series();
+    /// 「続きを読む」の本を押した (本の ID)。詳細を開かずに、前回の位置から本を開く
+    callback shelf-activated(int);
+    /// 「続きを読む」の本の「詳細」を押した (本の ID)。詳細を開く
+    callback shelf-details(int);
+    /// 見えている行 (最初と最後) が変わった
+    callback visible-rows-changed(int, int);
+    /// 1 行の枚数かカードの幅が変わった
+    callback layout-changed();
+    /// 矢印キーなどでカードを移る。"left" / "right" / "up" / "down" / "home" / "end"。
+    /// 移ったら true。一覧の上の端から "up" で出たときは false を返し、検索欄に戻る
+    callback navigate(string) -> bool;
+}
+
+// ==================================================
+// しおり・メモ・マーカーの検索
+// ==================================================
+export global MarkSearch {
+    /// 検索している言葉 (入力が止まって引いたもの)。空なら案内を出す
+    in property <string> query;
+    /// 引き終えたか。届くまでは前の結果のまま
+    in property <bool> loaded;
+    in property <[MarkHit]> hits;
+    /// 当たった件数 (hits は多くても 200 件)
+    in property <int> total;
+    /// 検索語が空のとき、本棚の本に付いたものの件数
+    in property <int> indexed;
+    in property <Status> error;
+    /// Hayate Reader が見つかるか。無ければ「ここから読む」を出さない
+    in property <bool> reader-available;
+
+    /// 「ここから読む」。結果の番号
+    callback read(int);
+    /// 本の詳細を開く。結果の番号
+    callback details(int);
+}
+
+// ==================================================
+// 本の詳細
+// ==================================================
+export struct CollectionChoice {
+    id: string,
+    name: string,
+    label: string,
+    member: bool,
+}
+
+export global Organization {
+    in property <bool> busy;
+    in property <[CollectionChoice]> catalog;
+    in property <[string]> names;
+    out property <[string]> rating-choices: [
+        @tr("No rating"), "★", "★★", "★★★", "★★★★", "★★★★★",
+    ];
+    out property <[string]> rating-filters: [
+        @tr("Any rating"), @tr("1 star and up"), @tr("{0} stars and up", 2),
+        @tr("{0} stars and up", 3), @tr("{0} stars and up", 4), @tr("{0} stars and up", 5),
+    ];
+}
+
+export global Detail {
+    in property <bool> favorite;
+    in property <int> rating;
+    in property <[CollectionChoice]> collection-choices;
+    in property <[string]> collection-names;
+    in property <[string]> joined;
+    in property <int> collection-created;
+    in property <Status> organization-status;
+    callback toggle-favorite();
+    callback rate(int);
+    callback change-membership(string, bool);
+    callback create-collection(string);
+    in property <bool> open;
+    /// 読み込んだ詳細 (説明文・手で付けた読書状態・次の巻・しおり) が届いたか。届くまでは、
+    /// 一覧に並べた本の情報だけで出している
+    in property <bool> loaded;
+    in property <BookInfo> book;
+    /// Hayate Reader が見つかったか
+    in property <bool> reader-available;
+    in property <[Mark]> marks;
+    in property <Status> status;
+    /// 本を開いている間はボタンを押せない
+    in property <bool> opening;
+    in property <bool> marking;
+    in property <bool> cover-viewer-open;
+    in property <image> full-cover;
+    /// 開き直すたびに増える。詳細の先頭までスクロールを戻すため
+    in property <int> generation;
+
+    callback close();
+    callback read();
+    callback open-other();
+    /// 本のファイルのある場所をファイルマネージャで開く
+    callback reveal();
+    callback mark-selected(int);
+    callback next-volume();
+    callback open-mark(string);
+    callback open-cover();
+    callback close-cover();
+
+    /// この本を読んだ時間の合計 (秒)。Hayate Reader の記録 (この端末とほかの端末)。0 なら記録が無い
+    in property <int> read-seconds;
+    /// 読み終えた日。新しい日から、多くても数件 (日付の書き方は YYYY-MM-DD)
+    in property <[string]> finish-days;
+    /// 読み終えた回の数 (finish-days に載せきれない分も含む)
+    in property <int> finish-count;
+}
+
+// ==================================================
+// 読書の記録 (統計)
+// ==================================================
+/// 年・月ごとの合計
+export struct StatPeriod {
+    /// 年、または月 (1〜12)
+    key: int,
+    /// 読み終えた冊数
+    finished: int,
+    /// 読んだ時間 (秒)
+    seconds: int,
+    selected: bool,
+}
+
+/// 1 日の合計
+export struct StatDay {
+    day: int,
+    seconds: int,
+}
+
+/// 読み終えた 1 冊。`key` は本を探す鍵 (Rust が使う)
+export struct StatFinish {
+    key: string,
+    title: string,
+    /// 日付 (YYYY-MM-DD)
+    day: string,
+}
+
+export global Stats {
+    in property <bool> open;
+    /// 読み込んだか。届くまでは何も出さない
+    in property <bool> loaded;
+    in property <Status> error;
+    /// 記録のある全期間の、読み終えた回の数と、読んだ時間 (秒)、読んだ字数 (カンマ区切り)
+    in property <int> total-finished;
+    in property <int> total-seconds;
+    in property <string> total-chars;
+    in property <[StatPeriod]> years;
+    in property <[StatPeriod]> months;
+    in property <[StatDay]> days;
+    in property <[StatFinish]> finished;
+    in property <int> year;
+    in property <int> month;
+    /// 選んだ月の、読んだ字数 (カンマ区切り)
+    in property <string> month-chars;
+    /// 棒の長さの基準 (最大の値)。0 のときは棒を描かない
+    in property <int> max-year-finished;
+    in property <int> max-year-seconds;
+    in property <int> max-month-finished;
+    in property <int> max-month-seconds;
+    in property <int> max-day-seconds;
+    in property <Status> status;
+
+    callback show();
+    callback close();
+    callback select-year(int);
+    callback select-month(int);
+    /// 読み終えた本を押した。本の詳細を開く
+    callback open-book(string);
+}
+
+/// 重複の候補の画面の 1 行。見出しか、本
+export struct DuplicateRow {
+    /// 0: 「同じファイル」の組の見出し、1: 「題名と著者が同じ」組の見出し、2: 本
+    kind: int,
+    /// 見出しのとき、組の本の数
+    count: int,
+    title: string,
+    authors: string,
+    /// 本のファイルの場所 (ライブラリの内側は、そこからの相対)
+    path: string,
+    format: string,
+    size: string,
+    id: int,
+}
+
+/// 同じ本が複数ある候補の画面。消す操作は持たない
+export global Duplicates {
+    in property <bool> open;
+    /// 調べ終えたか。届くまでは何も出さない
+    in property <bool> loaded;
+    in property <Status> error;
+    in property <[DuplicateRow]> rows;
+    in property <int> same-file-groups;
+    in property <int> same-title-groups;
+    /// 読めなくて調べられなかった本の数
+    in property <int> unreadable;
+
+    callback close();
+    /// 本を押した。その本の詳細を開く
+    callback open-book(int);
+}
+
+// ==================================================
+// 設定
+// ==================================================
+export global Prefs {
+    in property <Status> organization-status;
+    callback rename-collection(string, string);
+    callback delete-collection(string);
+    in property <bool> open;
+    /// 初回起動。ライブラリの場所を保存するまで閉じられない
+    in property <bool> first-run;
+    /// 表示言語の選択肢 (先頭はシステムの設定に従う、続いて言語の名前)。Rust の i18n::LANGUAGES から作る
+    in property <[string]> language-choices;
+    in-out property <int> language-index;
+    /// テーマ。0: システムの設定、1: 明るい、2: 暗い (Theme.mode と同じ)
+    in-out property <int> theme-index;
+    in-out property <bool> cache-thumbnails: true;
+    in property <bool> cache-busy;
+    in property <Status> cache-status;
+    in property <string> sync-folder;
+    in property <bool> sync-busy;
+    in property <Status> sync-status;
+    in property <[LibraryEntry]> libraries;
+    in-out property <string> path-text;
+    in property <string> path-placeholder;
+    /// ライブラリの場所の補足。0: 無し、1: 保存した設定、2: 既定の場所、3: 既定の場所を入れた
+    in property <int> source-note;
+    in property <bool> folder-missing;
+    in property <Status> status;
+    in property <bool> saving;
+    in property <bool> browsing;
+    /// 開き直すたびに増える。入力欄にフォーカスを移すため
+    in property <int> generation;
+
+    callback close();
+    callback language-selected(int);
+    callback theme-selected(int);
+    callback cache-toggled(bool);
+    callback choose-sync();
+    callback stop-sync();
+    callback switch-library(string);
+    callback remove-library(string);
+    /// ライブラリの名前を変える (id, 名前)。空にすると外す
+    callback rename-library(string, string);
+    callback browse();
+    callback save();
+    callback open-licenses();
+
+    in property <bool> licenses-open;
+    /// 0: 読み込み中、1: 読み込んだ、2: 失敗した
+    in property <int> licenses-state;
+    in property <[LicenseChunk]> license-chunks;
+    callback close-licenses();
+    /// 同じ本が複数ある候補の画面を開く
+    callback open-duplicates();
+    /// 書誌の書き出し。保存の場所はダイアログで選ぶ
+    in property <bool> export-busy;
+    in property <Status> export-status;
+    callback export-csv();
+    callback export-json();
+}

@@ -1,0 +1,49 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+# 手元では `cargo deny check` で動かす。CI は
+# .github/workflows/ci.yml で同じ検査を動かす。
+
+[advisories]
+# 保守されていないクレートは、このアプリが直接頼るものだけ知らせる。Slint の木の
+# 奥深くにあるものはここからは置き換えられない。脆弱性はすべてのクレートについて知らせる。
+unmaintained = "workspace"
+ignore = [
+  # chrono (しおりの日時を手元のタイムゾーンの日付にする src/ui/detail.rs。Slint の i-slint-core も
+  # 使っているので、このアプリだけ置き換えても木からは消えない)。「保守されていない」の通知で、
+  # 直した版は無く (all versions affected)、脆弱性ではない。代わりに推奨されるのは jiff・time。
+  # Slint が chrono をやめるか、置き換える理由が出たときに外す
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no fix); still used by Slint, notice only" },
+]
+
+[licenses]
+# ここのライセンスはどれも、MIT ライセンスのバイナリの中での再配布を許す。
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "0BSD",
+  "ISC",
+  "BSL-1.0",
+  "Unicode-3.0",
+  "Zlib",
+  # ファイル単位の弱いコピーレフト。dirs (データフォルダの場所) が変えずに使う option-ext。
+  "MPL-2.0",
+  # jpeg-encoder の DCT の部分 (mozjpeg からの移植)。バイナリだけを配る場合は、同梱の文書に
+  # IJG の成果を使ったと書くことが条件で、THIRD_PARTY_LICENSES.txt の条文がそれに当たる。
+  "IJG",
+  # Slint (画面)。GPL-3.0・Royalty-free・商用の 3 つから選べ、このアプリは Royalty-free を選ぶ。
+  # 条件は、アプリの About 画面の AboutSlint か、配布ページの「Made with Slint」の表示
+  # (AGENTS.md の「必ず守ること」)
+  "LicenseRef-Slint-Royalty-free-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# 依存の木は、windows-sys・syn などのいくつかのメジャーバージョンを正当に持つ。
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

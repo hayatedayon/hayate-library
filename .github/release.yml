@@ -1,0 +1,21 @@
+# 自動で作るリリースノートの分類。
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: ✨ 新機能 / Features
+      labels:
+        - enhancement
+    - title: 🐛 バグ修正 / Bug fixes
+      labels:
+        - bug
+    - title: 🔒 セキュリティ / Security
+      labels:
+        - security
+    - title: 📦 依存関係 / Dependencies
+      labels:
+        - dependencies
+    - title: 🧹 その他 / Other changes
+      labels:
+        - '*'

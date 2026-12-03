@@ -1,0 +1,402 @@
+// 本をまたいだ、しおり・メモ・マーカーの検索の結果。検索欄の対象を「メモ・マーカー」にしている
+// ときに、本の一覧の代わりに出す。
+//
+// 本の題名・著者と、しおりの見出し・書き出し・マーカーを引いた文字列・メモは、Reader が本から
+// 読み取った文字列なので、Text に文字として出すだけ。行はすべて同じ高さにして、ListView が
+// 見えている行だけを組み、矢印キーでの移り先の位置も計算だけで分かるようにする (長い文は
+// 2 行までで省略する。検索で当たった前後は、Rust が残して短くしてある)。
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Library, MarkHit, MarkSearch, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { AppButton, FocusRing, Help } from "widgets.slint";
+
+/// 行の高さ。題名の行・書き出し 2 行・メモ 2 行・種類と日付とボタンの行
+export global ResultRow {
+    out property <length> height: 156px;
+}
+
+component Band inherits Rectangle {
+    in property <string> color-name;
+    width: 4px;
+    border-radius: 2px;
+    background: color-name == "yellow" ? #f5d547 : color-name == "green" ? #7bd88f : color-name == "blue" ? #6cb6ff : color-name == "pink" ? #ff8fc7 : Theme.accent;
+}
+
+/// 検索語に一致した所を太字と色で強調した文字。`parts` は Rust が分けた欠片で、一致しない・
+/// 一致する・一致しない … の順に、いつも 17 個 (強調できる一致は 8 つまで。`annotation_index.rs` の
+/// `HIGHLIGHT_SLOTS`)。欠片は本から読み取った文字列なので、マークアップとして解釈させない:
+/// 書式は下の定型の文字列に書き、欠片は `\{…}` で後から差し込む (差し込んだ文字は、`*` や `<` を
+/// 含んでいても、そのまま文字として出る)。StyledText は `…` の省略が無く、`max-lines` を超えた
+/// 行は切れるので、Rust が一致を先頭の近くに寄せてある
+component Highlighted inherits Rectangle {
+    in property <[string]> parts;
+    in property <color> text-color: Theme.text;
+    /// 欠片のあとにつなげる文字 (ふつうの文字)
+    in property <string> suffix;
+    in property <int> lines: 2;
+    in property <length> size: Theme.font-body;
+    in property <TextVerticalAlignment> vertical-alignment: top;
+
+    StyledText {
+        width: parent.width;
+        height: parent.height;
+        max-lines: root.lines;
+        default-color: root.text-color;
+        default-font-size: root.size;
+        vertical-alignment: root.vertical-alignment;
+        text: @markdown("\{parts[0]}<font color=\"\{Theme.found-text}\">**\{parts[1]}**</font>\{parts[2]}<font color=\"\{Theme.found-text}\">**\{parts[3]}**</font>\{parts[4]}<font color=\"\{Theme.found-text}\">**\{parts[5]}**</font>\{parts[6]}<font color=\"\{Theme.found-text}\">**\{parts[7]}**</font>\{parts[8]}<font color=\"\{Theme.found-text}\">**\{parts[9]}**</font>\{parts[10]}<font color=\"\{Theme.found-text}\">**\{parts[11]}**</font>\{parts[12]}<font color=\"\{Theme.found-text}\">**\{parts[13]}**</font>\{parts[14]}<font color=\"\{Theme.found-text}\">**\{parts[15]}**</font>\{parts[16]}\{suffix}");
+        accessible-role: none;
+    }
+}
+
+/// 結果 1 件
+component ResultItem inherits Rectangle {
+    in property <MarkHit> hit;
+    in property <bool> selected;
+    callback activated();
+
+    property <string> kind-name: hit.kind == 2 ? @tr("Highlight") : hit.kind == 1 ? @tr("Note") : @tr("Bookmark");
+    property <string> color-name: hit.color == "yellow" ? @tr("Yellow") : hit.color == "green" ? @tr("Green")
+        : hit.color == "blue" ? @tr("Blue") : hit.color == "pink" ? @tr("Pink") : "";
+    property <string> where: {
+        let sep = @tr(" · ");
+        let page = hit.label != "" ? hit.label : hit.page > 0 ? @tr("Page {0}", hit.page) : "";
+        page != "" && hit.date != "" ? page + sep + hit.date : page + hit.date
+    }
+
+    height: ResultRow.height;
+    border-radius: Theme.radius;
+    background: selected || touch.has-hover ? Theme.bg-hover : transparent;
+    accessible-role: list-item;
+    accessible-label: hit.title + ", " + hit.authors + ", " + kind-name + ", " + hit.passage + ", " + hit.note;
+    accessible-item-selected: selected;
+    accessible-action-default => { root.activated(); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+
+    if selected: FocusRing {
+        radius: Theme.radius;
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+
+        Text {
+            text: hit.authors != "" ? hit.title + @tr(" · ") + hit.authors : hit.title;
+            color: Theme.accent;
+            font-size: Theme.font-body;
+            font-weight: 600;
+            overflow: elide;
+            height: 18px;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            height: 36px;
+            if hit.kind == 2: Band {
+                color-name: hit.color;
+            }
+            // 一致した所があれば強調して出し、無ければ (ほかの欄に当たった) 省略の … 付きで出す
+            if hit.passage-parts[1] != "": Highlighted {
+                parts: hit.passage-parts;
+                horizontal-stretch: 1;
+            }
+            if hit.passage-parts[1] == "": Text {
+                text: hit.passage;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+
+        Rectangle {
+            height: 36px;
+            if hit.note != "": Rectangle {
+                background: Theme.bg-card;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 3px;
+                        border-radius: 1.5px;
+                        background: Theme.border-strong;
+                    }
+                    if hit.note-parts[1] != "": Highlighted {
+                        parts: hit.note-parts;
+                        text-color: Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if hit.note-parts[1] == "": Text {
+                        text: hit.note;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-body;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            height: 28px;
+            // しおりの見出しに当たったときは、見出しの一致した所を強調する (欄の前後は同じ文字)
+            if hit.label-parts[1] == "": Text {
+                text: hit.kind == 2 && color-name != "" ? kind-name + @tr(" · ") + color-name + (where != "" ? @tr(" · ") + where : "")
+                    : where != "" ? kind-name + @tr(" · ") + where : kind-name;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            if hit.label-parts[1] != "": HorizontalLayout {
+                horizontal-stretch: 1;
+                Text {
+                    text: kind-name + @tr(" · ");
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                Highlighted {
+                    parts: hit.label-parts;
+                    suffix: hit.date != "" ? @tr(" · ") + hit.date : "";
+                    text-color: Theme.text-muted;
+                    size: Theme.font-small;
+                    lines: 1;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+            if MarkSearch.reader-available: AppButton {
+                text: @tr("Read from here");
+                label: @tr("Read from {0} in Hayate Reader", hit.title);
+                small: true;
+                clicked => { root.activated(); }
+            }
+            AppButton {
+                text: @tr("Book details");
+                label: @tr("Details of {0}", hit.title);
+                small: true;
+                clicked => { MarkSearch.details(root.index); }
+            }
+        }
+    }
+
+    in property <int> index;
+}
+
+/// 結果の一覧と、案内
+export component MarkResults inherits Rectangle {
+    /// 窓の上の端から、一覧のいちばん上の行までの位置を知らせる (キーで移ったとき)
+    callback leave-top();
+    property <int> selected: -1;
+    out property <bool> has-focus: keys.has-focus;
+
+    public function take-focus() {
+        keys.focus();
+        if root.selected < 0 && MarkSearch.hits.length > 0 {
+            root.selected = 0;
+            root.show(0);
+        }
+    }
+
+    function show(index: int) {
+        let top = index * ResultRow.height;
+        let bottom = top + ResultRow.height;
+        let view = rows.visible-height;
+        if -rows.content-y > top {
+            rows.content-y = -top;
+        } else if -rows.content-y + view < bottom {
+            rows.content-y = -(bottom - view);
+        }
+    }
+
+    function open(index: int) {
+        if MarkSearch.reader-available {
+            MarkSearch.read(index);
+        } else {
+            MarkSearch.details(index);
+        }
+    }
+
+    // 結果が入れ替わったら、選びを戻す
+    property <int> count: MarkSearch.hits.length;
+    changed count => {
+        root.selected = -1;
+        rows.content-y = 0;
+    }
+
+    background: Theme.bg;
+    accessible-role: list;
+    accessible-label: @tr("Search results");
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            let last = MarkSearch.hits.length - 1;
+            if last < 0 {
+                return reject;
+            }
+            if event.text == Key.DownArrow {
+                root.selected = min(last, root.selected + 1);
+                root.show(root.selected);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                if root.selected <= 0 {
+                    root.selected = -1;
+                    root.leave-top();
+                } else {
+                    root.selected -= 1;
+                    root.show(root.selected);
+                }
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.selected = 0;
+                root.show(0);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.selected = last;
+                root.show(last);
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                root.selected = min(last, max(0, root.selected) + max(1, floor(rows.visible-height / ResultRow.height)));
+                root.show(root.selected);
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                root.selected = max(0, root.selected - max(1, floor(rows.visible-height / ResultRow.height)));
+                root.show(root.selected);
+                return accept;
+            }
+            if event.text == Key.Return && root.selected >= 0 {
+                if event.modifiers.shift {
+                    MarkSearch.details(root.selected);
+                } else {
+                    root.open(root.selected);
+                }
+                return accept;
+            }
+            reject
+        }
+
+        if MarkSearch.error.code != "": Text {
+            text: @tr("Failed to search: {0}", Messages.error(MarkSearch.error.code, MarkSearch.error.detail));
+            color: Theme.error;
+            font-size: Theme.font-normal;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+
+        if MarkSearch.error.code == "" && MarkSearch.query == "": VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            padding: 32px;
+            Text {
+                text: MarkSearch.indexed > 0
+                    ? @tr("Search the bookmarks, notes and highlights of all your books")
+                    : @tr("No bookmarks, notes or highlights yet");
+                color: Theme.text;
+                font-size: Theme.font-large;
+                font-weight: 600;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                accessible-role: text;
+            }
+            Text {
+                text: MarkSearch.indexed > 0
+                    ? @tr("{n} bookmark, note or highlight is searched. Type a word you remember from the passage or the note." | "{n} bookmarks, notes and highlights are searched. Type a word you remember from the passage or the note." % MarkSearch.indexed)
+                    : @tr("The ones you make in Hayate Reader, on this computer and on the computers you sync with, appear here.");
+                color: Theme.text-muted;
+                font-size: Theme.font-normal;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                accessible-role: text;
+            }
+        }
+
+        if MarkSearch.error.code == "" && MarkSearch.query != "" && MarkSearch.loaded && MarkSearch.total == 0: VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            padding: 32px;
+            Text {
+                text: @tr("No bookmark, note or highlight matches “{0}”", MarkSearch.query);
+                color: Theme.text;
+                font-size: Theme.font-large;
+                font-weight: 600;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                accessible-role: text;
+            }
+            Text {
+                text: @tr("Try other words. The text of highlights, notes, and the headings and openings of bookmarks are searched.");
+                color: Theme.text-muted;
+                font-size: Theme.font-normal;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            visible: MarkSearch.error.code == "" && MarkSearch.hits.length > 0;
+            padding-left: Library.side;
+            padding-right: Library.side;
+            padding-top: 6px;
+            spacing: 4px;
+            if MarkSearch.hits.length > 0: HorizontalLayout {
+                // 行の中の文字 (行の余白の分) にそろえる
+                padding-left: 10px;
+                Text {
+                    text: MarkSearch.total > MarkSearch.hits.length
+                        ? @tr("Showing the newest {0} of {1} matches. Add words to narrow them down.", MarkSearch.hits.length, MarkSearch.total)
+                        : @tr("{n} match" | "{n} matches" % MarkSearch.total);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    accessible-role: text;
+                }
+            }
+            if MarkSearch.hits.length > 0 && !MarkSearch.reader-available: Help {
+                text: @tr("Once Hayate Reader is found, you can open the book at a bookmark or a highlight.");
+            }
+            rows := ListView {
+                vertical-stretch: 1;
+                for hit[index] in MarkSearch.hits: ResultItem {
+                    hit: hit;
+                    index: index;
+                    selected: index == root.selected && keys.has-focus;
+                    activated => {
+                        root.selected = index;
+                        keys.focus();
+                        root.open(index);
+                    }
+                }
+            }
+        }
+    }
+}

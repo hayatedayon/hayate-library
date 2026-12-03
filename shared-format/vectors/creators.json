@@ -1,0 +1,173 @@
+{
+  "description": "本の著者・訳者などの読み方と表示。metadata は OPF の <metadata> の中身 (dc と opf の接頭辞は使える)。authors は書かれた順の { name, role } で、dc:creator ごとに 1 つ (空の名前は数えない。重複は消さない)。名前は前後の空白を除き、途中の空白の連なりは 1 つの半角空白にする。role は EPUB 2 の opf:role か、EPUB 3 の <meta refines=\"#id\" property=\"role\"> (こちらが優先。最後に書かれたものが勝つ)。どちらも前後の空白を除いて小文字にし、小文字の英字 1〜8 文字でなければ役割無し (空)。refines の id は、数えた dc:creator の id だけを指せる (空の名前の dc:creator は数えないので、その id を指す refines は何にもならない)。author は識別子と記録が使う、最初の 1 人の名前 (authors の先頭。無ければ空)。display は表示する著者の欄の文字列で、表示言語ごと。書かれた順に ', ' (ja・en とも) で区切り、役割が訳 (trl)・絵 (ill)・編 (edt) の人には、日本語は名前の後ろに「（訳）」「（絵）」「（編）」、英語は「 (translator)」「 (illustrator)」「 (editor)」を添える。aut と、その 3 つのほかの役割・役割無しの人には添えない。名前がすでにその言葉で終わっているとき (「神西清訳」に trl) は重ねない。authors が空なら、display は author (これも空なら空)。Reader は epub/opf.rs (authors・author) と reader/authors.ts (display)、Library は scanner/opf.rs (authors・author) と creators.rs (display) で確かめる。青空文庫の「〜訳」の行は aozora-header.json (名前にそのまま入る) で、ここには含めない。",
+  "cases": [
+    {
+      "name": "one author with opf:role aut",
+      "metadata": "<dc:creator opf:role=\"aut\">夏目漱石</dc:creator>",
+      "author": "夏目漱石",
+      "authors": [{ "name": "夏目漱石", "role": "aut" }],
+      "display": { "ja": "夏目漱石", "en": "夏目漱石" }
+    },
+    {
+      "name": "no role at all",
+      "metadata": "<dc:creator>Jane Roe</dc:creator>",
+      "author": "Jane Roe",
+      "authors": [{ "name": "Jane Roe", "role": "" }],
+      "display": { "ja": "Jane Roe", "en": "Jane Roe" }
+    },
+    {
+      "name": "translator with opf:role",
+      "metadata": "<dc:creator opf:role=\"aut\">フョードル・ドストエフスキー</dc:creator>\n<dc:creator opf:role=\"trl\">神西清</dc:creator>",
+      "author": "フョードル・ドストエフスキー",
+      "authors": [
+        { "name": "フョードル・ドストエフスキー", "role": "aut" },
+        { "name": "神西清", "role": "trl" }
+      ],
+      "display": {
+        "ja": "フョードル・ドストエフスキー, 神西清（訳）",
+        "en": "フョードル・ドストエフスキー, 神西清 (translator)"
+      }
+    },
+    {
+      "name": "illustrator and editor with opf:role",
+      "metadata": "<dc:creator opf:role=\"aut\">John Doe</dc:creator>\n<dc:creator opf:role=\"ill\">Jane Roe</dc:creator>\n<dc:creator opf:role=\"edt\">Max Poe</dc:creator>",
+      "author": "John Doe",
+      "authors": [
+        { "name": "John Doe", "role": "aut" },
+        { "name": "Jane Roe", "role": "ill" },
+        { "name": "Max Poe", "role": "edt" }
+      ],
+      "display": {
+        "ja": "John Doe, Jane Roe（絵）, Max Poe（編）",
+        "en": "John Doe, Jane Roe (illustrator), Max Poe (editor)"
+      }
+    },
+    {
+      "name": "role from a refining meta (EPUB 3)",
+      "metadata": "<dc:creator id=\"c1\">John Doe</dc:creator>\n<dc:creator id=\"c2\">神西清</dc:creator>\n<meta refines=\"#c1\" property=\"role\" scheme=\"marc:relators\">aut</meta>\n<meta refines=\"#c2\" property=\"role\" scheme=\"marc:relators\">trl</meta>",
+      "author": "John Doe",
+      "authors": [
+        { "name": "John Doe", "role": "aut" },
+        { "name": "神西清", "role": "trl" }
+      ],
+      "display": { "ja": "John Doe, 神西清（訳）", "en": "John Doe, 神西清 (translator)" }
+    },
+    {
+      "name": "a refining meta wins over opf:role, and the last refining meta wins",
+      "metadata": "<dc:creator id=\"c1\" opf:role=\"aut\">Fourth</dc:creator>\n<meta refines=\"#c1\" property=\"role\">edt</meta>\n<dc:creator id=\"c2\" opf:role=\"trl\">Fifth</dc:creator>\n<meta refines=\"#c2\" property=\"role\">ill</meta>\n<meta refines=\"#c2\" property=\"role\">aut</meta>",
+      "author": "Fourth",
+      "authors": [
+        { "name": "Fourth", "role": "edt" },
+        { "name": "Fifth", "role": "aut" }
+      ],
+      "display": { "ja": "Fourth（編）, Fifth", "en": "Fourth (editor), Fifth" }
+    },
+    {
+      "name": "a refining meta that is not a role removes the role, one for nobody changes nothing",
+      "metadata": "<dc:creator id=\"c1\" opf:role=\"trl\">Sixth</dc:creator>\n<meta refines=\"#c1\" property=\"role\">Translator of the second edition</meta>\n<dc:creator opf:role=\"ill\">Seventh</dc:creator>\n<meta refines=\"#nobody\" property=\"role\">trl</meta>",
+      "author": "Sixth",
+      "authors": [
+        { "name": "Sixth", "role": "" },
+        { "name": "Seventh", "role": "ill" }
+      ],
+      "display": { "ja": "Sixth, Seventh（絵）", "en": "Sixth, Seventh (illustrator)" }
+    },
+    {
+      "name": "role codes are lowercased, and a role that is not a short code is no role",
+      "metadata": "<dc:creator opf:role=\" TRL \">Jane Roe</dc:creator>\n<dc:creator opf:role=\"Translator of the second edition\">Third</dc:creator>\n<dc:creator opf:role=\"tr1\">Fourth</dc:creator>\n<dc:creator opf:role=\"abcdefghi\">Fifth</dc:creator>",
+      "author": "Jane Roe",
+      "authors": [
+        { "name": "Jane Roe", "role": "trl" },
+        { "name": "Third", "role": "" },
+        { "name": "Fourth", "role": "" },
+        { "name": "Fifth", "role": "" }
+      ],
+      "display": {
+        "ja": "Jane Roe（訳）, Third, Fourth, Fifth",
+        "en": "Jane Roe (translator), Third, Fourth, Fifth"
+      }
+    },
+    {
+      "name": "an unknown role is kept but not shown",
+      "metadata": "<dc:creator opf:role=\"aut\">John Doe</dc:creator>\n<dc:creator opf:role=\"xyz\">Someone</dc:creator>\n<dc:creator opf:role=\"pbl\">Publisher Person</dc:creator>",
+      "author": "John Doe",
+      "authors": [
+        { "name": "John Doe", "role": "aut" },
+        { "name": "Someone", "role": "xyz" },
+        { "name": "Publisher Person", "role": "pbl" }
+      ],
+      "display": {
+        "ja": "John Doe, Someone, Publisher Person",
+        "en": "John Doe, Someone, Publisher Person"
+      }
+    },
+    {
+      "name": "the first creator is the author even when it is not an author",
+      "metadata": "<dc:creator opf:role=\"trl\">神西清</dc:creator>\n<dc:creator opf:role=\"aut\">John Doe</dc:creator>",
+      "author": "神西清",
+      "authors": [
+        { "name": "神西清", "role": "trl" },
+        { "name": "John Doe", "role": "aut" }
+      ],
+      "display": { "ja": "神西清（訳）, John Doe", "en": "神西清 (translator), John Doe" }
+    },
+    {
+      "name": "duplicates are kept",
+      "metadata": "<dc:creator opf:role=\"aut\">John Doe</dc:creator>\n<dc:creator opf:role=\"aut\">John Doe</dc:creator>\n<dc:creator opf:role=\"ill\">John Doe</dc:creator>",
+      "author": "John Doe",
+      "authors": [
+        { "name": "John Doe", "role": "aut" },
+        { "name": "John Doe", "role": "aut" },
+        { "name": "John Doe", "role": "ill" }
+      ],
+      "display": {
+        "ja": "John Doe, John Doe, John Doe（絵）",
+        "en": "John Doe, John Doe, John Doe (illustrator)"
+      }
+    },
+    {
+      "name": "empty names are not counted, and a refining meta cannot reach them",
+      "metadata": "<dc:creator id=\"e1\"></dc:creator>\n<dc:creator id=\"e2\">   </dc:creator>\n<dc:creator id=\"c3\">Third</dc:creator>\n<meta refines=\"#e1\" property=\"role\">trl</meta>\n<meta refines=\"#e2\" property=\"role\">ill</meta>",
+      "author": "Third",
+      "authors": [{ "name": "Third", "role": "" }],
+      "display": { "ja": "Third", "en": "Third" }
+    },
+    {
+      "name": "spaces around and inside a name",
+      "metadata": "<dc:creator>  Jane \n   Roe  </dc:creator>\n<dc:creator opf:role=\"trl\">  神西清  </dc:creator>",
+      "author": "Jane Roe",
+      "authors": [
+        { "name": "Jane Roe", "role": "" },
+        { "name": "神西清", "role": "trl" }
+      ],
+      "display": { "ja": "Jane Roe, 神西清（訳）", "en": "Jane Roe, 神西清 (translator)" }
+    },
+    {
+      "name": "character references in a name",
+      "metadata": "<dc:creator>Smith &amp; Jones</dc:creator>",
+      "author": "Smith & Jones",
+      "authors": [{ "name": "Smith & Jones", "role": "" }],
+      "display": { "ja": "Smith & Jones", "en": "Smith & Jones" }
+    },
+    {
+      "name": "a name that already ends with the word of the role is not repeated",
+      "metadata": "<dc:creator opf:role=\"aut\">フランツ・カフカ</dc:creator>\n<dc:creator opf:role=\"trl\">原田義人訳</dc:creator>",
+      "author": "フランツ・カフカ",
+      "authors": [
+        { "name": "フランツ・カフカ", "role": "aut" },
+        { "name": "原田義人訳", "role": "trl" }
+      ],
+      "display": {
+        "ja": "フランツ・カフカ, 原田義人訳",
+        "en": "フランツ・カフカ, 原田義人訳 (translator)"
+      }
+    },
+    {
+      "name": "no creators",
+      "metadata": "",
+      "author": "",
+      "authors": [],
+      "display": { "ja": "", "en": "" }
+    }
+  ]
+}

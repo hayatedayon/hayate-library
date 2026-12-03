@@ -1,0 +1,141 @@
+{
+  "description": "自分より新しい版 (`version`) のファイルの扱い。`probe` は、中身と、このビルドが知る版 `known` から、新しい版と判定するか (`newer`) の見本。`files` は、ファイルの種類ごとの、版 99 で形も変わっている (今の形では読めない) ファイルの中身で、どの種類でも期待する動きは同じ: (1) 読むときは中身を解釈せず、ファイルが無いのと同じに読む (2) 書き直す操作は失敗し、ファイルは 1 バイトも変わらず、`.broken.json` への退避も起きない (3) ほかのファイルを巻き込んで壊さない。壊れたファイル (`read-limits.json`) の扱い (退避して空から始める) は変わらない。",
+  "probe": [
+    {
+      "name": "the same version",
+      "json": "{\"version\":2}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "one version newer",
+      "json": "{\"version\":3}",
+      "known": 2,
+      "newer": true
+    },
+    {
+      "name": "far newer, with a shape this build cannot read",
+      "json": "{\"version\":99,\"books\":[1,2,3]}",
+      "known": 2,
+      "newer": true
+    },
+    {
+      "name": "older",
+      "json": "{\"version\":1}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "no version",
+      "json": "{\"books\":{}}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "version after other fields",
+      "json": "{\"books\":{\"a\":{\"version\":9}},\"version\":3}",
+      "known": 2,
+      "newer": true
+    },
+    {
+      "name": "a version inside a nested object is not the file's",
+      "json": "{\"books\":{\"a\":{\"version\":9}}}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "leading white space",
+      "json": "  \n{\"version\":3}",
+      "known": 2,
+      "newer": true
+    },
+    {
+      "name": "beyond 32 bits",
+      "json": "{\"version\":4294967296}",
+      "known": 2,
+      "newer": true
+    },
+    {
+      "name": "a version that is not a number is not newer (it is unusable)",
+      "json": "{\"version\":\"3\"}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "a negative version is not newer (it is unusable)",
+      "json": "{\"version\":-1}",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "not an object",
+      "json": "[3]",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "null",
+      "json": "null",
+      "known": 2,
+      "newer": false
+    },
+    {
+      "name": "truncated, so not known to be newer",
+      "json": "{\"version\":3,\"books\":{",
+      "known": 2,
+      "newer": false
+    }
+  ],
+  "files": [
+    {
+      "kind": "readingState",
+      "file": "reading-state.json",
+      "json": "{\"version\":99,\"books\":\"a new shape\",\"futureField\":{\"x\":1}}"
+    },
+    {
+      "kind": "readingLog",
+      "file": "reading-log.json、hayate-sync/devices/<端末>/reader/reading-log.json",
+      "json": "{\"version\":99,\"books\":\"a new shape\",\"futureField\":{\"x\":1}}"
+    },
+    {
+      "kind": "annotationsBook",
+      "file": "annotations/<名前>.json",
+      "json": "{\"version\":99,\"path\":\"/home/user/Books/Neko.epub\",\"bookmarks\":\"a new shape\",\"futureField\":[1]}"
+    },
+    {
+      "kind": "annotationsIndex",
+      "file": "annotations/index.json",
+      "json": "{\"version\":99,\"books\":[],\"futureField\":true}"
+    },
+    {
+      "kind": "syncSettings",
+      "file": "sync.json",
+      "json": "{\"version\":99,\"folder\":[\"a new shape\"],\"deviceId\":\"0123456789abcdef\"}"
+    },
+    {
+      "kind": "syncBook",
+      "file": "hayate-sync/devices/<端末>/reader/books/<名前>.json",
+      "json": "{\"version\":99,\"fingerprint\":\"v1:6:da01564fe7117561\",\"state\":\"a new shape\"}"
+    },
+    {
+      "kind": "bookOrganization",
+      "file": "book-organization.json",
+      "json": "{\"version\":99,\"books\":\"a new shape\"}"
+    },
+    {
+      "kind": "syncLibraryMarks",
+      "file": "hayate-sync/devices/<端末>/library/marks.json",
+      "json": "{\"version\":99,\"books\":\"a new shape\"}"
+    },
+    {
+      "kind": "libraryNext",
+      "file": "library-next.json",
+      "json": "{\"version\":99,\"books\":\"a new shape\"}"
+    },
+    {
+      "kind": "readerApp",
+      "file": "reader-app.json",
+      "json": "{\"version\":99,\"executable\":[\"a new shape\"]}"
+    }
+  ]
+}

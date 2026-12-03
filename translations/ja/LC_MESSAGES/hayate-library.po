@@ -1,0 +1,883 @@
+# Hayate Library の日本語の訳。
+# msgid は ui/*.slint の @tr に書いた英語の文言そのまま。@tr の文言を足したり変えたりしたら、
+# ここも同じように直す (src/ui/i18n.rs のテストが、訳の無い文言を見つける)。
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ja\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Highlight"
+msgstr "マーカー"
+
+msgid "Bookmark"
+msgstr "しおり"
+
+msgid "Page {0}"
+msgstr "{0} ページ"
+
+msgid "{0}% in"
+msgstr "{0}% 地点"
+
+msgid " · "
+msgstr " ・ "
+
+msgid "Read from here"
+msgstr "ここから読む"
+
+msgid "Read from {0} in Hayate Reader"
+msgstr "{0} から Hayate Reader で読む"
+
+msgid "View the cover at full size"
+msgstr "表紙を原寸で見る"
+
+msgid "Publisher: {0}"
+msgstr "出版社: {0}"
+
+msgid "Series: {0} #{1}"
+msgstr "シリーズ: {0} #{1}"
+
+msgid "Series: {0}"
+msgstr "シリーズ: {0}"
+
+msgid "Published: {0}"
+msgstr "出版日: {0}"
+
+msgid "Format: {0}"
+msgstr "形式: {0}"
+
+msgid "Aozora Bunko text"
+msgstr "青空文庫形式のテキスト"
+
+msgid "Comic (CBZ)"
+msgstr "コミック (CBZ)"
+
+msgid "EPUB"
+msgstr "EPUB"
+
+msgid "You finished this book"
+msgstr "読み終わりました"
+
+msgid "Reading status"
+msgstr "読書状態"
+
+msgid "Automatic (from Hayate Reader)"
+msgstr "自動 (Hayate Reader の記録)"
+
+msgid "Unread"
+msgstr "未読"
+
+msgid "Reading"
+msgstr "読みかけ"
+
+msgid "Finished"
+msgstr "読了"
+
+msgid "Continue in Hayate Reader"
+msgstr "Hayate Reader で続きを読む"
+
+msgid "Open in Hayate Reader"
+msgstr "Hayate Reader で開く"
+
+msgid "Continue reading"
+msgstr "続きから読む"
+
+msgid "Open in app"
+msgstr "アプリで開く"
+
+msgid "Open in another app"
+msgstr "ほかのアプリで開く"
+
+msgid "Show in folder"
+msgstr "フォルダを開く"
+
+msgid "Next volume"
+msgstr "次の巻"
+
+msgid "Bookmarks, notes and highlights ({n})"
+msgid_plural "Bookmarks, notes and highlights ({n})"
+msgstr[0] "しおり・メモ・マーカー ({n})"
+
+msgid "Once Hayate Reader is found, you can open the book at a bookmark or a highlight."
+msgstr "Hayate Reader が見つかると、しおりやマーカーの位置から開けます。"
+
+msgid "Close"
+msgstr "閉じる"
+
+msgid "Text"
+msgstr "テキスト"
+
+msgid "Comic"
+msgstr "コミック"
+
+msgid "Series {0} ({n} book)"
+msgid_plural "Series {0} ({n} books)"
+msgstr[0] "シリーズ {0} ({n} 冊)"
+
+msgid "Details for {0}"
+msgstr "{0} の詳細"
+
+msgid "Library folder not found: {0}"
+msgstr "ライブラリのフォルダが見つかりません: {0}"
+
+msgid "No books yet. Check the library location and run a scan."
+msgstr "本がまだありません。ライブラリの場所を確認して、スキャンを実行してください。"
+
+msgid "Set library location"
+msgstr "ライブラリの場所を設定"
+
+msgid "All"
+msgstr "すべて"
+
+msgid "Author"
+msgstr "著者"
+
+msgid "Publisher"
+msgstr "出版社"
+
+msgid "Clear all filters"
+msgstr "条件をすべて解除"
+
+msgid "Tags"
+msgstr "タグ"
+
+msgid "No book has tags"
+msgstr "タグの付いた本がありません"
+
+msgid "{0} ({1})"
+msgstr "{0} ({1})"
+
+msgid "Libraries"
+msgstr "ライブラリ"
+
+msgid "Sort"
+msgstr "並べ替え"
+
+msgid "Title A→Z"
+msgstr "タイトル A→Z"
+
+msgid "Title Z→A"
+msgstr "タイトル Z→A"
+
+msgid "Author A→Z"
+msgstr "著者 A→Z"
+
+msgid "Author Z→A"
+msgstr "著者 Z→A"
+
+msgid "Recently added"
+msgstr "最近追加"
+
+msgid "Recently read"
+msgstr "最近読んだ"
+
+msgid "View"
+msgstr "表示"
+
+msgid "Large covers"
+msgstr "表紙 (大)"
+
+msgid "Medium covers"
+msgstr "表紙 (中)"
+
+msgid "Small covers"
+msgstr "表紙 (小)"
+
+msgid "List"
+msgstr "リスト"
+
+msgid "Filter"
+msgstr "絞り込み"
+
+msgid "Filter ({0})"
+msgstr "絞り込み ({0})"
+
+msgid "Group by series"
+msgstr "シリーズでまとめる"
+
+msgid "Scanning..."
+msgstr "スキャン中..."
+
+msgid "Scan"
+msgstr "スキャン"
+
+msgid "Settings"
+msgstr "設定"
+
+msgid "Failed to load: {0}"
+msgstr "読み込みに失敗しました: {0}"
+
+msgid "{n} author"
+msgid_plural "{n} authors"
+msgstr[0] "{n} 著者"
+
+msgid "{n} series"
+msgid_plural "{n} series"
+msgstr[0] "{n} シリーズ"
+
+msgid "Starting scan..."
+msgstr "スキャン開始中..."
+
+msgid "Scanning: {0} / {1}"
+msgstr "スキャン中: {0} / {1}"
+
+msgid "Done: checked {0} (added or updated {1} / removed {2} / errors {3})"
+msgstr "完了: {0} 件を確認 (追加・更新 {1} / 削除 {2} / エラー {3})"
+
+msgid "Error: {0}"
+msgstr "エラー: {0}"
+
+msgid "← Back"
+msgstr "← 戻る"
+
+msgid "Continue: {0}"
+msgstr "続きを読む: {0}"
+
+msgid "An internal error occurred"
+msgstr "内部エラーが発生しました"
+
+msgid "Book not found"
+msgstr "本が見つかりません"
+
+msgid "That reading status is not valid"
+msgstr "読書状態の指定が正しくありません"
+
+msgid "Could not save the reading status"
+msgstr "読書状態を保存できませんでした"
+
+msgid "That folder cannot be used for syncing. Choose a folder you can write to"
+msgstr "同期フォルダとして使えませんでした。書き込めるフォルダを選んでください"
+
+msgid "Could not save the sync setting"
+msgstr "同期の設定を保存できませんでした"
+
+msgid "EPUB file not found"
+msgstr "EPUB ファイルが見つかりません"
+
+msgid "The book's file was not found"
+msgstr "本のファイルが見つかりません"
+
+msgid "The book's file was not found. If the library is on a NAS or an external drive, check that it is connected"
+msgstr "本のファイルが見つかりません。NAS や外付けドライブにあるときは、つながっているか確かめてください"
+
+msgid "This file is not recognized as text and cannot be opened ({0})"
+msgstr "テキストとして認識されないファイルは開けません ({0})"
+
+msgid "No app is registered to open text files. Install Hayate Reader to read Aozora Bunko texts as books"
+msgstr "テキストを開けるアプリが登録されていません。Hayate Reader をインストールすると、青空文庫形式のテキストを本として読めます"
+
+msgid "A scan or a settings change is already in progress"
+msgstr "スキャンまたは設定の保存が実行中です"
+
+msgid "Settings cannot be changed during a scan. Try again once it finishes"
+msgstr "スキャン中は変更できません。完了してからもう一度お試しください"
+
+msgid "The library folder cannot be found or opened. Check your settings"
+msgstr "ライブラリのフォルダが見つからないか、開けません。設定を確認してください"
+
+msgid "No books were found in the library folder. Check that the NAS or drive is connected (the list has been kept as it was)"
+msgstr "ライブラリのフォルダに本が見つかりません。NAS などが接続されているか確認してください（一覧はそのまま残しています）"
+
+msgid "A database error occurred during the scan"
+msgstr "スキャン中にデータベースのエラーが発生しました"
+
+msgid "Could not start the scan"
+msgstr "スキャンを開始できませんでした"
+
+msgid "Enter the library location"
+msgstr "ライブラリの場所を入力してください"
+
+msgid "The path is too long"
+msgstr "パスが長すぎます"
+
+msgid "The path contains characters that are not allowed"
+msgstr "パスに使用できない文字が含まれています"
+
+msgid "Enter an absolute path"
+msgstr "絶対パスで指定してください"
+
+msgid "This network share is not available as a folder. Reconnect to it in your file manager and try again"
+msgstr "ネットワーク共有をフォルダとして開けません。ファイルマネージャーで接続し直してから、もう一度お試しください"
+
+msgid "A drive or file system root cannot be used"
+msgstr "ドライブやファイルシステムのルートは指定できません"
+
+msgid "Folder not found"
+msgstr "フォルダが見つかりません"
+
+msgid "This is not a folder"
+msgstr "フォルダではありません"
+
+msgid "You do not have permission to read this folder"
+msgstr "フォルダを読み取る権限がありません"
+
+msgid "Hayate Reader could not be found. Check that it is installed"
+msgstr "Hayate Reader が見つかりません。インストールされているか確認してください"
+
+msgid "Could not start the app"
+msgstr "アプリを起動できませんでした"
+
+msgid "Invalid path"
+msgstr "パスが不正です"
+
+msgid "Files that are not EPUB or comic (ZIP) archives cannot be opened"
+msgstr "EPUB・コミック (ZIP 形式) ではないファイルは開けません"
+
+msgid "No app is registered to open EPUB files. Install a reader such as Hayate Reader and set it as the default app"
+msgstr "EPUB を開けるアプリが登録されていません。Hayate Reader などのリーダーをインストールし、既定のアプリに設定してください"
+
+msgid "Files not recognized as EPUB cannot be opened ({0})"
+msgstr "EPUB として認識されないファイルは開けません ({0})"
+
+msgid "A zip book can only be opened in Hayate Reader. Install Hayate Reader to read it"
+msgstr "zip の本は Hayate Reader でしか開けません。Hayate Reader をインストールすると、読めます"
+
+msgid "No app is registered to open comics (CBZ). Install Hayate Reader to read them"
+msgstr "コミック (CBZ) を開けるアプリが登録されていません。Hayate Reader をインストールすると、コミックを読めます"
+
+msgid "Files not recognized as comics (CBZ) cannot be opened ({0})"
+msgstr "コミック (CBZ) として認識されないファイルは開けません ({0})"
+
+msgid "The file type could not be determined, so the file was not opened"
+msgstr "ファイルの種類を確認できないため開けません"
+
+msgid "That library is not registered"
+msgstr "そのライブラリは登録されていません"
+
+msgid "Something went wrong"
+msgstr "エラーが発生しました"
+
+msgid "Opening the app..."
+msgstr "アプリを起動しています..."
+
+msgid "Opened in your reader"
+msgstr "アプリで開きました"
+
+msgid "Opening the folder..."
+msgstr "フォルダを開いています..."
+
+msgid "Opened the folder"
+msgstr "フォルダを開きました"
+
+msgid "Checking the folder..."
+msgstr "フォルダを確認しています..."
+
+msgid "Switching library…"
+msgstr "ライブラリを切り替えています..."
+
+msgid "Saved, but no books were found. Make sure this is an e-book manager's library folder, or a folder with EPUB or comic (CBZ) files in it."
+msgstr "保存しましたが、本が見つかりませんでした。電子書籍管理ソフトのライブラリか、EPUB・コミック (CBZ) を置いたフォルダか確認してください。"
+
+msgid "Saved."
+msgstr "保存しました。"
+
+msgid "Saved copies deleted."
+msgstr "保存したものを消しました。"
+
+msgid "{0}% read"
+msgstr "{0}% まで読みました"
+
+msgid "All authors"
+msgstr "すべての著者"
+
+msgid "All publishers"
+msgstr "すべての出版社"
+
+msgid "Choose your library folder"
+msgstr "ライブラリのフォルダを選択"
+
+msgid "Choose a sync folder"
+msgstr "同期フォルダを選ぶ"
+
+msgid "{n} book"
+msgid_plural "{n} books"
+msgstr[0] "{n} 冊"
+
+msgid "Showing"
+msgstr "表示中"
+
+msgid "Switch to this library"
+msgstr "このライブラリに切り替える"
+
+msgid "Remove from the list"
+msgstr "登録から外す"
+
+msgid "Welcome to Hayate Library. First, choose your e-book manager's library folder, or a folder of EPUB and comic (CBZ) files. The books inside are indexed and shown as a cover grid."
+msgstr "Hayate Library へようこそ。はじめに、電子書籍管理ソフトのライブラリか、EPUB・コミック (CBZ) を置いたフォルダを指定してください。フォルダ内の本を読み込んで、表紙の一覧を表示します。"
+
+msgid "Language"
+msgstr "表示言語"
+
+msgid "Use system language"
+msgstr "システムの設定に従う"
+
+msgid "Keep scaled-down covers"
+msgstr "縮小した表紙を保存する"
+
+msgid "Covers are scaled down to grid size before they are shown. Keeping the scaled-down copies means they do not have to be rebuilt the next time you open the app (this matters most when your library is on a NAS). Turning this off deletes the copies."
+msgstr "表紙は一覧に合わせて縮めてから表示します。縮めたものを保存しておくと、次に開いたときに作り直さずに済みます（ライブラリが NAS にある場合に効きます）。オフにすると、保存したものを消します。"
+
+msgid "Sync between computers"
+msgstr "端末間の同期"
+
+msgid "Not syncing"
+msgstr "同期していません"
+
+msgid "Choose another folder"
+msgstr "別のフォルダにする"
+
+msgid "Stop syncing"
+msgstr "同期をやめる"
+
+msgid "Pick a folder that a file sync service or a network share keeps in sync, and your reading statuses, favorites, ratings and collections, along with Hayate Reader's reading positions, bookmarks, notes and highlights, are shared with your other computers. A book is recognised by its file, wherever each computer keeps it, as long as the file is the same. Hayate Reader uses the same setting."
+msgstr "ファイル同期サービスや NAS の共有などで同期しているフォルダを選ぶと、読書状態・お気に入り・評価・本棚と、Hayate Reader の読書位置・しおり・メモ・マーカーをほかの端末と共有します。本のファイルの中身が同じなら、端末ごとに置き場所が違っていてもかまいません。Hayate Reader も同じ設定を使います。"
+
+msgid "Library location"
+msgstr "ライブラリの場所"
+
+msgid "Choose your e-book manager's library folder (the one that contains a folder per author) or a folder of EPUB and comic (CBZ) files, or enter its path."
+msgstr "電子書籍管理ソフトのライブラリのフォルダ（著者名のフォルダが並んでいる場所）か、EPUB・コミック (CBZ) を置いたフォルダを選ぶか、パスを入力してください。"
+
+msgid "Choose folder"
+msgstr "フォルダを選択"
+
+msgid "Using the saved location."
+msgstr "保存した設定を使用しています。"
+
+msgid "Using the default location."
+msgstr "既定の場所を使用しています。"
+
+msgid "The default location has been filled in. If your library is somewhere else, choose that folder instead."
+msgstr "既定の場所を入れてあります。ライブラリが別の場所にある場合は、フォルダを選び直してください。"
+
+msgid "This folder cannot be found right now."
+msgstr "このフォルダは現在見つかりません。"
+
+msgid "Save and scan"
+msgstr "保存してスキャン"
+
+msgid "Add library"
+msgstr "ライブラリを追加"
+
+msgid "Licenses"
+msgstr "ライセンス"
+
+msgid "Loading…"
+msgstr "読み込んでいます…"
+
+msgid "The licenses could not be loaded."
+msgstr "ライセンスを読み込めませんでした。"
+
+msgid "Software included in the app"
+msgstr "アプリに含まれるソフトウェア"
+
+msgid "Libraries bundled in the AppImage"
+msgstr "AppImage に同梱したライブラリ"
+
+msgid "No books match “{0}”"
+msgstr "「{0}」に合う本はありません"
+
+msgid "No books match these filters"
+msgstr "この絞り込みに合う本はありません"
+
+msgid "Try other words, or clear the search or the filters."
+msgstr "ほかの言葉で探すか、検索か絞り込みを外してください。"
+
+msgid "Try other words. Titles, authors, tags and series are searched."
+msgstr "ほかの言葉で探してください。題名・著者・タグ・シリーズから探します。"
+
+msgid "Loosen or clear the filters to see more books."
+msgstr "絞り込みをゆるめるか外すと、ほかの本も出ます。"
+
+msgid "Clear search"
+msgstr "検索を消す"
+
+msgid "Theme"
+msgstr "テーマ"
+
+msgid "Use system setting"
+msgstr "システムの設定に従う"
+
+msgid "Light"
+msgstr "ライト"
+
+msgid "Dark"
+msgstr "ダーク"
+
+msgid "Search"
+msgstr "検索"
+
+msgid "Search titles, authors and tags"
+msgstr "題名・著者・タグで検索"
+
+msgid "{n} match"
+msgid_plural "{n} matches"
+msgstr[0] "{n} 件が該当"
+
+msgid "{0} in the library"
+msgstr "ライブラリに {0}"
+
+msgid "Undo"
+msgstr "元に戻す"
+
+msgid "Redo"
+msgstr "やり直す"
+
+msgid "Cut"
+msgstr "切り取り"
+
+msgid "Copy"
+msgstr "コピー"
+
+msgid "Paste"
+msgstr "貼り付け"
+
+msgid "Select All"
+msgstr "すべて選択"
+
+msgid "Continue reading {0} ({1}% read)"
+msgstr "{0} の続きを読む ({1}% まで読みました)"
+
+msgid "Books you are reading"
+msgstr "読みかけの本"
+
+msgid "Scroll left"
+msgstr "左へスクロール"
+
+msgid "Scroll right"
+msgstr "右へスクロール"
+
+msgid "Library name"
+msgstr "ライブラリの名前"
+
+msgid "Give a library a name to show it by that name in the header. Without one, the folder name is used."
+msgstr "名前を付けると、ヘッダーの切り替えにその名前で出ます。付けなければフォルダの名前で出ます。"
+
+msgid "Enter a collection name of 1 to 100 characters."
+msgstr "本棚の名前を1〜100文字で入力してください。"
+
+msgid "Could not save these changes."
+msgstr "変更を保存できませんでした。"
+
+msgid "Collection not found"
+msgstr "本棚が見つかりません"
+
+msgid "Add favorite"
+msgstr "お気に入りに追加"
+
+msgid "Remove favorite"
+msgstr "お気に入りから外す"
+
+msgid "Rating"
+msgstr "評価"
+
+msgid "No rating"
+msgstr "評価なし"
+
+msgid "Collections"
+msgstr "本棚"
+
+msgid "Choose collection"
+msgstr "本棚を選ぶ"
+
+msgid "Add book"
+msgstr "本を入れる"
+
+msgid "Remove book"
+msgstr "本を外す"
+
+msgid "Add all volumes"
+msgstr "シリーズ全巻を入れる"
+
+msgid "New collection name"
+msgstr "新しい本棚の名前"
+
+msgid "Create and add"
+msgstr "作って入れる"
+
+msgid "Manage collections"
+msgstr "管理する本棚"
+
+msgid "Collection name"
+msgstr "本棚の名前"
+
+msgid "Rename"
+msgstr "名前を変更"
+
+msgid "Delete collection"
+msgstr "本棚を削除"
+
+msgid "Delete “{0}”? The books stay in your library."
+msgstr "「{0}」を削除しますか？ 本はライブラリに残ります。"
+
+msgid "Confirm deletion"
+msgstr "削除する"
+
+msgid "Cancel"
+msgstr "キャンセル"
+
+msgid "Favorites"
+msgstr "お気に入り"
+
+msgid "Minimum rating"
+msgstr "評価の下限"
+
+msgid "Collection filter"
+msgstr "本棚で絞り込む"
+
+msgid "All collections"
+msgstr "すべての本棚"
+
+msgid "Any rating"
+msgstr "評価を問わない"
+
+msgid "1 star and up"
+msgstr "星1以上"
+
+msgid "{0} stars and up"
+msgstr "星{0}以上"
+
+msgid "Organize"
+msgstr "本を整理"
+
+msgid "0 min"
+msgstr "0 分"
+
+msgid "{0} min"
+msgstr "{0} 分"
+
+msgid "{0} h"
+msgstr "{0} 時間"
+
+msgid "{0} h {1} min"
+msgstr "{0} 時間 {1} 分"
+
+msgid "January"
+msgstr "1 月"
+
+msgid "February"
+msgstr "2 月"
+
+msgid "March"
+msgstr "3 月"
+
+msgid "April"
+msgstr "4 月"
+
+msgid "May"
+msgstr "5 月"
+
+msgid "June"
+msgstr "6 月"
+
+msgid "July"
+msgstr "7 月"
+
+msgid "August"
+msgstr "8 月"
+
+msgid "September"
+msgstr "9 月"
+
+msgid "October"
+msgstr "10 月"
+
+msgid "November"
+msgstr "11 月"
+
+msgid "December"
+msgstr "12 月"
+
+msgid "Reading statistics"
+msgstr "読書の記録"
+
+msgid "There are no reading records yet. Hayate Reader records the days you finish books and the time you spend reading them; they appear here. Records are kept on this computer and in the sync folder, and are never sent anywhere else."
+msgstr "読書の記録はまだありません。Hayate Reader が本を読み終えた日と読んだ時間を記録すると、ここに出ます。記録はこのコンピューターと同期のフォルダにだけ置き、ほかへは送りません。"
+
+msgid "{0} read"
+msgstr "{0} 読書"
+
+msgid "{0} characters read"
+msgstr "{0} 字を読んだ"
+
+msgid "Bars: the top one is books finished, the bottom one is time read. The numbers are always shown."
+msgstr "棒は、上が読み終えた冊数、下が読んだ時間です。数はいつも文字でも出します。"
+
+msgid "By year"
+msgstr "年ごと"
+
+msgid "{0}: {1}, {2}"
+msgstr "{0}: {1}、{2}"
+
+msgid "By month in {0}"
+msgstr "{0} 年の月ごと"
+
+msgid "{0} {1}"
+msgstr "{1} 年 {0}"
+
+msgid "Finished this month"
+msgstr "この月に読み終えた本"
+
+msgid "Time read each day"
+msgstr "日ごとの読書の時間"
+
+msgid "Day {0}"
+msgstr "{0} 日"
+
+msgid "{0} {1}: {2}"
+msgstr "{0} {1} 日: {2}"
+
+msgid "Finished on"
+msgstr "読み終えた日"
+
+msgid "and {0} more"
+msgstr "ほか {0} 回"
+
+msgid "Time spent reading: {0}"
+msgstr "読んだ時間: {0}"
+
+msgid "{n} book finished"
+msgid_plural "{n} books finished"
+msgstr[0] "{n} 冊を読み終えた"
+
+msgid "{n} finished"
+msgid_plural "{n} finished"
+msgstr[0] "{n} 冊"
+
+msgid "Export the book list"
+msgstr "書誌の書き出し"
+
+msgid "Writes the books in the list you are looking at (with its search, filters and order; a series is listed volume by volume) to a CSV or JSON file. You choose where to save it. To export every book, clear the search and filters first."
+msgstr "いま見ている一覧の本（検索・絞り込み・並び順はそのまま。シリーズは 1 冊ずつ）を、CSV か JSON のファイルに書き出します。保存する場所は選べます。すべての本を書き出すには、先に検索と絞り込みを解除してください。"
+
+msgid "Export as CSV"
+msgstr "CSV に書き出す"
+
+msgid "Export as JSON"
+msgstr "JSON に書き出す"
+
+msgid "Could not write the file ({0})"
+msgstr "ファイルを書けません（{0}）"
+
+msgid "Exporting..."
+msgstr "書き出しています..."
+
+msgid "Exported {0}"
+msgstr "{0}を書き出しました"
+
+msgid "Save the book list"
+msgstr "書誌の保存先"
+
+msgid "Duplicate books"
+msgstr "重複している本"
+
+msgid "Same file: {n} copy"
+msgid_plural "Same file: {n} copies"
+msgstr[0] "同じファイル: {n} 冊"
+
+msgid "Same title and author: {n} book"
+msgid_plural "Same title and author: {n} books"
+msgstr[0] "題名と著者が同じ: {n} 冊"
+
+msgid "Checking your books…"
+msgstr "本を調べています…"
+
+msgid "Failed to check: {0}"
+msgstr "調べられませんでした: {0}"
+
+msgid "Books you may have more than once. Nothing is deleted here: look at the files in your file manager and decide which to keep. Same file means the contents are identical. Same title and author may be another format or edition."
+msgstr "同じ本を複数持っているかもしれない候補です。ここでは何も消しません。ファイルマネージャでファイルを見て、どれを残すか決めてください。「同じファイル」は中身が同じもの、「題名と著者が同じ」は形式や版が違うものかもしれません。"
+
+msgid "No duplicates were found."
+msgstr "重複している本は見つかりませんでした。"
+
+msgid "{n} group of the same file"
+msgid_plural "{n} groups of the same file"
+msgstr[0] "同じファイル {n} 組"
+
+msgid "{n} group with the same title and author"
+msgid_plural "{n} groups with the same title and author"
+msgstr[0] "題名と著者が同じ {n} 組"
+
+msgid "{n} file could not be read and was not checked. Check that the library is connected."
+msgid_plural "{n} files could not be read and were not checked. Check that the library is connected."
+msgstr[0] "読めなくて調べられなかったファイルが {n} 件あります。ライブラリがつながっているか確かめてください。"
+
+msgid "Search in"
+msgstr "検索の対象"
+
+msgid "Notes & highlights"
+msgstr "メモ・マーカー"
+
+msgid "Search notes, highlights and bookmarks"
+msgstr "メモ・マーカー・しおりを検索"
+
+msgid "Note"
+msgstr "メモ"
+
+msgid "Yellow"
+msgstr "黄"
+
+msgid "Green"
+msgstr "緑"
+
+msgid "Blue"
+msgstr "青"
+
+msgid "Pink"
+msgstr "ピンク"
+
+msgid "Book details"
+msgstr "本の詳細"
+
+msgid "Details of {0}"
+msgstr "{0} の詳細"
+
+msgid "Search results"
+msgstr "検索結果"
+
+msgid "Failed to search: {0}"
+msgstr "検索できませんでした: {0}"
+
+msgid "Search the bookmarks, notes and highlights of all your books"
+msgstr "すべての本のしおり・メモ・マーカーを検索"
+
+msgid "No bookmarks, notes or highlights yet"
+msgstr "しおり・メモ・マーカーはまだありません"
+
+msgid "{n} bookmark, note or highlight is searched. Type a word you remember from the passage or the note."
+msgid_plural "{n} bookmarks, notes and highlights are searched. Type a word you remember from the passage or the note."
+msgstr[0] "{n} 件のしおり・メモ・マーカーが対象です。一節やメモで覚えている言葉を入れてください。"
+
+msgid "The ones you make in Hayate Reader, on this computer and on the computers you sync with, appear here."
+msgstr "Hayate Reader で付けたもの (この端末と、同期しているほかの端末の分) がここに出ます。"
+
+msgid "No bookmark, note or highlight matches “{0}”"
+msgstr "「{0}」に合うしおり・メモ・マーカーはありません"
+
+msgid "Try other words. The text of highlights, notes, and the headings and openings of bookmarks are searched."
+msgstr "ほかの言葉を試してください。マーカーを引いた文字列、メモ、しおりの見出しと書き出しが対象です。"
+
+msgid "Showing the newest {0} of {1} matches. Add words to narrow them down."
+msgstr "{1} 件のうち、新しい {0} 件を出しています。言葉を足して絞り込んでください。"
+
+msgid "Books"
+msgstr "本"
+
+msgid "Settings sections"
+msgstr "設定の区分"
+
+msgid "General"
+msgstr "一般"
+
+msgid "Library"
+msgstr "ライブラリ"
+
+msgid "Sync"
+msgstr "同期"
+
+msgid "Data"
+msgstr "データ"
+
+msgid "About"
+msgstr "情報"

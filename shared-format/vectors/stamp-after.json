@@ -1,0 +1,155 @@
+{
+  "description": "変更の日時の付け方 stampAfter(now, previous): previous が無いか now より前なら now、そうでなければ previous の 1 ミリ秒後。ただし previous が「now + 24 時間 (constants.json の limits.futureSeconds)」より後なら、先すぎる日時として無いものと扱い、now。ちょうど now + 24 時間は先すぎない。日時は UTC の RFC 3339 (ミリ秒まで。年は 4 桁)。previous の null は無いことを表す。",
+  "cases": [
+    {
+      "name": "a change on an older record",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-01T00:00:00.000Z",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "a change one millisecond after the record",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-01T23:59:59.999Z",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "no previous time (null)",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": null,
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "no previous time (empty)",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "the same time",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T00:00:00.000Z",
+      "expected": "2026-01-02T00:00:00.001Z"
+    },
+    {
+      "name": "one millisecond ahead",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T00:00:00.001Z",
+      "expected": "2026-01-02T00:00:00.002Z"
+    },
+    {
+      "name": "a day ahead (clock running ahead)",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-03T00:00:00.000Z",
+      "expected": "2026-01-03T00:00:00.001Z"
+    },
+    {
+      "name": "years ahead: too far ahead to be believed, so now",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2031-06-30T12:34:56.789Z",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "millisecond carries into the second",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T00:00:00.999Z",
+      "expected": "2026-01-02T00:00:01.000Z"
+    },
+    {
+      "name": "end of a minute",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T00:00:59.999Z",
+      "expected": "2026-01-02T00:01:00.000Z"
+    },
+    {
+      "name": "end of a day",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T23:59:59.999Z",
+      "expected": "2026-01-03T00:00:00.000Z"
+    },
+    {
+      "name": "end of a month",
+      "now": "2026-01-31T22:59:59.999Z",
+      "previous": "2026-01-31T23:59:59.999Z",
+      "expected": "2026-02-01T00:00:00.000Z"
+    },
+    {
+      "name": "end of a year",
+      "now": "2026-12-31T22:59:59.999Z",
+      "previous": "2026-12-31T23:59:59.999Z",
+      "expected": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "the day before a leap day",
+      "now": "2028-02-28T22:59:59.999Z",
+      "previous": "2028-02-28T23:59:59.999Z",
+      "expected": "2028-02-29T00:00:00.000Z"
+    },
+    {
+      "name": "the leap day itself",
+      "now": "2028-02-29T22:59:59.999Z",
+      "previous": "2028-02-29T23:59:59.999Z",
+      "expected": "2028-03-01T00:00:00.000Z"
+    },
+    {
+      "name": "a century year that is not a leap year",
+      "now": "2100-02-28T22:59:59.999Z",
+      "previous": "2100-02-28T23:59:59.999Z",
+      "expected": "2100-03-01T00:00:00.000Z"
+    },
+    {
+      "name": "a time without milliseconds, in the same second as now",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-02T00:00:00Z",
+      "expected": "2026-01-02T00:00:00.001Z"
+    },
+    {
+      "name": "not a time",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "zzz",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "not a time, but sorts after now",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "zzzz",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "a later now and an earlier previous",
+      "now": "2026-06-15T08:00:00.000Z",
+      "previous": "2026-06-15T07:59:59.999Z",
+      "expected": "2026-06-15T08:00:00.000Z"
+    },
+    {
+      "name": "now equals previous at the end of a year",
+      "now": "2026-12-31T23:59:59.999Z",
+      "previous": "2026-12-31T23:59:59.999Z",
+      "expected": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "exactly a day ahead is allowed",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-03T00:00:00.000Z",
+      "expected": "2026-01-03T00:00:00.001Z"
+    },
+    {
+      "name": "one millisecond more than a day ahead is too far: now",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "2026-01-03T00:00:00.001Z",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "the last moment of the year 9999 is too far: now",
+      "now": "2026-01-02T00:00:00.000Z",
+      "previous": "9999-12-31T23:59:59.999Z",
+      "expected": "2026-01-02T00:00:00.000Z"
+    },
+    {
+      "name": "within a day of a later now (the limit moves with now)",
+      "now": "2026-01-05T00:00:00.000Z",
+      "previous": "2026-01-05T23:59:59.500Z",
+      "expected": "2026-01-05T23:59:59.501Z"
+    }
+  ]
+}

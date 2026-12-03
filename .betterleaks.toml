@@ -1,0 +1,29 @@
+# betterleaks (秘密情報の検査) の設定: https://github.com/betterleaks/betterleaks
+# 道具の版・入手と照合の方法・使い方は CONTRIBUTING.md の「秘密情報の検査」。
+#
+#   npm run secrets      全履歴 (すべてのブランチ・タグ) とまだコミットしていない変更を調べる
+#
+# 自動では読み込まれない (--unsafe-auto-load-config を付けない限り、調べる対象の中の設定は
+# 信用しない)。scripts/secrets/scan.js と CI が `--config` で明示して渡す。
+title = "Hayate Library の betterleaks の設定"
+
+[extend]
+# 組み込みの規則をすべて使う。この設定は、規則を足さず、許可だけを足す
+useDefault = true
+
+# 許可リスト。ここに足すのは、秘密情報ではないと確かめたものだけ。足すときは、何を許すのかと
+# その理由をここに書く。見つかったものが本物の秘密情報なら、許可せず、失効させる (履歴から
+# 消しても、すでに漏れたものは戻らない)。値そのものは、この設定にも報告にも書かない。
+#
+# 1 件ごとに許すなら、見つかった指紋 (Fingerprint) を .betterleaksignore に 1 行ずつ書き、
+# その理由をすぐ上のコメントに書く。ファイルの場所ごと許すのは、下のように、生成物など
+# 人が書いていない場所だけにする。
+[[allowlists]]
+description = "生成物と取り込んだ依存。人が書いたものではなく、Git にも入れない (.gitignore)。git の履歴の検査には関係せず、手元でフォルダごと調べる (`betterleaks dir .`) ときだけ効く"
+paths = [
+  '''(^|/)\.agent-run/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',
+  '''(^|/)coverage/''',
+  '''(^|/)target/''',
+]

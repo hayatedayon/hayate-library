@@ -1,0 +1,115 @@
+// Rust が返すコードを、今の表示言語の文言にする。
+//
+// Rust は文言を持たず、UserError (src/error.rs) のコードと埋め込む値だけを返す。コードを
+// 足したら、ここにも同じコードの文言を足し、translations/ の各言語の .po に訳を足す
+// (src/ui/i18n.rs のテストが、Rust のコードがすべてここにあるかを確かめる)。
+
+import { Status, StatusKind } from "state.slint";
+
+export global Messages {
+    /// errors.* のコードの文言
+    public pure function error(code: string, detail: string) -> string {
+        if code == "internal" { return @tr("An internal error occurred"); }
+        if code == "invalidCollectionName" { return @tr("Enter a collection name of 1 to 100 characters."); }
+        if code == "organizationNotSaved" { return @tr("Could not save these changes."); }
+        if code == "collectionNotFound" { return @tr("Collection not found"); }
+        if code == "bookNotFound" { return @tr("Book not found"); }
+        if code == "invalidReadingStatus" { return @tr("That reading status is not valid"); }
+        if code == "readingMarkNotSaved" { return @tr("Could not save the reading status"); }
+        if code == "syncFolderUnusable" { return @tr("That folder cannot be used for syncing. Choose a folder you can write to"); }
+        if code == "syncSettingsNotSaved" { return @tr("Could not save the sync setting"); }
+        if code == "epubNotFound" { return @tr("EPUB file not found"); }
+        if code == "bookLocationNotFound" { return @tr("The book's file was not found. If the library is on a NAS or an external drive, check that it is connected"); }
+        if code == "exportFailed" { return @tr("Could not write the file ({0})", detail); }
+        if code == "bookFileNotFound" { return @tr("The book's file was not found"); }
+        if code == "notText" { return @tr("This file is not recognized as text and cannot be opened ({0})", detail); }
+        if code == "noTextApp" { return @tr("No app is registered to open text files. Install Hayate Reader to read Aozora Bunko texts as books"); }
+        if code == "scanBusy" { return @tr("A scan or a settings change is already in progress"); }
+        if code == "settingsBusy" { return @tr("Settings cannot be changed during a scan. Try again once it finishes"); }
+        if code == "libraryUnavailable" { return @tr("The library folder cannot be found or opened. Check your settings"); }
+        if code == "libraryLooksEmpty" { return @tr("No books were found in the library folder. Check that the NAS or drive is connected (the list has been kept as it was)"); }
+        if code == "scanDatabase" { return @tr("A database error occurred during the scan"); }
+        if code == "scanStart" { return @tr("Could not start the scan"); }
+        if code == "pathEmpty" { return @tr("Enter the library location"); }
+        if code == "pathTooLong" { return @tr("The path is too long"); }
+        if code == "pathInvalidChars" { return @tr("The path contains characters that are not allowed"); }
+        if code == "pathNotAbsolute" { return @tr("Enter an absolute path"); }
+        if code == "shareNotMounted" { return @tr("This network share is not available as a folder. Reconnect to it in your file manager and try again"); }
+        if code == "pathIsRoot" { return @tr("A drive or file system root cannot be used"); }
+        if code == "folderNotFound" { return @tr("Folder not found"); }
+        if code == "notAFolder" { return @tr("This is not a folder"); }
+        if code == "folderNotReadable" { return @tr("You do not have permission to read this folder"); }
+        if code == "readerNotFound" { return @tr("Hayate Reader could not be found. Check that it is installed"); }
+        if code == "openFailed" { return @tr("Could not start the app"); }
+        if code == "invalidPath" { return @tr("Invalid path"); }
+        if code == "notZip" { return @tr("Files that are not EPUB or comic (ZIP) archives cannot be opened"); }
+        if code == "noEpubReader" { return @tr("No app is registered to open EPUB files. Install a reader such as Hayate Reader and set it as the default app"); }
+        if code == "notEpub" { return @tr("Files not recognized as EPUB cannot be opened ({0})", detail); }
+        if code == "noComicReader" { return @tr("No app is registered to open comics (CBZ). Install Hayate Reader to read them"); }
+        if code == "notComic" { return @tr("Files not recognized as comics (CBZ) cannot be opened ({0})", detail); }
+        if code == "noZipReader" { return @tr("A zip book can only be opened in Hayate Reader. Install Hayate Reader to read it"); }
+        if code == "unknownFileType" { return @tr("The file type could not be determined, so the file was not opened"); }
+        if code == "unknownLibrary" { return @tr("That library is not registered"); }
+        return @tr("Something went wrong");
+    }
+
+    /// 知らせ 1 つの文言。エラーでなければ、画面の知らせのコード
+    public pure function status(s: Status) -> string {
+        if s.kind == StatusKind.none { return ""; }
+        if s.kind == StatusKind.error { return error(s.code, s.detail); }
+        if s.code == "opening" { return @tr("Opening the app..."); }
+        if s.code == "opened" { return @tr("Opened in your reader"); }
+        if s.code == "revealing" { return @tr("Opening the folder..."); }
+        if s.code == "revealed" { return @tr("Opened the folder"); }
+        if s.code == "exporting" { return @tr("Exporting..."); }
+        if s.code == "exported" { return @tr("Exported {0}", books(Math.round(s.detail.to-float()))); }
+        if s.code == "checking" { return @tr("Checking the folder..."); }
+        if s.code == "switching" { return @tr("Switching library…"); }
+        if s.code == "noBooksFound" { return @tr("Saved, but no books were found. Make sure this is an e-book manager's library folder, or a folder with EPUB or comic (CBZ) files in it."); }
+        if s.code == "cacheSaved" { return @tr("Saved."); }
+        if s.code == "cacheCleared" { return @tr("Saved copies deleted."); }
+        return "";
+    }
+
+    /// 読みかけの割合 ("40% read")
+    public pure function progress(percent: int) -> string {
+        return @tr("{0}% read", percent);
+    }
+
+    /// 絞り込みの選択肢の先頭
+    /// 表示言語の選択肢の先頭
+    public pure function use-system-language() -> string {
+        return @tr("Use system language");
+    }
+
+    public pure function all-collections() -> string {
+        return @tr("All collections");
+    }
+
+    public pure function all-authors() -> string {
+        return @tr("All authors");
+    }
+
+    public pure function all-publishers() -> string {
+        return @tr("All publishers");
+    }
+
+    /// フォルダを選ぶ OS のダイアログの題名
+    public pure function picker-title() -> string {
+        return @tr("Choose your library folder");
+    }
+
+    public pure function sync-picker-title() -> string {
+        return @tr("Choose a sync folder");
+    }
+
+    /// 書誌を書き出すファイルを選ぶ OS のダイアログの題名
+    public pure function export-picker-title() -> string {
+        return @tr("Save the book list");
+    }
+
+    /// 冊数 ("3 books")
+    public pure function books(count: int) -> string {
+        return @tr("{n} book" | "{n} books" % count);
+    }
+}

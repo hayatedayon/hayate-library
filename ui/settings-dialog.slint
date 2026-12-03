@@ -1,0 +1,554 @@
+// 設定: 上のタブで区分に分ける。一般 (表示言語・テーマ)・ライブラリ (登録したライブラリ・追加・縮小した
+// 表紙を残すか)・同期 (端末間)・データ (本棚の管理・書き出し・重複の候補)・情報 (ライセンス)。
+//
+// 表示言語と表紙の設定は、押した時点で効く (保存ボタンは、確かめてスキャンする要がある
+// ライブラリの場所のためのもの)。初回起動 (Prefs.first-run) は、ライブラリの場所を保存する
+// まで閉じられない。パスは利用者が入れた文字で、Text に文字として出すだけ。
+
+import { AboutSlint, ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ManageCollections } from "organization.slint";
+import { Duplicates, LibraryEntry, Organization, Prefs, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { AppButton, AppCheckbox, AppLineEdit, AppSelect, AppTabs, DialogBar, Help, Label, Scrim, StatusText } from "widgets.slint";
+
+component Section inherits VerticalLayout {
+    spacing: 8px;
+    // 窓の高さは中身に合わせないので、余った高さを段の間に配らず、上に詰める
+    alignment: start;
+}
+
+component LibraryRow inherits Rectangle {
+    in property <LibraryEntry> library;
+    /// 切り替え・登録から外すを押した。押したボタンは行ごと消えるか隠れるので、使う側が
+    /// フォーカスを設定の中のほかの部品に移す (フォーカスがどこにも無いと、Esc が届かない)
+    callback acted();
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: library.current ? Theme.accent : Theme.border;
+    background: library.current ? Theme.accent-soft : Theme.bg;
+
+    /// 入れた名前を残す (Enter か、欄から離れたとき)。変わっていなければ何もしない
+    function commit-name() {
+        if name.text != library.name {
+            Prefs.rename-library(library.id, name.text);
+        }
+    }
+
+    // 名前と場所を上に、ボタンをその下の段の右に置く。ボタンを横に並べると、場所の文字が
+    // 狭い列で折り返し、Slint が行の高さを低く見積もって下が切れる。どの幅でも同じ形にする
+    VerticalLayout {
+        padding: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 6px;
+            // 名前。付けていなければ、欄にはフォルダの名前を薄く出す (それがヘッダーに出る名前)
+            name := AppLineEdit {
+                text: library.name;
+                placeholder-text: library.default-name;
+                label: @tr("Library name");
+                accepted => { root.commit-name(); }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.commit-name();
+                    }
+                }
+            }
+            Text {
+                text: library.path;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                wrap: char-wrap;
+            }
+
+            if !library.exists: Text {
+                text: @tr("Folder not found");
+                color: Theme.error;
+                font-size: Theme.font-small;
+            }
+        }
+
+        // 切り替えと登録の解除
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+            if library.current: Text {
+                text: @tr("Showing");
+                color: Theme.accent;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if !library.current: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("Switch to this library");
+                    small: true;
+                    clicked => {
+                        Prefs.switch-library(library.id);
+                        root.acted();
+                    }
+                }
+            }
+            // 取り消しにくい操作なので、赤い文字で分ける
+            VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("Remove from the list");
+                    small: true;
+                    danger: true;
+                    clicked => {
+                        Prefs.remove-library(library.id);
+                        root.acted();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsDialog inherits Rectangle {
+    property <int> collection-count: Organization.names.length;
+    changed collection-count => {
+        // 最後の本棚を削除すると操作欄も消えるので、設定の先頭 (タブ列) へフォーカスを戻す。
+        if collection-count == 0 && Prefs.open {
+            scroll.content-y = 0;
+            tabs.take-focus();
+        }
+    }
+
+    /// 狭いウィンドウ。詳細と同じく、ウィンドウいっぱいに出す
+    property <bool> narrow: root.width <= 600px;
+
+    /// 開いている区分。0 一般・1 ライブラリ・2 同期・3 データ・4 情報。開くたびに「一般」から始める
+    /// (たまにしか開かず、前に開いた区分から始まるより、いつも同じ所から始まるほうが探しやすい)。
+    /// 初回の設定は、ライブラリの場所を入れる画面なので「ライブラリ」から。窓が開いている間
+    /// (統計やライセンスを重ねて閉じたあと) は、開いていた区分のまま
+    property <int> tab: Prefs.first-run ? 1 : 0;
+    changed tab => { scroll.content-y = 0; }
+
+    /// 最初のフォーカス。初回はライブラリの場所の欄 (そこを埋めるための画面。欄は「ライブラリ」の
+    /// 区分が作られるときに自分でフォーカスを取る)、それ以外はタブ列 (画面のいちばん上の部品。
+    /// 下にある入力欄から始めると、開いた画面が下にずれて見える)
+    public function focus-first() {
+        if !Prefs.first-run {
+            tabs.take-focus();
+        }
+    }
+
+    // 上に重ねたライセンスを閉じたら、こちらにフォーカスを戻す (Esc が届くように)
+    property <bool> licenses-open: Prefs.licenses-open;
+    changed licenses-open => {
+        if !licenses-open {
+            tabs.take-focus();
+        }
+    }
+
+    // 上に重ねた重複の候補を閉じたら、こちらにフォーカスを戻す (Esc が届くように)
+    property <bool> duplicates-open: Duplicates.open;
+    changed duplicates-open => {
+        if !duplicates-open {
+            tabs.take-focus();
+        }
+    }
+
+    Scrim {
+        close => { Prefs.close(); }
+    }
+
+    Rectangle {
+        width: root.narrow ? parent.width : min(parent.width - 48px, 640px);
+        // 区分を替えても窓の大きさが変わらないよう、高さは中身に合わせない (タブ列が動くと、
+        // 押そうとしたタブが逃げる)。ウィンドウに収まらなければ収まる高さ。中身が長ければスクロール
+        height: root.narrow ? parent.height : min(parent.height - 96px, 560px);
+        border-radius: root.narrow ? 0 : 12px;
+        background: Theme.bg-card;
+        border-width: root.narrow ? 0 : 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: Prefs.first-run ? @tr("Set library location") : @tr("Settings");
+
+        TouchArea { }
+
+        // 題名と × は、スクロールしない帯 (bar) に置く。Tab の順 (タブ列、中身、× の順) を保つため、
+        // 帯は中身より後ろに書き、位置は座標で決める。タブ列も帯の下で動かない
+        tabs := AppTabs {
+            x: root.narrow ? 12px : 24px;
+            y: bar.height;
+            width: parent.width - 2 * self.x;
+            label: @tr("Settings sections");
+            // 初回は「データ」を出さない (中身が無い)。その分、情報の位置が 1 つ前に来る
+            labels: Prefs.first-run
+                ? [@tr("General"), @tr("Library"), @tr("Sync"), @tr("About")]
+                : [@tr("General"), @tr("Library"), @tr("Sync"), @tr("Data"), @tr("About")];
+            current: Prefs.first-run && root.tab == 4 ? 3 : root.tab;
+            selected(index) => { root.tab = Prefs.first-run && index == 3 ? 4 : index; }
+        }
+
+        scroll := ScrollView {
+            y: bar.height + tabs.height;
+            height: parent.height - self.y;
+            content := VerticalLayout {
+                padding-left: root.narrow ? 20px : 32px;
+                padding-right: root.narrow ? 20px : 32px;
+                padding-top: 16px;
+                padding-bottom: root.narrow ? 20px : 32px;
+                spacing: 24px;
+                alignment: start;
+
+                // ---- 一般: 表示言語・テーマ ----
+                if root.tab == 0: Section {
+                    spacing: 24px;
+                    Section {
+                        Label {
+                            text: @tr("Language");
+                        }
+
+                        AppSelect {
+                            width: 260px;
+                            label: @tr("Language");
+                            model: Prefs.language-choices;
+                            current-index: Prefs.language-index;
+                            selected(index) => { Prefs.language-selected(index); }
+                        }
+                    }
+
+                    Section {
+                        Label {
+                            text: @tr("Theme");
+                        }
+
+                        AppSelect {
+                            width: 260px;
+                            label: @tr("Theme");
+                            model: [@tr("Use system setting"), @tr("Light"), @tr("Dark")];
+                            current-index: Prefs.theme-index;
+                            selected(index) => { Prefs.theme-selected(index); }
+                        }
+                    }
+                }
+
+                // ---- ライブラリ: 登録したライブラリ・場所と追加・縮小した表紙 ----
+                if root.tab == 1: Section {
+                    spacing: 24px;
+                    // 初回だけ、先に案内を出す
+                    init => {
+                        if Prefs.first-run {
+                            path.focus();
+                        }
+                    }
+
+                    if Prefs.first-run: Text {
+                        text: @tr("Welcome to Hayate Library. First, choose your e-book manager's library folder, or a folder of EPUB and comic (CBZ) files. The books inside are indexed and shown as a cover grid.");
+                        color: Theme.text;
+                        font-size: Theme.font-normal;
+                        wrap: word-wrap;
+                    }
+
+                    if Prefs.libraries.length > 0: Section {
+                        Label {
+                            text: @tr("Libraries");
+                        }
+
+                        Help {
+                            text: @tr("Give a library a name to show it by that name in the header. Without one, the folder name is used.");
+                        }
+
+                        for library in Prefs.libraries: LibraryRow {
+                            library: library;
+                            acted => { add-library.take-focus(); }
+                        }
+                    }
+
+                    Section {
+                        Label {
+                            text: @tr("Library location");
+                        }
+
+                        Help {
+                            text: @tr("Choose your e-book manager's library folder (the one that contains a folder per author) or a folder of EPUB and comic (CBZ) files, or enter its path.");
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            path := AppLineEdit {
+                                horizontal-stretch: 1;
+                                text <=> Prefs.path-text;
+                                placeholder-text: Prefs.path-placeholder;
+                                label: @tr("Library location");
+                                accepted => { Prefs.save(); }
+                            }
+
+                            AppButton {
+                                text: @tr("Choose folder");
+                                enabled: !Prefs.browsing;
+                                clicked => { Prefs.browse(); }
+                            }
+                        }
+
+                        if Prefs.source-note != 0 || Prefs.folder-missing: Help {
+                            text: {
+                                let source = Prefs.source-note == 1 ? @tr("Using the saved location.")
+                                    : Prefs.source-note == 2 ? @tr("Using the default location.")
+                                    : Prefs.source-note == 3 ? @tr("The default location has been filled in. If your library is somewhere else, choose that folder instead.")
+                                    : "";
+                                Prefs.folder-missing ? (source != "" ? source + " " : "") + @tr("This folder cannot be found right now.") : source
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            add-library := AppButton {
+                                text: Prefs.first-run ? @tr("Save and scan") : @tr("Add library");
+                                primary: true;
+                                enabled: !Prefs.saving;
+                                clicked => { Prefs.save(); }
+                            }
+                        }
+
+                        if Prefs.status.kind != StatusKind.none: StatusText {
+                            text: Messages.status(Prefs.status);
+                            is-error: Prefs.status.kind == StatusKind.error;
+                        }
+                    }
+
+                    Section {
+                        AppCheckbox {
+                            text: @tr("Keep scaled-down covers");
+                            checked <=> Prefs.cache-thumbnails;
+                            enabled: !Prefs.cache-busy;
+                            toggled => { Prefs.cache-toggled(self.checked); }
+                        }
+
+                        Help {
+                            text: @tr("Covers are scaled down to grid size before they are shown. Keeping the scaled-down copies means they do not have to be rebuilt the next time you open the app (this matters most when your library is on a NAS). Turning this off deletes the copies.");
+                        }
+
+                        if Prefs.cache-status.kind != StatusKind.none: StatusText {
+                            text: Messages.status(Prefs.cache-status);
+                            is-error: Prefs.cache-status.kind == StatusKind.error;
+                        }
+                    }
+                }
+
+                // ---- 同期 ----
+                if root.tab == 2: Section {
+                    Label {
+                        text: @tr("Sync between computers");
+                    }
+
+                    Text {
+                        text: Prefs.sync-folder != "" ? Prefs.sync-folder : @tr("Not syncing");
+                        color: Theme.text-muted;
+                        font-size: Theme.font-body;
+                        wrap: char-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        AppButton {
+                            text: Prefs.sync-folder != "" ? @tr("Choose another folder") : @tr("Choose a sync folder");
+                            enabled: !Prefs.sync-busy;
+                            clicked => { Prefs.choose-sync(); }
+                        }
+
+                        if Prefs.sync-folder != "": AppButton {
+                            text: @tr("Stop syncing");
+                            danger: true;
+                            enabled: !Prefs.sync-busy;
+                            clicked => { Prefs.stop-sync(); }
+                        }
+                    }
+
+                    Help {
+                        text: @tr("Pick a folder that a file sync service or a network share keeps in sync, and your reading statuses, favorites, ratings and collections, along with Hayate Reader's reading positions, bookmarks, notes and highlights, are shared with your other computers. A book is recognised by its file, wherever each computer keeps it, as long as the file is the same. Hayate Reader uses the same setting.");
+                    }
+
+                    if Prefs.sync-status.kind != StatusKind.none: StatusText {
+                        text: Messages.status(Prefs.sync-status);
+                        is-error: Prefs.sync-status.kind == StatusKind.error;
+                    }
+                }
+
+                // ---- データ: 本棚の管理・書き出し・重複の候補 (初回は出さない) ----
+                if root.tab == 3 && !Prefs.first-run: Section {
+                    spacing: 24px;
+                    if Organization.names.length > 0: ManageCollections {
+                        reveal(y, h) => {
+                            let top = scroll.absolute-position.y + 4px;
+                            let bottom = top + scroll.visible-height - 8px;
+                            let delta = y < top ? top - y : min(0px, bottom - y - h);
+                            scroll.content-y = clamp(scroll.content-y + delta,
+                                min(0px, scroll.visible-height - scroll.content-height), 0px);
+                        }
+                    }
+
+                    Section {
+                        Label {
+                            text: @tr("Export the book list");
+                        }
+
+                        Help {
+                            text: @tr("Writes the books in the list you are looking at (with its search, filters and order; a series is listed volume by volume) to a CSV or JSON file. You choose where to save it. To export every book, clear the search and filters first.");
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            AppButton {
+                                text: @tr("Export as CSV");
+                                enabled: !Prefs.export-busy;
+                                clicked => { Prefs.export-csv(); }
+                            }
+
+                            AppButton {
+                                text: @tr("Export as JSON");
+                                enabled: !Prefs.export-busy;
+                                clicked => { Prefs.export-json(); }
+                            }
+                        }
+
+                        if Prefs.export-status.kind != StatusKind.none: StatusText {
+                            text: Messages.status(Prefs.export-status);
+                            is-error: Prefs.export-status.kind == StatusKind.error;
+                            is-ok: Prefs.export-status.kind == StatusKind.ok;
+                        }
+                    }
+
+                    Section {
+                        Help {
+                            text: @tr("Books you may have more than once. Nothing is deleted here: look at the files in your file manager and decide which to keep. Same file means the contents are identical. Same title and author may be another format or edition.");
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            AppButton {
+                                text: @tr("Duplicate books");
+                                clicked => { Prefs.open-duplicates(); }
+                            }
+                        }
+                    }
+                }
+
+                // ---- 情報: ライセンス ----
+                if root.tab == 4: HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    AppButton {
+                        text: @tr("Licenses");
+                        clicked => { Prefs.open-licenses(); }
+                    }
+                }
+            }
+        }
+
+        bar := DialogBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            title: Prefs.first-run ? @tr("Set library location") : @tr("Settings");
+            inset: root.narrow ? 20px : 32px;
+            show-close: !Prefs.first-run;
+            close-label: @tr("Close");
+            divider: scroll.content-y < 0;
+            close => { Prefs.close(); }
+        }
+    }
+}
+
+/// ライセンス。設定の上に重ねて開く。条文は数百 KB あるので、かたまりに分けて
+/// ListView に並べる (見えているかたまりだけを組む)
+export component LicensesDialog inherits Rectangle {
+    property <bool> narrow: root.width <= 600px;
+    /// 条文の一覧が下にスクロールしているか (帯の下の区切りを出す)
+    property <bool> list-scrolled: false;
+
+    public function focus-first() {
+        bar.take-focus();
+    }
+
+    Scrim {
+        close => { Prefs.close-licenses(); }
+    }
+
+    Rectangle {
+        width: root.narrow ? parent.width : min(parent.width - 48px, 860px);
+        height: root.narrow ? parent.height : parent.height - 96px;
+        border-radius: root.narrow ? 0 : 12px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: @tr("Licenses");
+
+        TouchArea { }
+
+        // 題名と × は固定の帯 (bar)。Tab の順は元のまま (中身の後に ×)
+        VerticalLayout {
+            y: bar.height;
+            height: parent.height - bar.height;
+            padding-left: root.narrow ? 20px : 32px;
+            padding-right: root.narrow ? 20px : 32px;
+            padding-top: 8px;
+            padding-bottom: root.narrow ? 20px : 32px;
+            spacing: 16px;
+
+            if Prefs.licenses-state == 0: Help {
+                text: @tr("Loading…");
+            }
+            if Prefs.licenses-state == 2: StatusText {
+                text: @tr("The licenses could not be loaded.");
+                is-error: true;
+            }
+            // この画面を作った Slint の表示 (Slint の Royalty-free License が求める)。条文が
+            // 見えているときは、条文の一覧の先頭に置いてスクロールさせる (大きさは変えない。
+            // 固定の領域に置くと、小さな窓では条文がほとんど見えない)
+            if Prefs.licenses-state != 1: AboutSlint {
+                height: 160px;
+            }
+
+            if Prefs.licenses-state == 1: ListView {
+                vertical-stretch: 1;
+                changed content-y => { root.list-scrolled = self.content-y < 0; }
+                for chunk in Prefs.license-chunks: VerticalLayout {
+                    padding-bottom: 4px;
+                    spacing: 8px;
+                    if chunk.first && chunk.section == 0: AboutSlint {
+                        height: 160px;
+                    }
+                    if chunk.first: Text {
+                        text: chunk.section == 0 ? "Hayate Library"
+                            : chunk.section == 1 ? @tr("Software included in the app")
+                            : @tr("Libraries bundled in the AppImage");
+                        color: Theme.text;
+                        font-size: Theme.font-medium;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: chunk.text;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        bar := DialogBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            title: @tr("Licenses");
+            inset: root.narrow ? 20px : 32px;
+            close-label: @tr("Close");
+            divider: Prefs.licenses-state == 1 && list-scrolled;
+            close => { Prefs.close-licenses(); }
+        }
+    }
+}

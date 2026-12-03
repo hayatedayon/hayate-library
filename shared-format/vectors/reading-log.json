@@ -1,0 +1,725 @@
+{
+  "description": "読書の記録 (`reading-log.json`) の、日付の形と、端末の記録の足し方。Library が、この端末とほかの端末のファイルから、本ごとの時間と読み終えた日を出す規則。Reader は、`days` の日付の形だけをこの見本で確かめる (書くのは自分の端末の分だけで、足さない)。`merge` の各項目は、`devices` (端末ごとの、本の指紋 → `days` と `finishes`) と `manual` (Library で手で『読了』にした日時。指紋 → 1 つ) から、本ごとの `expect` を出す。時間 (`seconds`・`chars`) は端末をまたいで日ごとに足す (どの順でも同じ)。読み終えた日は、別々の端末が同じ読み通しを二重に数えないように、日時の古い方から順に見て、`windowHours` 時間より近く (ちょうどは近くない) 別の出どころの残した日時があれば落とす。同じ出どころ (同じ端末) どうしは近くても落とさない (読み直し)。同じ日時なら、端末の記録が手で付けたものより先。`day` は、書かれたローカルの日付のままで、日時から計算し直さない。 読み終えた日時 (finishes の at、手で付けた at) が「now + 24 時間 (constants.json の limits.futureSeconds)」より後のものは、先すぎるものとして、ほかの端末の記録なら足し合わせる前に外す (ちょうど now + 24 時間は先すぎない)。この端末の記録 (device が local のもの、手で付けた『読了』) の先すぎる日時は、外さず、日時を now にして足す (day は書かれたまま)。now は見本の先頭の now (2026-06-01T00:00:00.000Z)。日ごとの時間 (days) は日付で数えるので、この規則は当てない。",
+  "now": "2026-06-01T00:00:00.000Z",
+  "windowHours": 24,
+  "days": {
+    "valid": [
+      "2026-01-01",
+      "2024-02-29",
+      "2000-02-29",
+      "1970-01-01",
+      "9999-12-31",
+      "2026-12-31"
+    ],
+    "invalid": [
+      "",
+      "2026-1-1",
+      "2026-13-01",
+      "2026-00-10",
+      "2026-04-31",
+      "2023-02-29",
+      "1900-02-29",
+      "1969-12-31",
+      "2026/01/01",
+      "2026-01-011",
+      "20260101",
+      " 2026-01-01",
+      "2026-01-0a",
+      "２０２６-01-01"
+    ]
+  },
+  "merge": [
+    {
+      "name": "time is added across devices, per day",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "days": {
+                "2026-03-01": {
+                  "seconds": 600,
+                  "chars": 3000
+                },
+                "2026-03-02": {
+                  "seconds": 300
+                }
+              }
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "days": {
+                "2026-03-01": {
+                  "seconds": 60,
+                  "chars": 200
+                }
+              }
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "days": {
+                "2026-03-03": {
+                  "seconds": 30
+                }
+              }
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 960,
+          "chars": 3200,
+          "days": {
+            "2026-03-01": {
+              "seconds": 660,
+              "chars": 3200
+            },
+            "2026-03-02": {
+              "seconds": 300,
+              "chars": 0
+            }
+          },
+          "finishes": []
+        },
+        "v1:0:a8c7f832281a39c5": {
+          "seconds": 30,
+          "chars": 0,
+          "days": {
+            "2026-03-03": {
+              "seconds": 30,
+              "chars": 0
+            }
+          },
+          "finishes": []
+        }
+      }
+    },
+    {
+      "name": "a day's time from two devices may exceed a day (they were read at once)",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "days": {
+                "2026-03-01": {
+                  "seconds": 80000
+                }
+              }
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "days": {
+                "2026-03-01": {
+                  "seconds": 80000
+                }
+              }
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 160000,
+          "chars": 0,
+          "days": {
+            "2026-03-01": {
+              "seconds": 160000,
+              "chars": 0
+            }
+          },
+          "finishes": []
+        }
+      }
+    },
+    {
+      "name": "one device's finishes are all kept, even close together (a re-read of a short story)",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                },
+                {
+                  "at": "2026-03-01T11:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            },
+            {
+              "at": "2026-03-01T11:00:00.000Z",
+              "day": "2026-03-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the same read-through finished on two devices within 24 hours is one (the earlier)",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-02T09:00:00.000Z",
+                  "day": "2026-03-02"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "exactly 24 hours apart is two; one millisecond less is one",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-02T10:00:00.000Z",
+                  "day": "2026-03-02"
+                }
+              ]
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "finishes": [
+                {
+                  "at": "2026-03-02T09:59:59.999Z",
+                  "day": "2026-03-02"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            },
+            {
+              "at": "2026-03-02T10:00:00.000Z",
+              "day": "2026-03-02"
+            }
+          ]
+        },
+        "v1:0:a8c7f832281a39c5": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a chain is compared with the finishes kept, not the ones dropped",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T00:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T20:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "c",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-02T16:00:00.000Z",
+                  "day": "2026-03-02"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T00:00:00.000Z",
+              "day": "2026-03-01"
+            },
+            {
+              "at": "2026-03-02T16:00:00.000Z",
+              "day": "2026-03-02"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the day written is kept as it was written, even when the other device is in another time zone",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T20:00:00.000Z",
+                  "day": "2026-03-02"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-05T20:00:00.000Z",
+                  "day": "2026-03-05"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T20:00:00.000Z",
+              "day": "2026-03-02"
+            },
+            {
+              "at": "2026-03-05T20:00:00.000Z",
+              "day": "2026-03-05"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a finish set by hand counts unless a reader finish is within 24 hours",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [
+        {
+          "fingerprint": "v1:6:da01564fe7117561",
+          "at": "2026-03-01T12:00:00.000Z",
+          "day": "2026-03-01"
+        },
+        {
+          "fingerprint": "v1:0:a8c7f832281a39c5",
+          "at": "2026-03-04T12:00:00.000Z",
+          "day": "2026-03-04"
+        }
+      ],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            }
+          ]
+        },
+        "v1:0:a8c7f832281a39c5": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-04T12:00:00.000Z",
+              "day": "2026-03-04"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "at the same instant, the reader's finish is kept and the hand-set one is dropped",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-01T10:00:00.000Z",
+                  "day": "2026-03-01"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [
+        {
+          "fingerprint": "v1:6:da01564fe7117561",
+          "at": "2026-03-01T10:00:00.000Z",
+          "day": "2026-03-01"
+        }
+      ],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-01T10:00:00.000Z",
+              "day": "2026-03-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a hand-set finish before and after a reader finish: only the one within 24 hours is dropped",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-10T10:00:00.000Z",
+                  "day": "2026-03-10"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [
+        {
+          "fingerprint": "v1:6:da01564fe7117561",
+          "at": "2026-03-08T10:00:00.000Z",
+          "day": "2026-03-08"
+        }
+      ],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-08T10:00:00.000Z",
+              "day": "2026-03-08"
+            },
+            {
+              "at": "2026-03-10T10:00:00.000Z",
+              "day": "2026-03-10"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a finish later than now + 24 hours is not counted (any order)",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-03-10T10:00:00.000Z",
+                  "day": "2026-03-10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "9999-12-31T23:59:59.999Z",
+                  "day": "9999-12-31"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-03-10T10:00:00.000Z",
+              "day": "2026-03-10"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "exactly now + 24 hours is counted, one millisecond more is not",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "a",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-06-02T00:00:00.000Z",
+                  "day": "2026-06-02"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "2026-06-02T00:00:00.001Z",
+                  "day": "2026-06-02"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-06-02T00:00:00.000Z",
+              "day": "2026-06-02"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a hand-set finish later than now + 24 hours is kept with the time now (it is this device's)",
+      "anyOrder": true,
+      "devices": [],
+      "manual": [
+        {
+          "fingerprint": "v1:6:da01564fe7117561",
+          "at": "9999-12-31T23:59:59.999Z",
+          "day": "2026-06-01"
+        }
+      ],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-06-01T00:00:00.000Z",
+              "day": "2026-06-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a finish later than now + 24 hours on this device (local) is kept with the time now; on another device it is not counted (any order)",
+      "anyOrder": true,
+      "devices": [
+        {
+          "device": "local",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "9999-12-31T23:59:59.999Z",
+                  "day": "2026-05-31"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "device": "b",
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "finishes": [
+                {
+                  "at": "9999-12-31T23:59:59.999Z",
+                  "day": "9999-12-31"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "manual": [],
+      "expect": {
+        "v1:6:da01564fe7117561": {
+          "seconds": 0,
+          "chars": 0,
+          "days": {},
+          "finishes": [
+            {
+              "at": "2026-06-01T00:00:00.000Z",
+              "day": "2026-05-31"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

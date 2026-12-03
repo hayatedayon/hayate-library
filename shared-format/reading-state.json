@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "books": {
+    "/home/user/Books/Natsume/Neko.epub": {
+      "path": "/home/user/Books/Natsume/Neko.epub",
+      "identifier": "urn:uuid:0e4b0a44-5a0e-4d3b-9d52-6a1c3f0a1e01",
+      "fingerprint": "v1:6:da01564fe7117561",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        { "name": "夏目漱石", "role": "aut" },
+        { "name": "Jane Roe", "role": "trl" }
+      ],
+      "chapterIndex": 3,
+      "pageInChapter": 2,
+      "chapterProgress": 0.25,
+      "chapterTextOffset": 1200,
+      "progress": 0.4,
+      "finished": false,
+      "lastReadAt": "2026-01-02T03:04:05.678Z"
+    }
+  },
+  "forgotten": {
+    "/home/user/Books/Old.epub": {
+      "path": "/home/user/Books/Old.epub",
+      "identifier": "urn:isbn:9780000000002",
+      "fingerprint": "v1:0:a8c7f832281a39c5",
+      "forgottenAt": "2026-01-03T00:00:00.000Z"
+    }
+  }
+}

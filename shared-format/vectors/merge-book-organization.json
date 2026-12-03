@@ -1,0 +1,543 @@
+{
+  "description": "日時が新しい項目を残し、同時刻の取り消しを優先する。名前が同じ別 ID は別の本棚。 futureCases は日時が「now + 24 時間 (constants.json の limits.futureSeconds)」より後の変更を無いものとして扱う規則の見本 (ちょうど now + 24 時間は使う)。records をどの順に合わせても expected になる。local があるものは、この端末の変更 (先すぎる日時も消さず、日時を now にして、records のほかの端末の変更と合わせる。now と同じ日時なら取り消しが優先、値同士は一定の順)。now は項目の now、無ければ先頭の now (2026-01-10T00:00:00.000Z)。",
+  "now": "2026-01-10T00:00:00.000Z",
+  "records": [
+    {
+      "collections": {
+        "0123456789abcdef0123456789abcdef": {
+          "value": "読書会",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        }
+      },
+      "books": {
+        "v1:6:da01564fe7117561": {
+          "favorite": {
+            "value": true,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "rating": {
+            "value": 2,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "memberships": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": true,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "collections": {
+        "0123456789abcdef0123456789abcdef": {
+          "value": null,
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "0123456789abcdef0123456789abcdee": {
+          "value": "読書会",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        }
+      },
+      "books": {
+        "v1:6:da01564fe7117561": {
+          "favorite": {
+            "value": null,
+            "updatedAt": "2026-01-02T00:00:00.000Z"
+          },
+          "rating": {
+            "value": 5,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "memberships": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": null,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            },
+            "0123456789abcdef0123456789abcdee": {
+              "value": true,
+              "updatedAt": "2026-01-03T00:00:00.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "collections": {
+        "0123456789abcdef0123456789abcdee": {
+          "value": "読書会",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        }
+      },
+      "books": {
+        "v1:6:da01564fe7117561": {
+          "favorite": {
+            "value": true,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "rating": {
+            "value": 3,
+            "updatedAt": "2026-01-02T00:00:00.000Z"
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "collections": {
+      "0123456789abcdef0123456789abcdef": {
+        "value": null,
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      },
+      "0123456789abcdef0123456789abcdee": {
+        "value": "読書会",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    "books": {
+      "v1:6:da01564fe7117561": {
+        "favorite": {
+          "value": null,
+          "updatedAt": "2026-01-02T00:00:00.000Z"
+        },
+        "rating": {
+          "value": 3,
+          "updatedAt": "2026-01-02T00:00:00.000Z"
+        },
+        "memberships": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": null,
+            "updatedAt": "2026-01-02T00:00:00.000Z"
+          },
+          "0123456789abcdef0123456789abcdee": {
+            "value": true,
+            "updatedAt": "2026-01-03T00:00:00.000Z"
+          }
+        }
+      }
+    }
+  },
+  "futureCases": [
+    {
+      "name": "changes dated more than a day ahead of now are not taken, whichever device they come from (the limit itself is)",
+      "records": [
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": "読書会",
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "rating": {
+                "value": 3,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "memberships": {
+                "0123456789abcdef0123456789abcdef": {
+                  "value": true,
+                  "updatedAt": "2026-01-02T00:00:00.000Z"
+                }
+              }
+            }
+          }
+        },
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": null,
+              "updatedAt": "9999-12-31T23:59:59.999Z"
+            },
+            "0123456789abcdef0123456789abcdee": {
+              "value": "先すぎる棚",
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": null,
+                "updatedAt": "9999-12-31T23:59:59.999Z"
+              },
+              "rating": {
+                "value": 5,
+                "updatedAt": "2026-01-11T00:00:00.000Z"
+              },
+              "memberships": {
+                "0123456789abcdef0123456789abcdef": {
+                  "value": null,
+                  "updatedAt": "2026-01-11T00:00:00.001Z"
+                }
+              }
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": "読書会",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        },
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            },
+            "rating": {
+              "value": 5,
+              "updatedAt": "2026-01-11T00:00:00.000Z"
+            },
+            "memberships": {
+              "0123456789abcdef0123456789abcdef": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the same records while now is earlier: a far future change is still not taken",
+      "records": [
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": "読書会",
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "rating": {
+                "value": 3,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "memberships": {
+                "0123456789abcdef0123456789abcdef": {
+                  "value": true,
+                  "updatedAt": "2026-01-02T00:00:00.000Z"
+                }
+              }
+            }
+          }
+        },
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdee": {
+              "value": "先すぎる棚",
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": null,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": "読書会",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        },
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            },
+            "rating": {
+              "value": 3,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            },
+            "memberships": {
+              "0123456789abcdef0123456789abcdef": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "time catches up: the same records are used once now is later (now moves forward)",
+      "now": "2099-01-01T00:00:00.000Z",
+      "records": [
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": "読書会",
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "rating": {
+                "value": 3,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "memberships": {
+                "0123456789abcdef0123456789abcdef": {
+                  "value": true,
+                  "updatedAt": "2026-01-02T00:00:00.000Z"
+                }
+              }
+            }
+          }
+        },
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdee": {
+              "value": "先すぎる棚",
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": null,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            },
+            "v1:0:a8c7f832281a39c5": {
+              "favorite": {
+                "value": true,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": "読書会",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "0123456789abcdef0123456789abcdee": {
+            "value": "先すぎる棚",
+            "updatedAt": "2099-01-01T00:00:00.000Z"
+          }
+        },
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": null,
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            },
+            "rating": {
+              "value": 3,
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            },
+            "memberships": {
+              "0123456789abcdef0123456789abcdef": {
+                "value": true,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              }
+            }
+          },
+          "v1:0:a8c7f832281a39c5": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "this device's far future changes are kept with the time now, and beat another device's older ones",
+      "local": {
+        "collections": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": "読書会",
+            "updatedAt": "9999-12-31T23:59:59.999Z"
+          }
+        },
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            },
+            "rating": {
+              "value": 4,
+              "updatedAt": "2026-01-03T00:00:00.000Z"
+            },
+            "memberships": {
+              "0123456789abcdef0123456789abcdef": {
+                "value": true,
+                "updatedAt": "2099-01-01T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "collections": {
+            "0123456789abcdef0123456789abcdef": {
+              "value": "別の名前",
+              "updatedAt": "2026-01-02T00:00:00.000Z"
+            }
+          },
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": null,
+                "updatedAt": "2026-01-02T00:00:00.000Z"
+              },
+              "rating": {
+                "value": 2,
+                "updatedAt": "2026-01-04T00:00:00.000Z"
+              },
+              "memberships": {
+                "0123456789abcdef0123456789abcdef": {
+                  "value": null,
+                  "updatedAt": "2026-01-02T00:00:00.000Z"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": "読書会",
+            "updatedAt": "2026-01-10T00:00:00.000Z"
+          }
+        },
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2026-01-10T00:00:00.000Z"
+            },
+            "rating": {
+              "value": 2,
+              "updatedAt": "2026-01-04T00:00:00.000Z"
+            },
+            "memberships": {
+              "0123456789abcdef0123456789abcdef": {
+                "value": true,
+                "updatedAt": "2026-01-10T00:00:00.000Z"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "this device's far future change still loses to another device's change dated after now (within a day)",
+      "local": {
+        "collections": {},
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": true,
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "collections": {},
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "favorite": {
+                "value": null,
+                "updatedAt": "2026-01-10T12:00:00.000Z"
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {},
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "favorite": {
+              "value": null,
+              "updatedAt": "2026-01-10T12:00:00.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "this device's far future change stays, with the time now, when no other device has a usable one",
+      "local": {
+        "collections": {},
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "rating": {
+              "value": 5,
+              "updatedAt": "2099-01-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "collections": {},
+          "books": {
+            "v1:6:da01564fe7117561": {
+              "rating": {
+                "value": 1,
+                "updatedAt": "9999-12-31T23:59:59.999Z"
+              }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "collections": {},
+        "books": {
+          "v1:6:da01564fe7117561": {
+            "rating": {
+              "value": 5,
+              "updatedAt": "2026-01-10T00:00:00.000Z"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

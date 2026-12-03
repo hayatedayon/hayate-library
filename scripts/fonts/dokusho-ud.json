@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/hayatedayon/dokusho-ud-fonts",
+  "tag": "v1.1.3",
+  "release": "https://github.com/hayatedayon/dokusho-ud-fonts/releases/tag/v1.1.3",
+  "files": {
+    "DokushoUDGothic-Bold.ttf": "60e5c69c887592e4c067de957c47dc2e1e0c4ee46b9091e6814895779ab51997",
+    "DokushoUDGothic-Regular.ttf": "f0fe7bf83097e4d31d5487e094e75706bee299b54521a17d0f47ae316c6f4f06",
+    "OFL.txt": "d3d1dd96390ce55433890d3f9ada902e8d36d2b3c068bd57adfed332db12fe55"
+  }
+}

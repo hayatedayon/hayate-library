@@ -1,0 +1,55 @@
+version: 2
+updates:
+  # いつもの更新をまとめて、パッケージごとにプルリクエストを開かないようにする。
+  # セキュリティの更新はクールダウンで遅らせない。npm の依存は無い (Node は道具と e2e だけ)。
+  #
+  # メジャー更新と Slint の更新は、このプルリクエストに入れず、Dependabot にも任せない
+  # (ignore)。入れると 1 つずつプルリクエストが立ち、そのたびに CI が (Windows・macOS を含めて)
+  # まるごと動く。手元で 1 つずつ上げる: `npm run deps:update` が、範囲の外にある新しい版の
+  # 一覧を最後に出す (CONTRIBUTING.md の「依存の更新」)。
+  #
+  # Slint (slint・slint-build) は Cargo.toml で `=` に固定してある (winit のウィンドウを直接
+  # 触るため。上げるときは画面を確かめる)。dependabot-core の cargo の requirements_updater.rb は、
+  # `=` の固定を新しい版に書き換える (`=1.19.0` → `=1.20.0`) ので、何もしなければ Slint の
+  # マイナー更新が、まとめのプルリクエストに混ざる。Slint のマイナー更新は rust-version を
+  # 上げることが多く (1.19 は 1.95)、msrv のジョブも落ちるので、マイナーとメジャーは ignore
+  # する (パッチは通す)。Dependabot が `=` の固定をどう解決するかは、実際に動かして確かめていない
+  # (公開前で動かせない)。Slint の新しい版は `npm run deps:update` が出す。
+  # 脆弱性の警告 (Dependabot alerts) は、この設定に関係なく出る。セキュリティ更新のプルリクエストに
+  # ignore が効くかは、公式の文書に書かれていないので確かめていない。
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: '*'
+        update-types:
+          - version-update:semver-major
+      - dependency-name: slint
+        update-types:
+          - version-update:semver-minor
+      - dependency-name: slint-build
+        update-types:
+          - version-update:semver-minor
+    groups:
+      cargo:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+
+  # Actions はコミットの SHA で固定してあるので、これが最新に保つ。
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - '*'

@@ -1,0 +1,214 @@
+// 同じ本が複数ある候補の画面。設定の上に重ねて開く (統計・ライセンスと同じ)。
+//
+// 同じファイル (中身が同じ) と、題名と著者が同じ本 (形式違い・版違いの候補) を、組ごとに
+// 並べる。本の題名・著者・パスはファイルから読んだ信頼できない値なので、Text に文字として出す
+// だけ。消す操作は無い (どれを残すかは、利用者が自分のファイルマネージャで決める)。
+// 組は数百になることもあるので、ListView で見えている行だけを組む。
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Duplicates, DuplicateRow, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { DialogBar, FocusRing, Help, Label, Scrim, StatusText } from "widgets.slint";
+
+/// 組の見出し
+component GroupHeading inherits Rectangle {
+    in property <DuplicateRow> item;
+    height: 40px;
+    accessible-role: text;
+    accessible-label: heading.text;
+    heading := Text {
+        x: 0;
+        y: 14px;
+        width: parent.width;
+        text: root.item.kind == 0
+            ? @tr("Same file: {n} copy" | "Same file: {n} copies" % root.item.count)
+            : @tr("Same title and author: {n} book" | "Same title and author: {n} books" % root.item.count);
+        color: Theme.text;
+        font-size: Theme.font-normal;
+        font-weight: 700;
+        overflow: elide;
+    }
+}
+
+/// 組の中の 1 冊。押す (Enter・Space) と、その本の詳細を開く
+component CopyRow inherits Rectangle {
+    in property <DuplicateRow> item;
+    callback open();
+    callback reveal(length, length);
+
+    min-height: 52px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.bg-hover : transparent;
+    accessible-role: button;
+    accessible-label: item.title + ", " + item.path + ", " + item.format + ", " + item.size;
+    accessible-action-default => { root.open(); }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.item.authors != "" ? root.item.title + @tr(" · ") + root.item.authors : root.item.title;
+                color: Theme.accent;
+                font-size: Theme.font-body;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.item.path;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+
+        Text {
+            text: root.item.format + @tr(" · ") + root.item.size;
+            color: Theme.text;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            accessible-role: none;
+        }
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    property <bool> focused: focus.has-focus;
+    changed focused => {
+        if focused {
+            root.reveal(root.absolute-position.y, root.height);
+        }
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.open();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.open();
+        }
+    }
+}
+
+export component DuplicatesDialog inherits Rectangle {
+    property <bool> narrow: root.width <= 600px;
+    property <length> inset: narrow ? 16px : 32px;
+    /// 一覧が下にスクロールしているか (帯の下の区切りを出す)
+    property <bool> list-scrolled: false;
+
+    public function focus-first() {
+        bar.take-focus();
+    }
+
+    Scrim {
+        close => { Duplicates.close(); }
+    }
+
+    Rectangle {
+        width: root.narrow ? parent.width : min(parent.width - 48px, 860px);
+        height: root.narrow ? parent.height : parent.height - 96px;
+        border-radius: root.narrow ? 0 : 12px;
+        background: Theme.bg-card;
+        border-width: root.narrow ? 0 : 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: @tr("Duplicate books");
+
+        TouchArea { }
+
+        // 題名と × は固定の帯 (bar)。Tab の順 (中身の後に ×) を保つため、帯は中身より後ろに書く
+        VerticalLayout {
+            y: bar.height;
+            height: parent.height - bar.height;
+            padding-left: root.inset;
+            padding-right: root.inset;
+            padding-top: 8px;
+            padding-bottom: root.inset;
+            spacing: 8px;
+
+            if !Duplicates.loaded && Duplicates.error.code == "": Help {
+                text: @tr("Checking your books…");
+            }
+            if Duplicates.error.code != "": StatusText {
+                text: @tr("Failed to check: {0}", Messages.error(Duplicates.error.code, Duplicates.error.detail));
+                is-error: true;
+            }
+
+            if Duplicates.loaded: VerticalLayout {
+                spacing: 4px;
+                Help {
+                    text: @tr("Books you may have more than once. Nothing is deleted here: look at the files in your file manager and decide which to keep. Same file means the contents are identical. Same title and author may be another format or edition.");
+                }
+
+                if Duplicates.rows.length == 0: Label {
+                    text: @tr("No duplicates were found.");
+                }
+                if Duplicates.rows.length > 0: Label {
+                    text: @tr("{n} group of the same file" | "{n} groups of the same file" % Duplicates.same-file-groups)
+                        + @tr(" · ")
+                        + @tr("{n} group with the same title and author" | "{n} groups with the same title and author" % Duplicates.same-title-groups);
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+                if Duplicates.unreadable > 0: StatusText {
+                    text: @tr("{n} file could not be read and was not checked. Check that the library is connected." | "{n} files could not be read and were not checked. Check that the library is connected." % Duplicates.unreadable);
+                }
+            }
+
+            if Duplicates.loaded && Duplicates.rows.length > 0: list := ListView {
+                vertical-stretch: 1;
+                changed content-y => { root.list-scrolled = self.content-y < 0; }
+                for row in Duplicates.rows: Rectangle {
+                    height: row.kind == 2 ? 52px : 40px;
+                    if row.kind != 2: GroupHeading {
+                        item: row;
+                    }
+                    if row.kind == 2: CopyRow {
+                        item: row;
+                        open => { Duplicates.open-book(row.id); }
+                        reveal(y, h) => {
+                            let top = list.absolute-position.y + 2px;
+                            let bottom = top + list.visible-height - 4px;
+                            let delta = y < top ? top - y : min(0px, bottom - y - h);
+                            list.content-y = clamp(list.content-y + delta,
+                                min(0px, list.visible-height - list.content-height), 0px);
+                        }
+                    }
+                }
+            }
+        }
+
+        bar := DialogBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            title: @tr("Duplicate books");
+            inset: root.inset;
+            close-label: @tr("Close");
+            divider: root.list-scrolled;
+            close => { Duplicates.close(); }
+        }
+    }
+}

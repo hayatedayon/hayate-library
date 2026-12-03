@@ -1,0 +1,430 @@
+{
+  "description": "本の指紋 (fingerprint.rs)。bytes は短い規則: length 個のバイトで、i 番目 (0 から) は (i*mul+add) mod mod。set は [位置, 値] で上書き。utf8 はその文字列の UTF-8。",
+  "fingerprints": [
+    {
+      "name": "empty",
+      "bytes": {
+        "length": 0,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:0:a8c7f832281a39c5"
+    },
+    {
+      "name": "one byte",
+      "bytes": {
+        "length": 1,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:1:529a2cdc8ff533ac"
+    },
+    {
+      "name": "text hayate",
+      "bytes": {
+        "utf8": "hayate"
+      },
+      "fingerprint": "v1:6:da01564fe7117561"
+    },
+    {
+      "name": "text japanese",
+      "bytes": {
+        "utf8": "吾輩は猫である"
+      },
+      "fingerprint": "v1:15:b45851901fff1558"
+    },
+    {
+      "name": "one byte less than 64 KiB",
+      "bytes": {
+        "length": 65535,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:ffff:5066263266145b4a"
+    },
+    {
+      "name": "exactly 64 KiB",
+      "bytes": {
+        "length": 65536,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:10000:2971e109e95d3949"
+    },
+    {
+      "name": "one byte more than 64 KiB",
+      "bytes": {
+        "length": 65537,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:10001:c56d47a4aaf42e77"
+    },
+    {
+      "name": "head and a short tail (tail 34464 bytes)",
+      "bytes": {
+        "length": 100000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:186a0:2900ec3c66927bd7"
+    },
+    {
+      "name": "one byte less than 128 KiB",
+      "bytes": {
+        "length": 131071,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:1ffff:90ffce79486d4980"
+    },
+    {
+      "name": "exactly 128 KiB: head and tail just touch",
+      "bytes": {
+        "length": 131072,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:20000:a15bf62bbc4c3052"
+    },
+    {
+      "name": "one byte more than 128 KiB: one byte is skipped",
+      "bytes": {
+        "length": 131073,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:20001:9ded5c034104b34e"
+    },
+    {
+      "name": "192 KiB",
+      "bytes": {
+        "length": 196608,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:30000:b352002ca0aa497e"
+    },
+    {
+      "name": "300000 bytes",
+      "bytes": {
+        "length": 300000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:493e0:cf102c54f57b9c54"
+    },
+    {
+      "name": "1 MiB and 17 bytes",
+      "bytes": {
+        "length": 1048593,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:100011:67e4d24ddd15786d"
+    },
+    {
+      "name": "another byte pattern, 200000 bytes",
+      "bytes": {
+        "length": 200000,
+        "mul": 7,
+        "add": 3,
+        "mod": 256
+      },
+      "fingerprint": "v1:30d40:4ae27aa2987946ad"
+    },
+    {
+      "name": "all zero, 200000 bytes",
+      "bytes": {
+        "length": 200000,
+        "mul": 0,
+        "add": 0,
+        "mod": 1
+      },
+      "fingerprint": "v1:30d40:346bbb8b3da146ad"
+    },
+    {
+      "name": "all zero, 200001 bytes (only the length differs)",
+      "bytes": {
+        "length": 200001,
+        "mul": 0,
+        "add": 0,
+        "mod": 1
+      },
+      "fingerprint": "v1:30d41:fb420d1bd98e15d0"
+    },
+    {
+      "name": "400000 bytes, untouched",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251
+      },
+      "fingerprint": "v1:61a80:7aa40011a9be94cd"
+    },
+    {
+      "name": "400000 bytes, last byte of the head changed",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            65535,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:61a80:4196634379b947be"
+    },
+    {
+      "name": "400000 bytes, first unsampled byte changed",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            65536,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:61a80:7aa40011a9be94cd"
+    },
+    {
+      "name": "400000 bytes, last unsampled byte changed",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            334463,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:61a80:7aa40011a9be94cd"
+    },
+    {
+      "name": "400000 bytes, first byte of the tail changed",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            334464,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:61a80:19cb58fcecdbffa4"
+    },
+    {
+      "name": "400000 bytes, last byte changed",
+      "bytes": {
+        "length": 400000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            399999,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:61a80:7aa46311a9bf3d06"
+    },
+    {
+      "name": "131073 bytes, the skipped byte changed",
+      "bytes": {
+        "length": 131073,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            65536,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:20001:9ded5c034104b34e"
+    },
+    {
+      "name": "131073 bytes, the first byte of the tail changed",
+      "bytes": {
+        "length": 131073,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            65537,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:20001:547dda452c577281"
+    },
+    {
+      "name": "131072 bytes, the first byte of the tail changed",
+      "bytes": {
+        "length": 131072,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            65536,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:20000:cbe2a06d5ef897aa"
+    },
+    {
+      "name": "100000 bytes, a byte in the overlap region",
+      "bytes": {
+        "length": 100000,
+        "mul": 1,
+        "add": 0,
+        "mod": 251,
+        "set": [
+          [
+            70000,
+            1
+          ]
+        ]
+      },
+      "fingerprint": "v1:186a0:fcc1baee3b138598"
+    }
+  ],
+  "validity": [
+    {
+      "value": "v1:0:a8c7f832281a39c5",
+      "isValid": true,
+      "lengthOf": 0
+    },
+    {
+      "value": "v1:6:da01564fe7117561",
+      "isValid": true,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:493e0:cf102c54f57b9c54",
+      "isValid": true,
+      "lengthOf": 300000
+    },
+    {
+      "value": "v1:ffffffffffffffff:0123456789abcdef",
+      "isValid": true,
+      "lengthOf": 18446744073709551615
+    },
+    {
+      "value": "v1:6:DA01564FE7117561",
+      "isValid": true,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:6:da01564fe7117561:x",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:6:da01564fe711756",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:6:da01564fe71175611",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:6:da01564fe711756g",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1::da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v1:6",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "v1:",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v1",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v1:10000000000000000:da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v1:g:da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v2:6:da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "V1:6:da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": " v1:6:da01564fe7117561",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "v1:6:da01564fe7117561 ",
+      "isValid": false,
+      "lengthOf": 6
+    },
+    {
+      "value": "",
+      "isValid": false,
+      "lengthOf": null
+    },
+    {
+      "value": "nope",
+      "isValid": false,
+      "lengthOf": null
+    }
+  ]
+}

@@ -1,0 +1,383 @@
+//! 本の一覧。
+//!
+//! 一覧は [`PAGE_SIZE`] 件ずつ読み込み、見えている行が読み込んだ分の終わりに近づいたら
+//! 続きを読む。表示を切り替える (検索・並べ替え・シリーズを開く) たびに `seq` を増やし、
+//! 切り替えた後に届いた古い結果は捨てる。これが無いと、検索語を続けて打ったときに
+//! 前の結果が後から上書きしてしまう。
+//!
+//! 画面に渡すのは 1 行に `columns` 枚ずつ並べた行で、[`GridModel`] が読み込んだ本から
+//! その場で作る。ListView は見えている行のカードだけを作る。行の高さはそろえてあるので、
+//! 画面はスクロール位置から見えている行を知らせてくる (`visible_rows_changed`)。その行と
+//! 前後の少しの表紙だけを読み、離れた行の表紙は手放す (images.rs)。
+//!
+//! シリーズを開くときは、開く前の一覧を `parent` に取っておく。戻るときに読み込み直さずに、
+//! スクロール位置と選んでいたカードまで元に戻せる。
+
+use std::rc::Rc;
+
+use slint::{ComponentHandle, Model};
+
+use super::preferences::Preferences;
+use super::{Controller, Library, Organization, ViewMode};
+use crate::library::{BookSummary, Facets, SeriesGroup, Volume};
+
+mod cards;
+mod controls;
+mod covers;
+mod libraries;
+mod load;
+mod model;
+mod series;
+
+pub use libraries::library_short_names;
+pub use model::{format_index, reading_of, tint_for, GridModel};
+
+/// 読書状態の絞り込みの値。Rust の library::query の Status と同じ
+const STATUSES: [Option<&str>; 4] = [None, Some("unread"), Some("reading"), Some("finished")];
+
+/// 一覧の 1 件。本 1 冊か、シリーズでまとめたもの
+pub enum Item {
+    Book(BookSummary),
+    Group(SeriesGroup),
+}
+
+impl Item {
+    /// 表紙や題名に使う本。シリーズでは最初の巻
+    fn book(&self) -> &BookSummary {
+        match self {
+            Item::Book(book) => book,
+            Item::Group(group) => &group.book,
+        }
+    }
+
+    /// 表紙を出す本の ID。表紙の無い本は None
+    fn cover_id(&self) -> Option<i64> {
+        let book = self.book();
+        book.has_cover.then_some(book.id)
+    }
+}
+
+/// 絞り込み
+#[derive(Clone, Default)]
+pub struct Filters {
+    /// すべて持つ本だけを出す (AND)
+    tags: Vec<String>,
+    author: Option<String>,
+    publisher: Option<String>,
+    /// [`STATUSES`] の番号
+    status: usize,
+    favorite: bool,
+    min_rating: Option<u8>,
+    collection: Option<String>,
+}
+
+impl Filters {
+    fn count(&self) -> usize {
+        self.tags.len()
+            + usize::from(self.author.is_some())
+            + usize::from(self.publisher.is_some())
+            + usize::from(self.status != 0)
+            + usize::from(self.favorite)
+            + usize::from(self.min_rating.is_some())
+            + usize::from(self.collection.is_some())
+    }
+}
+
+/// 開いているシリーズ
+struct Series {
+    key: String,
+    name: String,
+}
+
+/// シリーズを開く前の一覧
+struct ParentView {
+    items: Vec<Item>,
+    total: usize,
+    content_y: f32,
+    selected: i32,
+}
+
+pub struct ListState {
+    items: Vec<Item>,
+    total: usize,
+    query: String,
+    sort: (&'static str, &'static str),
+    group_series: bool,
+    filters: Filters,
+    series: Option<Series>,
+    parent: Option<ParentView>,
+    /// 一覧を読み込み直すたびに増やす
+    seq: u64,
+    /// 最初のページを表示し終えた一覧の seq。読み込み直している間は続きを読まない
+    loaded_seq: u64,
+    loading_more: bool,
+    /// シリーズの「続きを読む」を問い合わせるたびに増やす
+    continue_seq: u64,
+    continue_volume: Option<Volume>,
+    /// 絞り込みの候補。開いたときに 1 度だけ取りに行き、スキャンの後に捨てる
+    filter_choices: Option<Facets>,
+    filters_open: bool,
+    columns: usize,
+    /// 行のモデルを作ってから ListView が並べ始めた行 (見えている先頭の行) のうち、いちばん下の
+    /// もの。一覧を入れ替えるときに、モデルを作り直すかを決める ([`Controller::reset_rows`])
+    deepest_row: usize,
+    /// 見えている行 (最初と最後)
+    visible: (usize, usize),
+    /// 読み込み直したときに置き換わった前の一覧。読み込みの後の手続き (`then`) の間だけ持つ
+    replaced: Vec<Item>,
+    replaced_total: usize,
+    /// 読み込み直した後に呼ぶ手続きと、その読み込みの seq
+    then: Option<(u64, Then)>,
+}
+
+/// 読み込み直した後に呼ぶ手続き
+type Then = Box<dyn FnOnce(&Rc<Controller>)>;
+
+impl ListState {
+    pub fn new(preferences: &Preferences) -> Self {
+        ListState {
+            items: Vec::new(),
+            total: 0,
+            query: String::new(),
+            sort: preferences.sort(),
+            group_series: preferences.group_series,
+            filters: Filters::default(),
+            series: None,
+            parent: None,
+            seq: 0,
+            loaded_seq: 0,
+            loading_more: false,
+            continue_seq: 0,
+            continue_volume: None,
+            filter_choices: None,
+            filters_open: false,
+            columns: 1,
+            deepest_row: 0,
+            visible: (0, 0),
+            replaced: Vec::new(),
+            replaced_total: 0,
+            then: None,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        self.items.len().div_ceil(self.columns.max(1))
+    }
+
+    fn grouped(&self) -> bool {
+        self.group_series && self.series.is_none()
+    }
+
+    /// 今の一覧の検索・絞り込み・並び順 (書誌の書き出しに使う。シリーズの中だけには絞らず、
+    /// 件数も決めない)
+    pub fn export_query(&self) -> crate::library::QueryParams {
+        let filters = &self.filters;
+        crate::library::QueryParams {
+            q: (!self.query.is_empty()).then(|| self.query.clone()),
+            tags: Some(filters.tags.clone()),
+            author: filters.author.clone(),
+            publisher: filters.publisher.clone(),
+            status: STATUSES[filters.status].map(str::to_string),
+            favorite: filters.favorite,
+            min_rating: filters.min_rating,
+            collection: filters.collection.clone(),
+            sort: Some(self.sort.0.to_string()),
+            order: Some(self.sort.1.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// 検索か絞り込みで一覧を狭めているか
+    fn narrowed(&self) -> bool {
+        !self.query.is_empty() || self.filters.count() > 0
+    }
+}
+
+/// 読み込んだ一覧
+enum Loaded {
+    Books(crate::library::BookList),
+    Groups(crate::library::GroupList),
+}
+
+impl Controller {
+    pub(super) fn wire_list(self: &Rc<Self>) {
+        let library = self.window.global::<Library>();
+        let weak = Rc::downgrade(self);
+        let this = move || weak.upgrade();
+
+        let c = this.clone();
+        library.on_search_edited(move |text| {
+            if let Some(controller) = c() {
+                controller.search_edited(text.to_string());
+            }
+        });
+        let c = this.clone();
+        library.on_sort_selected(move |index| {
+            if let Some(controller) = c() {
+                controller.sort_selected(index);
+            }
+        });
+        let c = this.clone();
+        library.on_view_selected(move |index| {
+            if let Some(controller) = c() {
+                controller.view_selected(index);
+            }
+        });
+        let c = this.clone();
+        library.on_library_selected(move |index| {
+            if let Some(controller) = c() {
+                controller.library_selected(index);
+            }
+        });
+        let c = this.clone();
+        library.on_toggle_group_series(move || {
+            if let Some(controller) = c() {
+                controller.toggle_group_series();
+            }
+        });
+        let c = this.clone();
+        library.on_toggle_filters(move || {
+            if let Some(controller) = c() {
+                controller.toggle_filters();
+            }
+        });
+        let c = this.clone();
+        library.on_status_filter_selected(move |index| {
+            if let Some(controller) = c() {
+                controller.change_filters(|filters| {
+                    filters.status = usize::try_from(index).unwrap_or(0).min(STATUSES.len() - 1);
+                });
+            }
+        });
+        let c = this.clone();
+        library.on_favorite_filter_toggled(move || {
+            if let Some(controller) = c() {
+                controller.change_filters(|filters| filters.favorite = !filters.favorite);
+            }
+        });
+        let c = this.clone();
+        library.on_rating_filter_selected(move |index| {
+            if let Some(controller) = c() {
+                let value = u8::try_from(index)
+                    .ok()
+                    .filter(|value| (1..=5).contains(value));
+                controller.change_filters(|filters| filters.min_rating = value);
+            }
+        });
+        let c = this.clone();
+        library.on_collection_filter_selected(move |index| {
+            if let Some(controller) = c() {
+                let catalog = controller.window.global::<Organization>().get_catalog();
+                let id = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| catalog.row_data(index))
+                    .map(|choice| choice.id.to_string());
+                controller.change_filters(|filters| filters.collection = id);
+            }
+        });
+        let c = this.clone();
+        library.on_author_selected(move |index| {
+            if let Some(controller) = c() {
+                let name = controller.choice_name(index, |facets| &facets.authors);
+                controller.change_filters(|filters| filters.author = name);
+            }
+        });
+        let c = this.clone();
+        library.on_publisher_selected(move |index| {
+            if let Some(controller) = c() {
+                let name = controller.choice_name(index, |facets| &facets.publishers);
+                controller.change_filters(|filters| filters.publisher = name);
+            }
+        });
+        let c = this.clone();
+        library.on_tag_toggled(move |tag| {
+            if let Some(controller) = c() {
+                let tag = tag.to_string();
+                controller.change_filters(|filters| {
+                    if let Some(at) = filters.tags.iter().position(|t| *t == tag) {
+                        filters.tags.remove(at);
+                    } else {
+                        filters.tags.push(tag);
+                    }
+                });
+            }
+        });
+        let c = this.clone();
+        library.on_clear_filters(move || {
+            if let Some(controller) = c() {
+                controller.change_filters(|filters| *filters = Filters::default());
+            }
+        });
+        let c = this.clone();
+        library.on_scan(move || {
+            if let Some(controller) = c() {
+                controller.start_scan(false);
+            }
+        });
+        let c = this.clone();
+        library.on_dismiss_scan_line(move || {
+            if let Some(controller) = c() {
+                controller.dismiss_scan_line();
+            }
+        });
+        let c = this.clone();
+        library.on_open_settings(move || {
+            if let Some(controller) = c() {
+                controller.open_settings(false);
+            }
+        });
+        let c = this.clone();
+        library.on_card_activated(move |index| {
+            if let Some(controller) = c() {
+                controller.card_activated(index);
+            }
+        });
+        let c = this.clone();
+        library.on_back_from_series(move || {
+            if let Some(controller) = c() {
+                controller.close_series();
+            }
+        });
+        let c = this.clone();
+        library.on_continue_series(move || {
+            if let Some(controller) = c() {
+                let volume = controller.list.borrow().continue_volume.clone();
+                if let Some(volume) = volume {
+                    controller.open_detail(volume.id);
+                }
+            }
+        });
+        let c = this.clone();
+        library.on_visible_rows_changed(move |first, last| {
+            if let Some(controller) = c() {
+                let first = usize::try_from(first).unwrap_or(0);
+                let last = usize::try_from(last).unwrap_or(0).max(first);
+                {
+                    let mut list = controller.list.borrow_mut();
+                    list.visible = (first, last);
+                    list.deepest_row = list.deepest_row.max(first);
+                }
+                controller.update_covers();
+                controller.maybe_load_more();
+            }
+        });
+        let c = this.clone();
+        library.on_layout_changed(move || {
+            if let Some(controller) = c() {
+                controller.layout_changed();
+            }
+        });
+        let c = this;
+        library.on_navigate(move |key| c().is_some_and(|controller| controller.navigate(&key)));
+    }
+}
+
+pub fn view_mode(index: usize) -> ViewMode {
+    match index {
+        0 => ViewMode::Large,
+        2 => ViewMode::Small,
+        3 => ViewMode::List,
+        _ => ViewMode::Medium,
+    }
+}

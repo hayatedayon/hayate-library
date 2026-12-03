@@ -1,0 +1,149 @@
+[package]
+name = "hayate-library"
+version = "0.1.0"
+description = "Lightweight cross-platform bookshelf for e-book library folders that opens books in your own reader"
+authors = ["hayatedayon"]
+license = "MIT"
+repository = "https://github.com/hayatedayon/hayate-library"
+homepage = "https://github.com/hayatedayon/hayate-library"
+edition = "2021"
+# .github/workflows/ci.yml の msrv のジョブと揃える。Slint 1.19 は 1.95、その依存の parlance 0.1.2 は 1.96 を要る
+rust-version = "1.96"
+# 依存を選ぶときに rust-version を守る (resolver 3 の既定)。2021 年版の既定の resolver 2 は
+# 新しい Rust を要る版も選び、`cargo update` のたびに msrv のジョブが落ちうる
+resolver = "3"
+
+[lib]
+name = "hayate_library_lib"
+
+# インストーラと配布物 (`cargo packager --release`、npm run build)。deb・AppImage・NSIS・WiX・dmg を作る。
+# rpm は cargo-generate-rpm で作る (下の generate-rpm)。どの配布物にも、このアプリの LICENSE と
+# THIRD_PARTY_LICENSES.txt、名称とロゴ・アイコンの扱いを書いた TRADEMARKS.md を入れる
+[package.metadata.packager]
+product-name = "Hayate Library"
+identifier = "com.hayatedayon.hayatelibrary"
+category = "Utility"
+homepage = "https://github.com/hayatedayon/hayate-library"
+publisher = "hayatedayon"
+license-file = "LICENSE"
+description = "Lightweight bookshelf for your e-book library folders"
+long-description = "Hayate Library indexes a folder of e-books (with metadata.opf files or just the books), shows a fast searchable cover grid with Japanese substring search, and opens books in the EPUB reader you already use."
+out-dir = "target/packages"
+icons = [
+    "icons/32x32.png",
+    "icons/128x128.png",
+    "icons/128x128@2x.png",
+    "icons/icon.icns",
+    "icons/icon.ico",
+]
+resources = [
+    { src = "LICENSE", target = "LICENSE.txt" },
+    { src = "THIRD_PARTY_LICENSES.txt", target = "THIRD_PARTY_LICENSES.txt" },
+    { src = "TRADEMARKS.md", target = "TRADEMARKS.md" },
+]
+
+[package.metadata.packager.deb]
+# fontconfig は直接リンクする。GL・X11・Wayland・xkbcommon は起動したときに探す
+depends = ["libfontconfig1", "libxkbcommon0"]
+# rpm と同じデスクトップの項目 (ウィンドウとの結び付けと、日本語の説明を含む)
+desktop-template = "packaging/linux/hayate-library.desktop"
+
+[package.metadata.packager.nsis]
+# 管理者の権限を求めず、利用者のフォルダに入れる
+installer-mode = "currentUser"
+
+[package.metadata.packager.macos]
+minimum-system-version = "10.15"
+
+# rpm (`cargo generate-rpm`)。先に `cargo build --release` で実行ファイルを作っておく
+[package.metadata.generate-rpm]
+name = "hayate-library"
+summary = "Lightweight bookshelf for your e-book library folders"
+# 直接リンクするライブラリは cargo generate-rpm が見つけて Requires に入れる。
+# xkbcommon は起動したときに探すので、ここで足す
+requires = { libxkbcommon = "*" }
+assets = [
+    { source = "target/release/hayate-library", dest = "/usr/bin/hayate-library", mode = "755" },
+    { source = "packaging/linux/hayate-library.desktop", dest = "/usr/share/applications/hayate-library.desktop", mode = "644" },
+    { source = "icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/hayate-library.png", mode = "644" },
+    { source = "icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/hayate-library.png", mode = "644" },
+    { source = "icons/128x128@2x.png", dest = "/usr/share/icons/hicolor/256x256/apps/hayate-library.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/doc/hayate-library/LICENSE.txt", mode = "644", doc = true },
+    { source = "THIRD_PARTY_LICENSES.txt", dest = "/usr/share/doc/hayate-library/THIRD_PARTY_LICENSES.txt", mode = "644", doc = true },
+    { source = "TRADEMARKS.md", dest = "/usr/share/doc/hayate-library/TRADEMARKS.md", mode = "644", doc = true },
+]
+
+[build-dependencies]
+slint-build = "1.19"
+
+# Windows の実行ファイルにアイコンと版を埋め込む (build.rs)
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+# 画面 (ui/*.slint)。webview を使わず、OpenGL (femtovg) で描く。OpenGL が使えない環境では
+# ソフトウェアで描く。unstable-winit-030 は、ウィンドウの位置と画面の一覧、2 つ目の起動で
+# 前に出すために winit のウィンドウを触るため (src/ui/window_state.rs・src/ui/mod.rs)。
+# 版は "=" で固定する (winit の API は Slint の版ごとに変わりうる)
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+    "unstable-winit-030",
+] }
+# フォルダを選ぶ OS のダイアログ。Linux は xdg-desktop-portal を使う (GTK に頼らない)
+rfd = "0.18"
+# しおりの日時を、手元のタイムゾーンの日付にする (src/ui/detail.rs)。Slint が使っているものと同じ
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 本を OS の既定のアプリで開く (xdg-open・open・ShellExecute)
+open = "5"
+# 2 つ目の起動が、1 つ目のウィンドウを前に出すよう知らせる (src/ui/single_instance.rs)
+interprocess = "2"
+# OS ごとのデータフォルダとホームフォルダ
+dirs = "7"
+# 「システムの設定に従う」ときの表示言語
+sys-locale = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 同梱の SQLite を使う。FTS5 と trigram トークナイザが有効なことを確認済み。
+# functions: 巻数を数値として並べるためのキーを作る関数 (db.rs の natural_key) を登録するため
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+quick-xml = { version = "0.42", features = ["escape-html"] }
+rayon = "1.10"
+# フォルダに置いただけの EPUB・CBZ から書誌と表紙を読む (scanner/archive.rs)。
+# Hayate Reader と同じ版。読むだけなので、展開 (deflate) のほかは要らない。
+# 2.x は開くたびに全項目のローカルヘッダを読みに行き、本の中の表紙を 1 枚読むのにも
+# 本のあちこちを項目の数だけ読んでいた
+zip = { version = "9.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# フォルダに置いただけの青空文庫形式のテキスト (Shift_JIS) の見出しを読む (scanner/aozora.rs)。
+# Hayate Reader と同じ版
+encoding_rs = "0.8"
+# 表紙の縮小に使う。扱う形式は files::image_content_type と揃える
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+# JPEG の表紙を縮めながら展開する (covers.rs の decode_jpeg)。image の展開 (zune-jpeg) は
+# 原寸でしか展開できない。表紙のスレッドはもともと CPU の数だけ並ぶので、rayon の機能はオフにする
+jpeg-decoder = { version = "0.3", default-features = false }
+# 縮めた表紙を JPEG に焼き直す。image の JpegEncoder の 3 倍ほど速い
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+
+[features]
+# 開発用。SLINT_MCP_PORT=<ポート> で起動すると、MCP で画面を調べて操作できる
+# (スクリーンショット・要素の一覧・クリック・キー入力。docs は AGENTS.md の「動作確認」)。
+# リリースには入れない
+dev-tools = ["slint/mcp"]
+
+# デスクトップの文字の大きさの設定を、XDG デスクトップポータルから読む (src/ui/text_scale.rs)。
+# Slint の読み上げ (accesskit) と rfd がすでに使っているものと同じ
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

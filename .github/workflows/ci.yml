@@ -1,0 +1,441 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # 毎週動かして、コミットの間に出た RustSec の勧告とツールチェインの変化を捉える。
+  schedule:
+    - cron: '23 3 * * 1'
+  # release.yml は、リリースを公開する前に CI をまるごと動かす (インストーラのビルドと並べて)。
+  workflow_call:
+    inputs:
+      disable-cache:
+        description: Skip all dependency and build caches when called by Release.
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+# 同じブランチに新しい push があれば、動いている検査は意味が無いので止める。
+# release.yml から呼ばれたときの github.workflow は呼び出し側の名前になる。"-ci" を付けて
+# 呼び出し側のグループと分け、互いを待たないようにする。
+concurrency:
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI のビルドに要るのは、失敗したときのバックトレースの行番号だけ。完全なデバッグ情報を
+  # 作らないと、target/ とキャッシュが小さくなり、リンク (とくに Windows) も速くなる。
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  # どの検査を動かすかを決める。文書だけを変えたプルリクエストでは、ビルドとテストを飛ばす。
+  # ワークフローごと paths-ignore で止めると ci-success も出ず、必須の検査が終わらない。
+  #
+  # リポジトリが非公開の間は、Actions の時間の枠を使わないよう、このジョブ・dependency-review・
+  # ci-success も含めてどのジョブも起動しない (飛ばしたジョブは時間を使わない)。手で
+  # workflow_dispatch したとき (release.yml から呼ばれたときは、その起動のしかた) だけ動く。
+  scope:
+    name: Scope
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+
+    steps:
+      # プルリクエストの merge コミットの 1 つ目の親がベースなので、2 つ前まであれば足りる。
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # 文書は、ビルドにもテストにも入らないものだけ。TRADEMARKS.md と LICENSE は
+      # インストーラに入り、shared-format/ の見本はテストが読むので、ここに入れない。
+      - name: Decide which checks to run
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          DOCS: '^(README(\.en)?\.md|CONTRIBUTING\.md|AGENTS\.md|SECURITY\.md|docs/.*|\.github/(ISSUE_TEMPLATE/.*|pull_request_template\.md|CODEOWNERS|dependabot\.yml))$'
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            echo "$files"
+            if [ -n "$files" ] && ! grep -Evq "$DOCS" <<<"$files"; then
+              echo "::notice::Only documentation changed; skipping builds and tests."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  # OS ごとに、Rust の検査と単体テストが通ったら、同じジョブで e2e を続ける。e2e は開発版を
+  # dev-tools (Slint の MCP サーバー) 付きで起動し、外から操作する (デスクトップで
+  # `npm run test:e2e` がすることと同じ)。単体テストでは見えない、画面と Rust のつながりを
+  # 確かめる。ジョブを分けないのは、単体テストが落ちたら e2e に時間を使わないためと、準備と
+  # 依存のビルドを 1 回で済ませるため。
+  rust:
+    name: Rust (${{ matrix.name }})
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: Linux
+          - os: windows-latest
+            name: Windows
+          # 64 ビットの Windows は 32 ビットのバイナリを動かせるので、テストは同じランナーで
+          # 動かす。
+          - os: windows-latest
+            name: Windows (32-bit)
+            target: i686-pc-windows-msvc
+          - os: macos-latest
+            name: macOS
+    runs-on: ${{ matrix.os }}
+    # 正常なら Windows でも 20 分ほどで終わる。動かなくなったアプリを待ち続けて Actions の
+    # 時間を使い切らないよう、上限は余裕を少し持たせるだけにする
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Xvfb は e2e でアプリが描くディスプレイ。fontconfig は Slint が文字を探すのに使う。
+      # 日本語の文字は Noto CJK で描く。
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libxkbcommon-x11-0 \
+            libxcursor1 \
+            libxrandr2 \
+            libxi6 \
+            fonts-noto-cjk \
+            build-essential \
+            dbus \
+            xvfb
+
+      # e2e の道具のため
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: ${{ !inputs.disable-cache }}
+
+      # dtolnay/rust-toolchain は版のタグを持たず、`@stable` のブランチは書き換えられて、固定した
+      # コミットが孤立する (zizmor の impostor-commit)。master のコミットで固定し、toolchain を入力で
+      # 渡す (`@stable` と同じ)。上げるときは master の先頭のコミットにする。
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          targets: ${{ matrix.target }}
+
+      # 2 つの Windows のジョブは同じ OS なので、ターゲットでキャッシュを分ける。
+      # CI をタグで単独実行した場合も、ほかの ref から使えないキャッシュは保存しない。
+      - name: Cache Rust build
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      # どの OS でも動かす。パスの閉じ込め・シンボリックリンク・ファイルの権限は、どれも
+      # OS ごとのコードを持つ。
+      - name: clippy
+        run: cargo clippy --all-targets --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- -D warnings
+
+      # セキュリティのテストを含む。パスの閉じ込め、シンボリックリンク、危険な metadata.opf、
+      # 設定の検証。
+      - name: Tests
+        run: cargo test --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
+      # Windows のランナーの画面は 1024x768 で、アプリのウィンドウ (1200x820) が収まらない。
+      # Linux の仮想ディスプレイと同じ大きさにする。
+      - name: Set the screen size
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
+          Write-Output "Screen: $($size.Width)x$($size.Height)"
+          if ($size.Width -lt 1920 -or $size.Height -lt 1080) { throw "The screen is smaller than 1920x1080" }
+
+      # デスクトップのセッションと同じく、専用のセッションバスを用意する。どのランナーにも
+      # GPU が無いので、ソフトウェアで描く。
+      - name: End-to-end tests
+        if: runner.os == 'Linux'
+        env:
+          SLINT_BACKEND: winit-software
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" dbus-run-session -- npm run test:e2e
+
+      # 32 ビットの版は HAYATE_TARGET で作って動かす (scripts/agent/app.js)
+      - name: End-to-end tests
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          SLINT_BACKEND: winit-software
+          HAYATE_TARGET: ${{ matrix.target }}
+        run: |
+          # macOS のランナーは画面が 1024x768 で、1200x820 の窓が収まらず、最大化されて縮み、
+          # 一覧に並ぶカードが減る。Slint の拡大率を 0.75 に決めて、窓は 900x615 で画面に収め、
+          # 部品から見た大きさはほかの OS と同じ 1200x820 のままにする。Slint は窓を画面の
+          # preferred の大きさで作るので、window-state.json の大きさでは縮められない。
+          # ほかの OS では変数そのものを置かない (空でも置くと、画面の拡大率の変化を無視する)
+          if [ "$RUNNER_OS" = macOS ]; then export SLINT_SCALE_FACTOR=0.75; fi
+          npm run test:e2e
+
+      # 失敗した・時間切れで止めたときの手がかり。アプリのログと、e2e が残した失敗したテストの画面
+      - name: Upload the app's log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-log-${{ matrix.name }}
+          path: |
+            .agent-run/app.log
+            .agent-run/screenshots/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  msrv:
+    name: Minimum Rust version
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev
+
+      # Cargo.toml の rust-version と揃える。
+      # dtolnay/rust-toolchain は master のコミットで固定する (理由は ci.yml の Install Rust toolchain)。
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.96'
+
+      - name: Cache Rust build
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: cargo check
+        run: cargo check --all-targets --locked
+
+  dependencies:
+    name: Dependencies (${{ matrix.checks }})
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    # 新しい勧告はここで何も変えなくても出てくるので、関係の無いプルリクエストを止めずに
+    # 警告にする。ライセンスと取得元は通らなければならない。
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check ${{ matrix.checks }}
+
+  # THIRD_PARTY_LICENSES.txt はすべてのインストーラに入るので、Cargo.lock が持ち込むものを
+  # 並べていなければならない。依存を変えたら `npm run licenses` を実行してコミットする。
+  licenses:
+    name: Third-party licenses
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # npm の依存は無いので、要るのは Node だけ。
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: ${{ !inputs.disable-cache }}
+
+      # dtolnay/rust-toolchain は master のコミットで固定する (理由は ci.yml の Install Rust toolchain)。
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+
+      # 同梱する読書 UDゴシックが、scripts/fonts/dokusho-ud.json のリリースのファイルと同じか
+      - name: Bundled fonts
+        run: npm run fonts:check
+
+      - name: Check THIRD_PARTY_LICENSES.txt
+        id: check
+        run: npm run licenses:check
+
+      # Dependabot のプルリクエストは THIRD_PARTY_LICENSES.txt を作り直さないので、依存の
+      # 組が変わった月はここで落ちる。落ちたままにするのが正しい (載せていないライセンスの
+      # インストーラは出せない)。書き込みの権限を渡して自動で直す代わりに、何が足りないかと
+      # 直し方を示す。この検査の権限は contents: read のままで、Dependabot の
+      # GITHUB_TOKEN も読み取りだけ (書き込む工程は失敗する)。
+      - name: Show what changed in THIRD_PARTY_LICENSES.txt
+        if: failure() && steps.check.outcome == 'failure'
+        shell: bash
+        run: |
+          npm run licenses
+          # 要約に書く Markdown の `…` は、シェルに展開させない文字なので単一引用符で書く
+          # shellcheck disable=SC2016
+          {
+            echo '### THIRD_PARTY_LICENSES.txt is out of date'
+            echo
+            echo 'The dependencies in `Cargo.lock` no longer match the file. Fix it on the branch and push:'
+            echo
+            echo '```sh'
+            echo 'npm run licenses && git add THIRD_PARTY_LICENSES.txt && git commit -m "chore: THIRD_PARTY_LICENSES.txt を作り直す" && git push'
+            echo '```'
+            echo
+            echo 'Packages added or removed (a `+` line is in the regenerated file only):'
+            echo
+            echo '```diff'
+            git diff --unified=0 -- THIRD_PARTY_LICENSES.txt | grep -E '^[+-]  [^ ]' | sort -u | head -100 || true
+            echo '```'
+            echo
+            git diff --shortstat -- THIRD_PARTY_LICENSES.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=THIRD_PARTY_LICENSES.txt is out of date::Run 'npm run licenses' and commit the result (see the job summary for what changed)."
+
+  # 秘密情報 (API キー・トークンなど) が、履歴にも今の変更にも入っていないか。道具は
+  # betterleaks (scripts/tools/tools.json の版を、公式のリリースから SHA-256 を照合して入れる。
+  # 第三者の Action は使わない)。履歴の全体を調べるので fetch-depth: 0。文書だけの変更にも
+  # 秘密情報は入りうるので、scope の判定に関係なく動かす (scope が動いたときだけ)。
+  secrets:
+    name: Secret scan
+    needs: scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: ${{ !inputs.disable-cache }}
+
+      - name: Install betterleaks
+        run: node scripts/tools/install.js betterleaks
+
+      - name: Scan the history and the working tree
+        run: npm run secrets
+
+  # ワークフローの文法と式 (actionlint。shellcheck で run の中のシェルも)、セキュリティ
+  # (zizmor。権限・式の注入・Action の固定)。道具は secrets と同じく、版を固定して公式の
+  # リリースから入れる。zizmor は GitHub に問い合わせる検査 (固定したコミットが本物か、版の
+  # コメントが合っているか) も動かすので、読み取りだけのトークンを渡す。
+  workflows:
+    name: Workflow lint
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: ${{ !inputs.disable-cache }}
+
+      - name: Install actionlint, shellcheck and zizmor
+        run: node scripts/tools/install.js actionlint shellcheck zizmor
+
+      - name: Lint the workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run lint:workflows
+
+  dependency-review:
+    name: Dependency review
+    if: ${{ !github.event.repository.private && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          fail-on-severity: high
+
+  # ブランチの保護のための、ただ 1 つの必須の検査。
+  ci-success:
+    name: CI success
+    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    needs:
+      - scope
+      - rust
+      - msrv
+      - dependencies
+      - licenses
+      - secrets
+      - workflows
+      - dependency-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Fail if a required job failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
