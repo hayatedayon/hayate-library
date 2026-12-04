@@ -1,0 +1,57 @@
+name: Pages
+
+# 紹介のページ (site/) を GitHub Pages に出す。site/ は scripts/landing/build.py が作ってコミットしたもので、
+# ここでは作らず、そのまま包んで出すだけ。
+#
+# リポジトリが非公開の間は何もしない: どのジョブも `!github.event.repository.private` のときだけ動くので、
+# push や手動の起動があっても、ジョブは飛ばされ (失敗にも課金にもならない)、Pages にも触れない。
+# 公開するときに、リポジトリの Settings → Pages の Source を「GitHub Actions」にしておく (手順は CONTRIBUTING.md)。
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package the site
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write # Deploy the prepared Pages artifact.
+      id-token: write # Authenticate the Pages deployment with OIDC.
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,32 @@
+{
+  "name": "hayate-library",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lightweight cross-platform bookshelf for e-book library folders that opens books in your own reader",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hayatedayon/hayate-library.git"
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "cargo run",
+    "build": "cargo build --release && cargo packager --release",
+    "lint": "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings",
+    "test": "cargo test --locked",
+    "test:e2e": "node --test --test-timeout=1800000 e2e/library.e2e.js",
+    "screenshots": "node scripts/agent/screenshots.js",
+    "licenses": "node scripts/licenses/generate.js",
+    "licenses:check": "node scripts/licenses/generate.js --check",
+    "fonts:check": "node scripts/fonts/dokusho-ud.js",
+    "deps:update": "node scripts/deps/update.js",
+    "shared-format:check": "node scripts/shared-format/check.js",
+    "secrets": "node scripts/secrets/scan.js",
+    "sbom": "node scripts/sbom/build.js",
+    "lint:workflows": "node scripts/workflows/lint.js",
+    "check": "npm run lint && npm test && npm run fonts:check && npm run shared-format:check && npm run secrets -- --optional && npm run lint:workflows -- --optional"
+  }
+}

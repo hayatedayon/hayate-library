@@ -1,0 +1,63 @@
+{
+  "description": "2 つのアプリで同じにする名前と上限。どれも片方だけが変わると、見つからない・読めない・黙って落ちる、のどれかになる。",
+  "sharedDir": "com.hayatedayon.hayate-shared",
+  "files": {
+    "readingState": "reading-state.json",
+    "readingLog": "reading-log.json",
+    "annotationsDir": "annotations",
+    "annotationsIndex": "index.json",
+    "syncSettings": "sync.json",
+    "libraryNext": "library-next.json",
+    "readerApp": "reader-app.json"
+  },
+  "syncFolder": {
+    "root": "hayate-sync",
+    "devices": "devices",
+    "readerApp": "reader",
+    "books": "books",
+    "readingLog": "reading-log.json"
+  },
+  "limits": {
+    "readingStateFileBytes": 67108864,
+    "readingLogFileBytes": 67108864,
+    "readingLogDaySeconds": 86400,
+    "readingLogFinishes": 1000,
+    "annotationsFileBytes": 67108864,
+    "annotationsIndexBytes": 67108864,
+    "annotationsSlots": 8,
+    "bookmarks": 1000,
+    "highlights": 2000,
+    "noteChars": 2000,
+    "syncSettingsBytes": 65536,
+    "syncBookBytes": 68157440,
+    "syncFolderBytes": 4096,
+    "syncDevices": 64,
+    "bookOrganizationBytes": 268435456,
+    "syncLibraryMarksBytes": 67108864,
+    "libraryNextBytes": 1048576,
+    "libraryNextTitleChars": 200,
+    "bookmarkIdBytes": 64,
+    "futureSeconds": 86400,
+    "syncBooksTotalBytes": 134217728,
+    "zipEntries": 20000,
+    "zipTextEntries": 256,
+    "zipTextTotalBytes": 67108864,
+    "syncLibraryTotalBytes": 536870912
+  },
+  "highlightColors": [
+    "yellow",
+    "green",
+    "blue",
+    "pink"
+  ],
+  "formatVersions": {
+    "readingState": 2,
+    "readingLog": 1,
+    "annotations": 2,
+    "sync": 1,
+    "bookOrganization": 1,
+    "syncLibraryMarks": 2,
+    "libraryNext": 1,
+    "readerApp": 1
+  }
+}

@@ -1,0 +1,279 @@
+// 一覧の上の「続きを読む」。読みかけの本を、最近読んだ順に数冊だけ横に並べる。
+//
+// 本を押す (選んで Enter) と、詳細を開かずに前回の位置から本を開く。詳細は、各本の右の
+// 「詳細」ボタンか、選んでいる本で I キーを押して開く。検索・絞り込み・シリーズを
+// 開いている間と、ウィンドウが低いときは出さない (app-window.slint)。題名と著者は
+// metadata.opf 由来の値だが、Text に文字として出すだけ。
+
+import { Theme } from "theme.slint";
+import { Library, ShelfItem } from "state.slint";
+import { FocusRing, Icon } from "widgets.slint";
+
+/// 狭いウィンドウ (幅 600px 以下) では、低い 1 行にして一覧の場所を空ける
+global ShelfSize {
+    out property <bool> compact: Library.narrow;
+    out property <length> book-width: compact ? 200px : 240px;
+    out property <length> book-height: compact ? 52px : 76px;
+    out property <length> cover-width: compact ? 26px : 40px;
+    out property <length> cover-height: compact ? 39px : 60px;
+    out property <length> gap: 12px;
+    /// 「詳細」ボタンの大きさ
+    out property <length> details-size: compact ? 24px : 28px;
+}
+
+/// 1 冊。小さな表紙と、題名・著者・読んだ割合
+component ShelfBook inherits Rectangle {
+    in property <ShelfItem> item;
+    callback activated();
+    /// 詳細を開く (「詳細」ボタン、選んでいるときの I キー)
+    callback details();
+    /// キーボードでこの本に移った (見えるところまでスクロールする)
+    callback focused();
+
+    width: ShelfSize.book-width;
+    height: ShelfSize.book-height;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.border-strong : Theme.border;
+    background: touch.has-hover ? Theme.bg-hover : Theme.bg-card;
+
+    accessible-role: button;
+    accessible-label: @tr("Continue reading {0} ({1}% read)", item.title, item.percent);
+    accessible-action-default => { activated(); }
+
+    HorizontalLayout {
+        padding: ShelfSize.compact ? 6px : 8px;
+        spacing: ShelfSize.compact ? 10px : 12px;
+        Rectangle {
+            width: ShelfSize.cover-width;
+            height: ShelfSize.cover-height;
+            border-radius: 4px;
+            clip: true;
+            background: item.has-cover ? Theme.placeholder : item.tint;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: item.cover;
+                image-fit: cover;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            Text {
+                text: item.title;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            if !ShelfSize.compact: Text {
+                text: item.authors;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 4px;
+                        border-radius: 2px;
+                        background: Theme.border;
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * clamp(item.percent, 0, 100) / 100;
+                            border-radius: 2px;
+                            background: Theme.accent;
+                        }
+                    }
+                }
+
+                Text {
+                    text: item.percent + "%";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    horizontal-stretch: 0;
+                }
+            }
+        }
+
+        // 「詳細」ボタンの場所 (ボタンは下の touch の上に重ねる)
+        Rectangle {
+            width: ShelfSize.details-size;
+            horizontal-stretch: 0;
+        }
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    focus := FocusScope {
+        focus-changed-event => {
+            if self.has-focus {
+                root.focused();
+            }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.activated();
+                return accept;
+            }
+            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && (event.text == "i" || event.text == "I") {
+                root.details();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.activated();
+        }
+    }
+
+    // Tab の止まる場所を増やさないよう、キーボードからは I キーで開く。読み上げでは、
+    // 「続きを読む」の本とは別のボタンとして出る
+    details-button := Rectangle {
+        x: parent.width - self.width - (ShelfSize.compact ? 6px : 8px);
+        y: (parent.height - self.height) / 2;
+        width: ShelfSize.details-size;
+        height: ShelfSize.details-size;
+        border-radius: self.width / 2;
+        background: details-touch.has-hover ? Theme.border : transparent;
+        accessible-role: button;
+        accessible-label: @tr("Details for {0}", item.title);
+        accessible-action-default => { root.details(); }
+        Icon {
+            width: 16px;
+            height: 16px;
+            // 丸に「i」
+            commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 11 L 12 17 M 12 7 L 12 8";
+        }
+
+        details-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                focus.focus();
+                root.details();
+            }
+        }
+    }
+}
+
+/// 横にスクロールするボタン (左右の端に重ねる)
+component ScrollButton inherits Rectangle {
+    in property <bool> left;
+    in property <string> label;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: touch.has-hover ? Theme.bg-hover : Theme.bg-card;
+    drop-shadow-blur: 6px;
+    drop-shadow-color: Theme.shadow;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    Icon {
+        width: 16px;
+        height: 16px;
+        commands: root.left ? "M 15 5 L 8 12 L 15 19" : "M 9 5 L 16 12 L 9 19";
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ContinueShelf inherits Rectangle {
+    vertical-stretch: 0;
+    /// 1 冊ぶんの幅 (本と間)
+    property <length> step: ShelfSize.book-width + ShelfSize.gap;
+    property <length> content: Library.shelf.length * step - ShelfSize.gap + 4px;
+
+    /// `index` の本が見えるところまでスクロールする
+    function reveal(index: int) {
+        let left = index * step;
+        if left < -list.content-x {
+            list.content-x = -left;
+        } else if left + ShelfSize.book-width + 4px > -list.content-x + list.width {
+            list.content-x = -(left + ShelfSize.book-width + 4px - list.width);
+        }
+    }
+
+    function scroll-by(delta: length) {
+        list.content-x = max(min(0, list.width - root.content), min(0, list.content-x - delta));
+    }
+
+    // 狭いウィンドウでは、見出しを左に置いて 1 行にする
+    layout := GridLayout {
+        padding-left: Library.side;
+        padding-right: Library.side;
+        padding-top: ShelfSize.compact ? 8px : 12px;
+        padding-bottom: ShelfSize.compact ? 8px : 12px;
+        spacing: 8px;
+
+        Text {
+            row: 0;
+            col: 0;
+            // 狭いウィンドウでは、本の横に短く「読みかけ」と出す
+            text: ShelfSize.compact ? @tr("Reading") : @tr("Books you are reading");
+            color: Theme.text-muted;
+            font-size: Theme.font-body;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+
+        area := Rectangle {
+            row: ShelfSize.compact ? 0 : 1;
+            col: ShelfSize.compact ? 1 : 0;
+            height: ShelfSize.book-height + 4px;
+            horizontal-stretch: 1;
+
+            // 入りきらない分は横にスクロールする
+            list := Flickable {
+                content-width: max(self.width, root.content);
+                interactive: true;
+                HorizontalLayout {
+                    x: 2px;
+                    y: 2px;
+                    spacing: ShelfSize.gap;
+                    alignment: start;
+                    for item[index] in Library.shelf: ShelfBook {
+                        item: item;
+                        activated => { Library.shelf-activated(item.id); }
+                        details => { Library.shelf-details(item.id); }
+                        focused => { root.reveal(index); }
+                    }
+                }
+            }
+
+            // 入りきらないときだけ、左右の端にスクロールのボタンを出す
+            if list.content-x < 0: ScrollButton {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                left: true;
+                label: @tr("Scroll left");
+                clicked => { root.scroll-by(-root.step); }
+            }
+            if list.content-x > list.width - root.content + 1px: ScrollButton {
+                x: parent.width - self.width;
+                y: (parent.height - self.height) / 2;
+                label: @tr("Scroll right");
+                clicked => { root.scroll-by(root.step); }
+            }
+        }
+    }
+}

@@ -1,0 +1,433 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # 手で動かすと、リリースを公開せずに、インストーラをワークフローの成果物として作る。
+  workflow_dispatch:
+
+# リリースの実行は取り消さない。成果物がそのままリリースになる。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # CI (e2e を含めて OS ごとに最長 35 分) とインストーラのビルドは並べて動かし、公開だけが
+  # 両方を待つ。main で CI を通ったコミットにタグを付けるので、ここで CI が落ちてビルドが
+  # 無駄になることは少なく、順に待つより早くリリースできる。
+  #
+  # リポジトリが非公開の間は、Actions の時間の枠を使わないよう、タグを push しても何も
+  # 起動しない。手で workflow_dispatch したとき (成果物を作るだけ) は動く。
+  ci:
+    name: CI
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      disable-cache: true
+
+  # タグとアプリの中の版が合わなければ、5 つの OS のビルドを間違った版のリリースに費やす前に、
+  # すぐ失敗させる。
+  version:
+    name: Check version
+    if: ${{ !github.event.repository.private && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare tag with package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          status=0
+          check() {
+            if [ "$2" != "$tag" ]; then
+              echo "::error file=$1::version $2 does not match tag v$tag"
+              status=1
+            fi
+          }
+          check package.json "$(jq -r .version package.json)"
+          check Cargo.toml "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          exit "$status"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: version
+    # 手で動かしたときは version を飛ばす。何も失敗していなければ build は進む。
+    if: ${{ !failure() && !cancelled() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # サポートするいちばん古いイメージ。リンクする glibc で、.deb と .AppImage が
+          # 動くディストリビューションの下限が決まる。
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: windows-x64
+          # 32 ビットの Windows 10。インストーラのファイル名にアーキテクチャが入るので、
+          # リリースの中で x64 のインストーラとぶつからない。
+          - platform: windows-latest
+            target: i686-pc-windows-msvc
+            name: windows-x86
+          # macos-latest は Apple シリコン。Intel 向けのビルドは同じランナーからクロスコンパ
+          # イルする。
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            name: macos-arm64
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            name: macos-x64
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+
+    env:
+      # cargo packager と cargo generate-rpm が、配布物を置く場所
+      PACKAGES: target/packages
+      RELEASE: target/${{ matrix.target }}/release
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # dtolnay/rust-toolchain は master のコミットで固定する (理由は ci.yml の Install Rust toolchain)。
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      # fontconfig は Slint が文字を探すのに使う (ビルドに要るのはこれだけ)。
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev build-essential file
+
+      # インストーラを作る道具は、ビルドごとに固定した版をインストールする。
+      - name: Install packaging tools
+        shell: bash
+        run: |
+          cargo install --locked cargo-packager@0.11.8
+          if [ "$RUNNER_OS" = Linux ]; then cargo install --locked cargo-generate-rpm@0.21.0; fi
+
+      - name: Build the app
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Linux は deb と AppImage、Windows は NSIS (.exe) と WiX (.msi)、macOS は dmg。
+      - name: Package the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) formats=deb,appimage ;;
+            Windows) formats=nsis,wix ;;
+            macOS) formats=dmg ;;
+          esac
+          cargo packager --release --target ${{ matrix.target }} --formats "$formats"
+
+      - name: Package the rpm (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-rpm --target ${{ matrix.target }}
+          mv "target/${{ matrix.target }}/generate-rpm/"*.rpm "$PACKAGES/"
+
+      # AppImage は、どのディストリビューションにもあるもの (glibc・fontconfig・FreeType
+      # など) を除いた共有ライブラリを、このイメージから同梱する。それらのライセンス
+      # (LGPL を含む) は、表示とソースコードを一緒に渡すことを求めるので、その一覧を
+      # AppImage の中と隣に置き、ビルド元の Ubuntu のソースパッケージを隣に置く
+      # (scripts/licenses/appimage.sh)。その後、一覧を中に入れて AppImage を束ね直す。
+      - name: List the libraries in the AppImage (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # apt-get source には、Ubuntu のアーカイブと、ランナーのイメージが足す
+          # Launchpad の PPA の、ソースの行が要る。ランナーのイメージは apt のソースを
+          # deb822 の形式 (*.sources) でも持つ (scripts/licenses/deb-src.sh)
+          sudo scripts/licenses/deb-src.sh
+          sudo apt-get update
+          version=$(jq -r .version package.json)
+          licenses="$PACKAGES/licenses"
+          mkdir -p "$licenses"
+          appimage=$(find "$PACKAGES" -maxdepth 1 -name '*.AppImage' -print -quit)
+          scripts/licenses/appimage.sh "$appimage" "$licenses/BUNDLED_LIBRARIES.txt" \
+            "$licenses/hayate-library_${version}_${{ matrix.name }}-appimage-sources.tar"
+          # 展開して一覧を入れ、cargo packager が取ってきた linuxdeploy で束ね直す
+          work=$(mktemp -d)
+          (cd "$work" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
+          install -D -m 644 "$licenses/BUNDLED_LIBRARIES.txt" \
+            "$work/squashfs-root/usr/share/doc/hayate-library/BUNDLED_LIBRARIES.txt"
+          rm "$appimage"
+          (cd "$work" && OUTPUT="$GITHUB_WORKSPACE/$appimage" ARCH=x86_64 \
+            "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
+            --appimage-extract-and-run --appdir squashfs-root --output appimage)
+
+      # 配布物のファイル名を hayate-library_<版>_… にそろえる。GitHub はリリースの添付
+      # ファイルの空白をピリオドに書き換えるので、productName ("Hayate Library") の付いた
+      # ものは直す。productName 自体は、OS のアプリの一覧 (スタートメニューやランチャー) に出す
+      # 名前として残す。
+      - name: Normalize package file names
+        shell: bash
+        run: |
+          set -euo pipefail
+          find "$PACKAGES" -maxdepth 1 -type f -name 'Hayate Library*' -print0 |
+            while IFS= read -r -d '' path; do
+              base=$(basename "$path")
+              mv -v "$path" "$PACKAGES/hayate-library${base#Hayate Library}"
+            done
+
+      # Portable 版: インストールせずにアプリを動かすための、実行ファイルだけのもの。
+      # ライセンスのファイルは、インストーラと同じく一緒に入れる。
+      - name: Package the portable build (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          portable="$PACKAGES/portable"
+          mkdir -p "$portable"
+          install -m 755 "$RELEASE/hayate-library" "$portable/hayate-library"
+          install -m 644 LICENSE "$portable/LICENSE.txt"
+          install -m 644 THIRD_PARTY_LICENSES.txt "$portable/THIRD_PARTY_LICENSES.txt"
+          install -m 644 TRADEMARKS.md "$portable/TRADEMARKS.md"
+          tar -czf "$PACKAGES/hayate-library_${version}_${{ matrix.name }}-portable.tar.gz" \
+            --owner=0 --group=0 -C "$portable" hayate-library LICENSE.txt THIRD_PARTY_LICENSES.txt TRADEMARKS.md
+          rm -r "$portable"
+
+      - name: Package the portable build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $portable = "$env:PACKAGES/portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          $files = @("$portable/hayate-library.exe", "$portable/LICENSE.txt", "$portable/THIRD_PARTY_LICENSES.txt", "$portable/TRADEMARKS.md")
+          Copy-Item "$env:RELEASE/hayate-library.exe" $files[0]
+          Copy-Item LICENSE $files[1]
+          Copy-Item THIRD_PARTY_LICENSES.txt $files[2]
+          Copy-Item TRADEMARKS.md $files[3]
+          Compress-Archive -Path $files `
+            -DestinationPath "$env:PACKAGES/hayate-library_${version}_${{ matrix.name }}-portable.zip" -Force
+          Remove-Item -Recurse $portable
+
+      # SBOM (部品表。CycloneDX の JSON)。このプラットフォームの成果物に入る依存を、インストーラと
+      # 一緒に配る (scripts/sbom/build.js。作り方と確かめ方は CONTRIBUTING.md の「SBOM と証明」)。
+      # 道具は、版を固定して公式のリリースから SHA-256 を照合して入れる (scripts/tools/)。
+      - name: Create the SBOM
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          node scripts/tools/install.js cargo-cyclonedx cyclonedx
+          node scripts/sbom/build.js --platform "$PLATFORM" --out "$PACKAGES"
+
+      - name: Verify release assets
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              required=(
+                "$PACKAGES/*.deb"
+                "$PACKAGES/*.rpm"
+                "$PACKAGES/*.AppImage"
+                "$PACKAGES/*-portable.tar.gz"
+                "$PACKAGES/licenses/BUNDLED_LIBRARIES.txt"
+                "$PACKAGES/licenses/*-appimage-sources.tar"
+              )
+              ;;
+            Windows)
+              required=(
+                "$PACKAGES/*.msi"
+                "$PACKAGES/*.exe"
+                "$PACKAGES/*-portable.zip"
+              )
+              ;;
+            macOS) required=("$PACKAGES/*.dmg") ;;
+            *) echo "::error::Unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          required+=("$PACKAGES/*.cdx.json")
+
+          files=()
+          for pattern in "${required[@]}"; do
+            if ! file=$(compgen -G "$pattern") || [[ "$file" == *$'\n'* || ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Expected exactly one non-empty release file matching $pattern"
+              exit 1
+            fi
+            files+=("$file")
+          done
+          {
+            echo 'paths<<EOF'
+            printf '%s\n' "${files[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hayate-library-${{ matrix.name }}
+          if-no-files-found: error
+          # インストーラは同じ実行の中でリリースに載せる (リリースのファイルは別に残る)。
+          # 手で動かして作ったものは、その日のうちに確かめる (非公開の間は保存の枠を埋めない)
+          retention-days: 1
+          path: ${{ steps.assets.outputs.paths }}
+
+  # 各プラットフォームの SBOM を、そのプラットフォームの成果物 (インストーラなど) に結び付けて、
+  # GitHub の証明 (actions/attest) にする。確かめ方:
+  #   gh attestation verify <ファイル> --repo hayatedayon/hayate-library --predicate-type https://cyclonedx.org/bom
+  # 署名に使う権限 (id-token・attestations) は、このジョブだけに付ける (ビルドのジョブは、ほかの
+  # Action を多く動かすので、署名できる権限を持たせない)。リリースに添える SBOM の
+  # ファイルは、ビルドのジョブが成果物に入れたもの (下の release が同じファイルを載せる)。
+  attest-sbom:
+    name: Attest SBOM (${{ matrix.name }})
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        name:
+          - linux-x64
+          - windows-x64
+          - windows-x86
+          - macos-arm64
+          - macos-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      # Sigstore の署名に使う OIDC トークン
+      id-token: write
+      # 証明を GitHub に保存する
+      attestations: write
+
+    steps:
+      - name: Download the artifacts of this platform
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hayate-library-${{ matrix.name }}
+          path: artifacts
+
+      # 証明の対象 (subject) は、SBOM 以外のすべての成果物。sha256sum の形で並べる (名前はディレクトリを除く)
+      - name: List the files the SBOM describes
+        id: files
+        shell: bash
+        run: |
+          set -euo pipefail
+          sbom=$(find artifacts -type f -name '*.cdx.json')
+          if [ -z "$sbom" ] || [ "$(wc -l <<<"$sbom")" -ne 1 ]; then
+            echo "::error::Expected exactly one SBOM in the artifact, found: ${sbom:-none}"
+            exit 1
+          fi
+          echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
+          find artifacts -type f ! -name '*.cdx.json' -print0 | sort -z | xargs -0 sha256sum | sed -E 's#^([0-9a-f]{64}  ).*/#\1#' > subjects.sha256
+          cat subjects.sha256
+
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: subjects.sha256
+          sbom-path: ${{ steps.files.outputs.sbom }}
+
+  release:
+    name: Publish release
+    needs:
+      - ci
+      - build
+      - attest-sbom
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    # AppImage のソースパッケージだけで、動かすものが約 500 MB ある。
+    timeout-minutes: 30
+
+    permissions:
+      # リリースを作り、成果物を添える (gh release)
+      contents: write
+      # 署名付きの build provenance:
+      # `gh attestation verify <file> --repo hayatedayon/hayate-library`
+      # id-token は Sigstore の署名に使う OIDC トークン、attestations は証明を GitHub に保存する
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+
+      # 成果物はバンドルの形式ごとにディレクトリを持つ (deb/・nsis/・portable/ など)。
+      # リリースの添付はファイルなので、先に集める。
+      - name: Collect the assets
+        working-directory: dist
+        run: |
+          find . -mindepth 2 -type f -exec mv -t . {} +
+          find . -mindepth 1 -type d -delete
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      # immutable releases でもすべてのファイルを添付できるよう、下書きで作ってから公開する。
+      # 同じタグのリリースがあれば、公開済みでも下書きでも変更せず失敗する。
+      # 途中で失敗したら、残った下書きの内容を確認し、下書きだけを削除してから再実行する。
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*)
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error::No release assets found in dist/"
+            exit 1
+          fi
+
+          # 公開済みだけでなく、添付が途中で止まった下書きも調べる。
+          existing_tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$existing_tags"; then
+            echo "::error::A release already exists for $GITHUB_REF_NAME (draft or published)"
+            exit 1
+          fi
+
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --generate-notes "${prerelease[@]}"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

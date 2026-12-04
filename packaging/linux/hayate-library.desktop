@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hayate Library
+Comment=Lightweight bookshelf for your e-book library folders
+Comment[ja]=電子書籍のライブラリや本のフォルダの本棚
+Exec=hayate-library
+Icon=hayate-library
+Terminal=false
+Categories=Utility;Office;
+StartupWMClass=hayate-library

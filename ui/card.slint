@@ -1,0 +1,345 @@
+// 一覧のカード 1 枚。本 1 冊か、シリーズでまとめたもの。
+// 表紙の大きさは Library の寸法 (state.slint) で決まり、一覧のどのカードも同じ大きさになる。
+
+import { Theme } from "theme.slint";
+import { Card, Library, ViewMode } from "state.slint";
+import { Messages } from "messages.slint";
+import { FocusRing, Icon, Icons } from "widgets.slint";
+
+/// 読書の印。読み終えた本は帯、読みかけの本は表紙の下端のバー (Hayate Reader の記録がある本だけ)
+component ReadingMark inherits Rectangle {
+    in property <int> reading;
+    in property <int> percent;
+
+    // 読了の帯。冊数の帯と同じ暗い地にチェックの印 (アクセントの青は、ボタンやフォーカスの色と
+    // 紛れるので使わない)
+    if reading == 2: Rectangle {
+        x: 8px;
+        y: 8px;
+        width: badge.preferred-width + 30px;
+        height: badge.preferred-height + 4px;
+        border-radius: 10px;
+        background: Theme.badge-bg;
+        Icon {
+            x: 7px;
+            width: 12px;
+            height: 12px;
+            commands: Icons.check;
+            color: #7fe0a4;
+            stroke-width: 2.6px;
+        }
+        badge := Text {
+            x: 22px;
+            text: @tr("Finished");
+            color: Theme.badge-text;
+            font-size: Theme.font-small;
+            font-weight: 600;
+        }
+    }
+    if reading == 1: Rectangle {
+        y: parent.height - self.height;
+        height: 4px;
+        background: #00000073;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(percent, 0, 100) / 100;
+            background: Theme.accent;
+        }
+    }
+}
+
+/// シリーズの冊数の帯 ("3 冊")
+component CountBadge inherits Rectangle {
+    in property <int> count;
+    width: count-text.preferred-width + 16px;
+    height: count-text.preferred-height + 4px;
+    border-radius: 10px;
+    background: Theme.badge-bg;
+    count-text := Text {
+        text: Messages.books(count);
+        color: Theme.badge-text;
+        font-size: Theme.font-small;
+        font-weight: 600;
+    }
+}
+
+/// 表紙。表紙を読み込むまでは下地だけを出す。表紙の無い本には、題名から決まる色の地に
+/// 題名と著者を組んだ表紙を作る (本ごとに色が違うので、並べても見分けられる)
+component Cover inherits Rectangle {
+    in property <Card> card;
+    in property <bool> show-title: true;
+    background: card.has-cover ? Theme.placeholder
+        : @linear-gradient(160deg, card.tint.brighter(12%) 0%, card.tint.darker(25%) 100%);
+    clip: true;
+
+    // 本の表紙らしく、内側に細い枠を描く
+    if !card.has-cover && show-title: Rectangle {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 12px;
+        height: parent.height - 12px;
+        border-width: 1px;
+        border-color: #ffffff4d;
+        border-radius: 2px;
+    }
+    if !card.has-cover && show-title: VerticalLayout {
+        padding: Library.view == ViewMode.small ? 12px : 18px;
+        spacing: 8px;
+        placeholder := Text {
+            text: card.is-series ? card.series-name : card.title;
+            color: #ffffff;
+            font-size: Library.view == ViewMode.large ? Theme.font-large
+                : Library.view == ViewMode.small ? Theme.font-small : Theme.font-medium;
+            font-weight: 700;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            // 長い題名は表紙の中で切る
+            overflow: clip;
+            vertical-stretch: 1;
+        }
+        if Library.view != ViewMode.small: Text {
+            text: card.authors;
+            color: #ffffffcc;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+            vertical-stretch: 0;
+        }
+    }
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: card.cover;
+        image-fit: cover;
+        image-rendering: smooth;
+    }
+}
+
+/// カードの角のうち、角の丸みの外側を塗る (切り取りの代わり)。corner は 0: 左上、1: 右上、
+/// 2: 左下、3: 右下。
+///
+/// 塗る形の縁は、描くときにぼかされる (アンチエイリアス)。カードの縁に合わせると、いちばん
+/// 外側の画素に表紙の色が残るので、形をカードの外へ 1px 広げて、ぼかしをカードの外に出す
+component CornerMask inherits Path {
+    in property <int> corner;
+    in property <color> color;
+    /// カードの大きさ
+    in property <length> area-width;
+    in property <length> area-height;
+    x: corner == 0 || corner == 2 ? -1px : area-width - Theme.radius;
+    y: corner == 0 || corner == 1 ? -1px : area-height - Theme.radius;
+    width: Theme.radius + 1px;
+    height: Theme.radius + 1px;
+    viewbox-width: 9;
+    viewbox-height: 9;
+    fill: color;
+    stroke-width: 0;
+    // 外側の角から、丸みの弧 (半径 8、中心は角と反対側) に沿って戻る
+    commands: corner == 0 ? "M 0 0 L 9 0 L 9 1 A 8 8 0 0 0 1 9 L 0 9 Z"
+        : corner == 1 ? "M 9 0 L 9 9 L 8 9 A 8 8 0 0 0 0 1 L 0 0 Z"
+        : corner == 2 ? "M 0 9 L 0 0 L 1 0 A 8 8 0 0 0 9 8 L 9 9 Z"
+        : "M 9 9 L 0 9 L 0 8 A 8 8 0 0 0 8 0 L 9 0 Z";
+    accessible-role: none;
+}
+
+export component BookCard inherits Rectangle {
+    in property <Card> card;
+    in property <bool> selected;
+    callback activated();
+
+    property <bool> is-list: Library.view == ViewMode.list;
+    property <bool> lifted: touch.has-hover && !is-list;
+
+    /// リストに出す 1 行 (シリーズと巻数・テキストやコミックであること・読み具合)
+    pure function meta-line(card: Card) -> string {
+        if card.is-series {
+            return Messages.books(card.count);
+        }
+        let format = card.format == "txt" ? @tr("Text") : card.format == "cbz" ? @tr("Comic") : "";
+        let reading = card.reading == 2 ? @tr("Finished") : card.reading == 1 ? Messages.progress(card.percent) : "";
+        let sep = @tr(" · ");
+        let first = card.series-label;
+        let second = first != "" && format != "" ? first + sep + format : first + format;
+        return second != "" && reading != "" ? second + sep + reading : second + reading;
+    }
+
+    width: Library.card-width;
+    height: Library.card-height;
+
+    accessible-role: list-item;
+    accessible-label: card.is-series
+        ? @tr("Series {0} ({n} book)" | "Series {0} ({n} books)" % card.count, card.series-name)
+        : card.reading == 2 ? @tr("Details for {0}", card.title) + " (" + @tr("Finished") + ")"
+        : card.reading == 1 ? @tr("Details for {0}", card.title) + " (" + Messages.progress(card.percent) + ")"
+        : @tr("Details for {0}", card.title);
+    accessible-item-selected: selected;
+    accessible-action-default => { activated(); }
+
+    // シリーズは本が重なっているように見せる。重なりはカードの右上の外側に描き、表紙の枠の
+    // 大きさはほかのカードと同じにする (表紙を枠の大きさちょうどで描くため)
+    if card.is-series && !is-list: Rectangle {
+        x: 8px;
+        y: body.y - 8px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius;
+        background: Theme.border;
+    }
+    if card.is-series && !is-list: Rectangle {
+        x: 4px;
+        y: body.y - 4px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius;
+        background: Theme.bg-hover;
+    }
+
+    body := Rectangle {
+        y: lifted ? -4px : 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius;
+        background: Theme.bg-card;
+        drop-shadow-blur: lifted ? 8px : 0;
+        // 持ち上げていないときは影を描かない (明るいテーマでは、ぼかさない影が下の縁に線として出る)
+        drop-shadow-color: lifted ? Theme.shadow : transparent;
+        drop-shadow-offset-y: 2px;
+        // 角の丸い枠で切り取る (clip) と、femtovg は中身を画面の外のテクスチャに描いてから
+        // 貼る。速いスクロールでは新しく見えたカードごとにそれを作り、コマが落ちる。
+        // 切り取らずに、表紙がはみ出す角を下地の色で塗り (CornerMask)、枠線を上に描き直す
+        animate y, drop-shadow-blur { duration: 150ms; }
+
+        if !is-list: VerticalLayout {
+            padding: 1px;
+            Rectangle {
+                height: Library.cover-height;
+                Cover {
+                    card: root.card;
+                }
+
+                ReadingMark {
+                    reading: root.card.reading;
+                    percent: root.card.percent;
+                }
+
+                if root.card.is-series: CountBadge {
+                    x: parent.width - self.width - 8px;
+                    y: 8px;
+                    count: root.card.count;
+                }
+            }
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: Library.view == ViewMode.small ? 6px : 10px;
+                padding-bottom: Library.view == ViewMode.small ? 6px : 10px;
+                spacing: 2px;
+                Text {
+                    text: root.card.is-series ? root.card.series-name : root.card.title;
+                    color: Theme.text;
+                    font-size: Library.view == ViewMode.large ? Theme.font-normal : Library.view == ViewMode.small ? Theme.font-small : Theme.font-body;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    // 2 行ぶんの高さで切り、はみ出すときは末尾を … にする。行の高さはフォントで
+                    // 決まるので、その値からとる。overflow: elide は、Slint 1.18 では日本語を
+                    // 折り返すと前の行が描かれなかった (最後の行だけが出る)。1.19 で直った
+                    overflow: elide;
+                    height: 2 * (self.font-metrics.ascent - self.font-metrics.descent);
+                    vertical-alignment: top;
+                }
+
+                // 著者は 2 行まで (名前が長いと 1 行では、「（訳）」などの役割が … で切れて見えない)。
+                // 題名と同じに、行の高さをフォントからとり、はみ出すときは末尾を … にする
+                if Library.view != ViewMode.small: Text {
+                    text: root.card.authors;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    height: 2 * (self.font-metrics.ascent - self.font-metrics.descent);
+                    vertical-alignment: top;
+                }
+                Rectangle { }
+            }
+        }
+
+        if is-list: HorizontalLayout {
+            padding: 1px;
+            spacing: 4px;
+            Rectangle {
+                width: Library.cover-width;
+                Cover {
+                    card: root.card;
+                    show-title: false;
+                }
+            }
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                spacing: 4px;
+                Text {
+                    text: root.card.is-series ? root.card.series-name : root.card.title;
+                    color: Theme.text;
+                    font-size: Theme.font-normal;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.card.authors;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    // 2 行まで。行の高さは表紙の高さに収まる (題名・著者 2 行・1 行の補足)
+                    max-height: 2 * (self.font-metrics.ascent - self.font-metrics.descent);
+                }
+
+                if meta-line(root.card) != "": Text {
+                    text: meta-line(root.card);
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 表紙がはみ出す角 (表紙を並べる見せ方では上の 2 つ、リストでは左の 2 つ)。後ろは
+        // 一覧の下地で、シリーズの右上だけは重なりの色
+        CornerMask {
+            corner: 0;
+            area-width: parent.width;
+            area-height: parent.height;
+            color: Theme.bg;
+        }
+        if !is-list: CornerMask {
+            corner: 1;
+            area-width: parent.width;
+            area-height: parent.height;
+            color: root.card.is-series ? Theme.bg-hover : Theme.bg;
+        }
+        if is-list: CornerMask {
+            corner: 2;
+            area-width: parent.width;
+            area-height: parent.height;
+            color: Theme.bg;
+        }
+
+        // 枠線。表紙の上に描く
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: touch.has-hover ? Theme.border-strong : Theme.border;
+        }
+
+        // キーボードで選んでいるカード。ほかの部品のフォーカスと同じ、外側の輪
+        if selected: FocusRing { }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}

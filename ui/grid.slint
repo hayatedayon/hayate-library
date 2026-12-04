@@ -1,0 +1,174 @@
+// 本の一覧。ListView は見えている行のカードだけを作るので、何万冊あっても重くならない。
+//
+// 1 行に Library.columns 枚ずつ並べた行 (CardRow) を Rust が渡す (src/ui/list/model.rs の GridModel)。
+// 行の高さはどれも Library.row-height なので、スクロール位置から見えている行が分かる。
+// それを Rust に知らせ (visible-rows-changed)、Rust は見えている行の表紙だけを読み、
+// 離れた行の表紙を手放す。
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Library } from "state.slint";
+import { BookCard } from "card.slint";
+import { AppButton } from "widgets.slint";
+
+export component BookGrid inherits Rectangle {
+    /// 上の端から ↑ で出たとき (検索欄に戻る)
+    callback leave-top();
+    /// / が押されたとき (検索欄へ)
+    callback search-requested();
+    out property <bool> has-focus: keys.has-focus;
+
+    public function take-focus() {
+        keys.focus();
+    }
+
+    /// 一覧の外 (ヘッダーなど) で回したホイールで、一覧をスクロールする。ヘッダーの上で
+    /// 回しても一覧が動くように
+    public function scroll-by(delta: length) {
+        list.content-y = max(min(0, list.visible-height - list.content-height), min(0, list.content-y + delta));
+    }
+
+    function report-visible() {
+        let top = -list.content-y;
+        Library.visible-rows-changed(
+            max(0, floor(top / Library.row-height)),
+            max(0, floor((top + list.visible-height) / Library.row-height)));
+    }
+
+    init => {
+        Library.list-width = self.width;
+        Library.layout-changed();
+        report-visible();
+    }
+    changed width => {
+        Library.list-width = self.width;
+        Library.layout-changed();
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == Key.LeftArrow { return Library.navigate("left") ? accept : reject; }
+            if event.text == Key.RightArrow { return Library.navigate("right") ? accept : reject; }
+            if event.text == Key.DownArrow { return Library.navigate("down") ? accept : reject; }
+            if event.text == Key.Home { return Library.navigate("home") ? accept : reject; }
+            if event.text == Key.End { return Library.navigate("end") ? accept : reject; }
+            if event.text == Key.UpArrow {
+                if !Library.navigate("up") {
+                    root.leave-top();
+                }
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                list.content-y = max(list.visible-height - list.content-height, list.content-y - list.visible-height * 0.9);
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                list.content-y = min(0, list.content-y + list.visible-height * 0.9);
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == " ") && Library.selected-index >= 0 {
+                Library.card-activated(Library.selected-index);
+                return accept;
+            }
+            if event.text == "/" {
+                root.search-requested();
+                return accept;
+            }
+            if event.text == Key.Backspace && Library.series-open {
+                Library.back-from-series();
+                return accept;
+            }
+            reject
+        }
+
+        list := ListView {
+            content-y <=> Library.content-y;
+            changed content-y => { root.report-visible(); }
+            changed visible-height => {
+                Library.visible-height = self.visible-height;
+                root.report-visible();
+            }
+
+            for row in Library.rows: HorizontalLayout {
+                height: Library.row-height;
+                padding-left: Library.pad;
+                padding-right: Library.pad;
+                padding-top: Library.gap / 2;
+                padding-bottom: Library.gap / 2;
+                spacing: Library.gap;
+                alignment: start;
+                for card in row.cards: BookCard {
+                    card: card;
+                    selected: card.index == Library.selected-index && keys.has-focus;
+                    activated => {
+                        Library.selected-index = card.index;
+                        keys.focus();
+                        Library.card-activated(card.index);
+                    }
+                }
+            }
+        }
+    }
+
+    // 行の高さや並べ方が変わったら、見えている行を知らせ直す
+    changed height => { report-visible(); }
+}
+
+/// 本が無いときの案内。検索や絞り込みで 0 件のときは、それを外す道を出す
+export component EmptyState inherits VerticalLayout {
+    callback open-settings();
+    /// 検索欄の文字を消す
+    callback clear-search();
+    alignment: center;
+    spacing: 16px;
+    padding: 48px;
+
+    property <bool> no-match: Library.empty == 3;
+
+    Text {
+        text: Library.empty == 2 ? @tr("Library folder not found: {0}", Library.missing-path)
+            : !root.no-match ? @tr("No books yet. Check the library location and run a scan.")
+            : Library.query != "" ? @tr("No books match “{0}”", Library.query)
+            : @tr("No books match these filters");
+        color: root.no-match ? Theme.text : Theme.text-muted;
+        font-size: root.no-match ? Theme.font-large : 15px;
+        font-weight: root.no-match ? 600 : 400;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        accessible-role: text;
+    }
+
+    if root.no-match: Text {
+        text: Library.query != "" && Library.filter-count > 0
+            ? @tr("Try other words, or clear the search or the filters.")
+            : Library.query != "" ? @tr("Try other words. Titles, authors, tags and series are searched.")
+            : @tr("Loosen or clear the filters to see more books.");
+        color: Theme.text-muted;
+        font-size: Theme.font-normal;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 12px;
+        if !root.no-match: AppButton {
+            text: @tr("Set library location");
+            primary: true;
+            clicked => { root.open-settings(); }
+        }
+        if root.no-match && Library.query != "": AppButton {
+            text: @tr("Clear search");
+            primary: true;
+            clicked => { root.clear-search(); }
+        }
+        if root.no-match && Library.filter-count > 0: AppButton {
+            text: @tr("Clear all filters");
+            primary: Library.query == "";
+            clicked => { Library.clear-filters(); }
+        }
+    }
+}

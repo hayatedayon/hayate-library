@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "collections": {
+    "0123456789abcdef0123456789abcdef": {
+      "value": null,
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    },
+    "0123456789abcdef0123456789abcdee": {
+      "value": "読書会",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  },
+  "books": {
+    "/home/user/Books/book.epub": {
+      "fingerprint": "v1:6:da01564fe7117561",
+      "favorite": {
+        "value": null,
+        "updatedAt": "2026-01-02T00:00:00.000Z"
+      },
+      "rating": {
+        "value": 3,
+        "updatedAt": "2026-01-02T00:00:00.000Z"
+      },
+      "memberships": {
+        "0123456789abcdef0123456789abcdef": {
+          "value": null,
+          "updatedAt": "2026-01-02T00:00:00.000Z"
+        },
+        "0123456789abcdef0123456789abcdee": {
+          "value": true,
+          "updatedAt": "2026-01-03T00:00:00.000Z"
+        }
+      }
+    }
+  }
+}

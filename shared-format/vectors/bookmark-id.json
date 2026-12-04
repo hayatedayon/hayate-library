@@ -1,0 +1,81 @@
+{
+  "description": "Library が Reader に頼むしおりの id (--bookmark=<id>)。Library の is_bookmark_id が渡してよいと見る id を、Reader (lib.rs の book_from_args) も受け取る。受け取らない id は落とし、本は前回読んだところで開く。長さはバイト数。",
+  "cases": [
+    {
+      "id": "bm-m1abc-x9y8z7",
+      "accepted": true
+    },
+    {
+      "id": "hl-lq2k3m4n-5p6q7r",
+      "accepted": true
+    },
+    {
+      "id": "a",
+      "accepted": true
+    },
+    {
+      "id": "A_b-9",
+      "accepted": true
+    },
+    {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "accepted": true
+    },
+    {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "accepted": false
+    },
+    {
+      "id": "",
+      "accepted": false
+    },
+    {
+      "id": "a b",
+      "accepted": false
+    },
+    {
+      "id": "../x",
+      "accepted": false
+    },
+    {
+      "id": "<script>",
+      "accepted": false
+    },
+    {
+      "id": "あ",
+      "accepted": false
+    },
+    {
+      "id": "a=b",
+      "accepted": false
+    },
+    {
+      "id": "a\nb",
+      "accepted": false
+    },
+    {
+      "id": "a;b",
+      "accepted": false
+    },
+    {
+      "id": "--bookmark=a",
+      "accepted": false
+    },
+    {
+      "id": "a.b",
+      "accepted": false
+    },
+    {
+      "id": "a/b",
+      "accepted": false
+    },
+    {
+      "id": "ａ",
+      "accepted": false
+    },
+    {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaあ",
+      "accepted": false
+    }
+  ]
+}

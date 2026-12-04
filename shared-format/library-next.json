@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "books": {
+    "/home/user/Books/Series/Vol1.epub": {
+      "nextPath": "/home/user/Books/Series/Vol2.epub",
+      "nextTitle": "第2巻",
+      "writtenAt": "2026-01-06T00:00:00.000Z"
+    }
+  }
+}

@@ -1,0 +1,258 @@
+{
+  "description": "ファイルの名前の付け方。hash は UTF-8 のバイトの FNV-1a 64 (16 桁の 16 進、小文字)。annotationFiles は annotations/ の本のファイルが取りうる名前 (試す順)。syncFiles は同期のフォルダの本のファイル。isBookFile は annotations/ の本のファイルの名前か。",
+  "hashes": [
+    {
+      "text": "",
+      "hash": "cbf29ce484222325"
+    },
+    {
+      "text": "a",
+      "hash": "af63dc4c8601ec8c"
+    },
+    {
+      "text": "/本/猫.epub",
+      "hash": "24e372dc02628e79"
+    },
+    {
+      "text": "/本/猫.epub/",
+      "hash": "110a81d80d77dc22"
+    },
+    {
+      "text": "/Books/A.epub",
+      "hash": "1eeb2d0eafed8070"
+    },
+    {
+      "text": "/books/a.epub",
+      "hash": "c0fe62a8a3c1e4b0"
+    },
+    {
+      "text": "C:\\Users\\太郎\\本\\猫.epub",
+      "hash": "5cc0c91df43e5bc5"
+    },
+    {
+      "text": "C:/Users/太郎/本/猫.epub",
+      "hash": "5e62b35ae7aade35"
+    },
+    {
+      "text": "\\\\?\\C:\\本\\猫.epub",
+      "hash": "ddfd53c350d8018f"
+    },
+    {
+      "text": "\\\\nas\\share\\本.epub",
+      "hash": "6431b3087e59531c"
+    },
+    {
+      "text": "/home/user/My Books/吾輩は猫である 第1版.epub",
+      "hash": "dd39ffada76bb37f"
+    },
+    {
+      "text": "/本/が.epub",
+      "hash": "321f03ac9dd07399"
+    },
+    {
+      "text": "/本/が.epub",
+      "hash": "5faca3d4ab32e8d2"
+    },
+    {
+      "text": "/tmp/😀.cbz",
+      "hash": "d559145343735b36"
+    },
+    {
+      "text": "v1:6:da01564fe7117561",
+      "hash": "b83ab4e61bd109f8"
+    },
+    {
+      "text": "v1:493e0:cf102c54f57b9c54",
+      "hash": "4801763f865ef4f8"
+    }
+  ],
+  "annotationFiles": [
+    {
+      "key": "/本/猫.epub",
+      "files": [
+        "24e372dc02628e79.json",
+        "24e372dc02628e79-1.json",
+        "24e372dc02628e79-2.json",
+        "24e372dc02628e79-3.json",
+        "24e372dc02628e79-4.json",
+        "24e372dc02628e79-5.json",
+        "24e372dc02628e79-6.json",
+        "24e372dc02628e79-7.json"
+      ]
+    },
+    {
+      "key": "C:\\Users\\太郎\\本\\猫.epub",
+      "files": [
+        "5cc0c91df43e5bc5.json",
+        "5cc0c91df43e5bc5-1.json",
+        "5cc0c91df43e5bc5-2.json",
+        "5cc0c91df43e5bc5-3.json",
+        "5cc0c91df43e5bc5-4.json",
+        "5cc0c91df43e5bc5-5.json",
+        "5cc0c91df43e5bc5-6.json",
+        "5cc0c91df43e5bc5-7.json"
+      ]
+    },
+    {
+      "key": "/Books/A.epub",
+      "files": [
+        "1eeb2d0eafed8070.json",
+        "1eeb2d0eafed8070-1.json",
+        "1eeb2d0eafed8070-2.json",
+        "1eeb2d0eafed8070-3.json",
+        "1eeb2d0eafed8070-4.json",
+        "1eeb2d0eafed8070-5.json",
+        "1eeb2d0eafed8070-6.json",
+        "1eeb2d0eafed8070-7.json"
+      ]
+    },
+    {
+      "key": "/books/a.epub",
+      "files": [
+        "c0fe62a8a3c1e4b0.json",
+        "c0fe62a8a3c1e4b0-1.json",
+        "c0fe62a8a3c1e4b0-2.json",
+        "c0fe62a8a3c1e4b0-3.json",
+        "c0fe62a8a3c1e4b0-4.json",
+        "c0fe62a8a3c1e4b0-5.json",
+        "c0fe62a8a3c1e4b0-6.json",
+        "c0fe62a8a3c1e4b0-7.json"
+      ]
+    },
+    {
+      "key": "/本/が.epub",
+      "files": [
+        "321f03ac9dd07399.json",
+        "321f03ac9dd07399-1.json",
+        "321f03ac9dd07399-2.json",
+        "321f03ac9dd07399-3.json",
+        "321f03ac9dd07399-4.json",
+        "321f03ac9dd07399-5.json",
+        "321f03ac9dd07399-6.json",
+        "321f03ac9dd07399-7.json"
+      ]
+    },
+    {
+      "key": "/本/が.epub",
+      "files": [
+        "5faca3d4ab32e8d2.json",
+        "5faca3d4ab32e8d2-1.json",
+        "5faca3d4ab32e8d2-2.json",
+        "5faca3d4ab32e8d2-3.json",
+        "5faca3d4ab32e8d2-4.json",
+        "5faca3d4ab32e8d2-5.json",
+        "5faca3d4ab32e8d2-6.json",
+        "5faca3d4ab32e8d2-7.json"
+      ]
+    },
+    {
+      "key": "",
+      "files": [
+        "cbf29ce484222325.json",
+        "cbf29ce484222325-1.json",
+        "cbf29ce484222325-2.json",
+        "cbf29ce484222325-3.json",
+        "cbf29ce484222325-4.json",
+        "cbf29ce484222325-5.json",
+        "cbf29ce484222325-6.json",
+        "cbf29ce484222325-7.json"
+      ]
+    }
+  ],
+  "syncFiles": [
+    {
+      "fingerprint": "v1:0:a8c7f832281a39c5",
+      "file": "2f8a91dedca42f0c.json"
+    },
+    {
+      "fingerprint": "v1:6:da01564fe7117561",
+      "file": "b83ab4e61bd109f8.json"
+    },
+    {
+      "fingerprint": "v1:493e0:cf102c54f57b9c54",
+      "file": "4801763f865ef4f8.json"
+    }
+  ],
+  "isBookFile": [
+    {
+      "name": "0123456789abcdef.json",
+      "expected": true
+    },
+    {
+      "name": "0123456789abcdef-1.json",
+      "expected": true
+    },
+    {
+      "name": "0123456789abcdef-7.json",
+      "expected": true
+    },
+    {
+      "name": "0123456789abcdef-12.json",
+      "expected": true
+    },
+    {
+      "name": "0123456789abcdef-007.json",
+      "expected": true
+    },
+    {
+      "name": "ffffffffffffffff.json",
+      "expected": true
+    },
+    {
+      "name": "index.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789ABCDEF.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcde.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef0.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef-.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef-a.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef-1-2.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef.1767225600.broken.json",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef.json.tmp",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef.tmp",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdeg.json",
+      "expected": false
+    },
+    {
+      "name": ".json",
+      "expected": false
+    },
+    {
+      "name": "",
+      "expected": false
+    },
+    {
+      "name": "0123456789abcdef",
+      "expected": false
+    }
+  ]
+}

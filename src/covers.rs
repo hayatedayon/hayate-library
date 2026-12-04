@@ -1,0 +1,1105 @@
+//! 表紙を、一覧に出す大きさまで縮めてからメモリに置いておく。
+//!
+//! 本のフォルダの表紙 (cover.jpg) は 1350x1920 前後の原寸画像で、1 枚 1MB 近くあることも珍しくない。
+//! これをそのまま画面に渡すと、160px 幅のカードに描くたびに原寸のビットマップ
+//! (1350x1920 なら展開して約 10MB) を縮小することになる。100 枚も並べば展開済みの画像だけで
+//! 1GB に達し、速くスクロールすると描画が間に合わず画面が白いまま流れる。
+//! そこで、返す前に [`COVER_WIDTH`] まで縮めて JPEG に焼き直す。
+//!
+//! 縮めた表紙は決めた大きさまでここに置き、同じ本の表紙が何度求められても、NAS を読みに
+//! 行くのも縮めるのも 1 回だけにする。あふれたら、長く使われていないものから捨てる (LRU)。
+//!
+//! 設定で「縮小した表紙を保存する」を入れてあるときは、[`DiskCache`] にも残す。アプリを
+//! 開き直しても作り直しが要らなくなり、NAS を読みに行くのは本当に 1 冊 1 回だけになる。
+//!
+//! 画面には、縮めた表紙を画面の枠の大きさにきっちり合わせて展開して渡す ([`decode_to_fit`])。
+//!
+//! 置いてあるのは、[`files::resolve_library_file`](crate::files::resolve_library_file) を
+//! 通してライブラリの内側だと確かめたファイルから作ったものだけ。スキャンの後とライブラリを
+//! 変えたときは、本の ID と中身の対応が変わっているので [`CoverCache::clear`] で空にする。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use image::{ImageReader, Limits, RgbImage};
+
+/// 縮めた表紙の幅。一覧のカードは 160px 前後、詳細の表紙は 180px なので、
+/// 高解像度の画面でも足りるよう 2 倍強にとる
+pub const COVER_WIDTH: u32 = 400;
+/// 縮めた表紙の JPEG の品質
+const COVER_QUALITY: u8 = 82;
+/// 読み込む画像の縦横の上限。小さいファイルが展開すると巨大になる画像を弾く
+const MAX_SOURCE_PIXELS: u32 = 20_000;
+/// 画像を展開するときに使ってよいメモリの上限
+const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// ためておく表紙の合計の上限。超えたら、長く使われていないものから捨てる
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// ディスクに残した 1 枚を読み込む上限。自分で書いたものだが、壊れていても困らないように
+const MAX_STORED_BYTES: u64 = 8 * 1024 * 1024;
+/// ディスクに残した 1 枚の頭に付ける印。作り直しの判断に使う鍵と、画像の種類
+const STORED_HEADER_BYTES: usize = 9;
+
+/// 画面にそのまま返せる形の表紙 1 枚
+pub struct Cover {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// 読み込んだ表紙を、一覧に出す大きさまで縮める。
+///
+/// すでに十分小さければ、読んだものをそのまま返す (焼き直して画質を落とさない)。
+/// 画像として読めないものは `None`。ここに渡ってくるのは
+/// [`files::image_content_type`](crate::files::image_content_type) が通した拡張子の
+/// ファイルだが、中身は `metadata.opf` と同じで誰でも置けるので、上限を決めて読む
+pub fn shrink(bytes: Vec<u8>, content_type: &'static str) -> Option<Cover> {
+    let source = decode_for(&bytes, COVER_WIDTH, 0)?;
+    shrink_decoded(&source, bytes, content_type)
+}
+
+/// 展開した表紙 ([`decode_for`]) から、ためておく縮めた表紙 ([`COVER_WIDTH`]) を作る。
+/// 画面に渡す画素を同じ展開から先に作り (src/cover_store.rs)、展開を 2 度しないため。
+/// すでに十分小さければ、読んだもの (`bytes`) をそのまま使う
+pub fn shrink_decoded(
+    source: &Source,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+) -> Option<Cover> {
+    shrink_source(source, bytes, content_type, COVER_WIDTH)
+}
+
+fn shrink_source(
+    source: &Source,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    width: u32,
+) -> Option<Cover> {
+    // GIF は、アニメーションでも最初のフレームだけを JPEG に焼き直す (ためておく形式にも GIF は無い)。
+    // 小さいものは広げない
+    let small = source.width <= width;
+    if small && content_type != "image/gif" {
+        return Some(Cover {
+            content_type,
+            bytes,
+        });
+    }
+
+    let resized;
+    let thumbnail = if small {
+        &source.image
+    } else {
+        resized = resize_to_width(source, width);
+        &resized
+    };
+    let mut encoded = Vec::new();
+    jpeg_encoder::Encoder::new(&mut encoded, COVER_QUALITY)
+        .encode(
+            thumbnail.as_raw(),
+            u16::try_from(thumbnail.width()).ok()?,
+            u16::try_from(thumbnail.height()).ok()?,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .ok()?;
+    Some(Cover {
+        content_type: "image/jpeg",
+        bytes: encoded,
+    })
+}
+
+/// 画面に描くために、画像を縦横比のまま幅 `width` 以下の画素の並び (RGB) に展開する
+/// (詳細の表紙と、画面の幅までの原寸の表紙)。
+///
+/// JPEG は展開の途中で縮める ([`decode_jpeg`])。`width` より小さい画像は広げない
+pub fn decode_to_width(bytes: &[u8], width: u32) -> Option<RgbImage> {
+    let width = width.max(1);
+    // 縮める割合が 2 倍より小さいと、面積平均で画素がにじむ ([`decode_size_for_fit`])
+    let source = decode_for(bytes, width.saturating_mul(2), 0)?;
+    if source.image.width() <= width {
+        return Some(source.image);
+    }
+    Some(resize_to_width(&source, width))
+}
+
+/// 画像を、幅 `width`・高さ `height` の枠を埋めるのに足りる大きさで展開する (JPEG は、足りる
+/// 範囲で縮めながら展開する)。`height` が 0 なら幅だけで決める。画像として読めなければ None
+pub fn decode_for(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
+    decode_jpeg(bytes, width, height).or_else(|| decode_image(bytes))
+}
+
+/// 画面の枠 (`width`×`height`、画面の画素) にきっちり合わせて展開する。枠を埋めるように縮め、
+/// はみ出した分は上下か左右の端を同じだけ切る (CSS の object-fit: cover と同じ)。
+///
+/// 画面は、これを拡大も縮小もせずに 1 画素ずつそのまま描く。描くときに GPU で拡大縮小すると
+/// (枠が 173.3px のように端数を持つとき)、画素がにじんで表紙がぼやける
+pub fn decode_to_fit(bytes: &[u8], width: u32, height: u32) -> Option<RgbImage> {
+    let (decode_width, decode_height) = decode_size_for_fit(width, height);
+    Some(fit(
+        &decode_for(bytes, decode_width, decode_height)?,
+        width,
+        height,
+    ))
+}
+
+/// 枠 (`width`×`height`) に縮めるときに、展開しておく大きさ。
+///
+/// 面積平均で縮めるとき、縮める割合が 2 倍より小さいと、1 画素をまたぐ平均で画素がにじむ。
+/// JPEG を縮めながら展開する倍率は 1/2・1/4・1/8 なので、枠の 2 倍以上の大きさで展開して
+/// から縮める (例: 400px の表紙を 174px の枠に描くとき、200px で展開すると 1.15 倍の縮小で
+/// にじむ。400px のまま展開して 2.3 倍で縮める)
+pub fn decode_size_for_fit(width: u32, height: u32) -> (u32, u32) {
+    (width.saturating_mul(2), height.saturating_mul(2))
+}
+
+/// 展開した画像を、枠 (`width`×`height`) を埋める大きさにして、はみ出した分を切る
+pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
+    let (width, height) = (width.max(1), height.max(1));
+    let (full_width, full_height) = (
+        f64::from(source.width.max(1)),
+        f64::from(source.height.max(1)),
+    );
+    let scale = (f64::from(width) / full_width).max(f64::from(height) / full_height);
+    let target_width = ((full_width * scale).round() as u32).max(width);
+    let target_height = ((full_height * scale).round() as u32).max(height);
+    let image = &source.image;
+    let resized = if image.dimensions() == (target_width, target_height) {
+        image.clone()
+    } else if image.width() >= target_width && image.height() >= target_height {
+        area_resize(image, target_width, target_height)
+    } else {
+        // 枠より小さい画像は広げる (面積平均は縮めるためのもの)
+        image::imageops::resize(
+            image,
+            target_width,
+            target_height,
+            image::imageops::FilterType::CatmullRom,
+        )
+    };
+    image::imageops::crop_imm(
+        &resized,
+        (target_width - width) / 2,
+        (target_height - height) / 2,
+        width,
+        height,
+    )
+    .to_image()
+}
+
+/// 展開した表紙。JPEG は縮めながら展開するので、`image` は元の画像より小さいことがある
+pub struct Source {
+    image: RgbImage,
+    /// 元の画像の大きさ
+    width: u32,
+    height: u32,
+}
+
+/// JPEG を、幅 `width` を下回らない範囲で縮めながら展開する (1/2・1/4・1/8)。
+///
+/// JPEG は展開の途中 (逆 DCT) で縮められる。1350x1920 の表紙を 400px に縮めるなら半分の
+/// 大きさで展開すれば足り、展開したもの (原寸なら約 7.8MB) も、それを縮める手間も 4 分の 1
+/// になる。image の展開 (zune-jpeg) はこれができない。
+/// JPEG でないもの、RGB・グレーでないもの (CMYK など) は `None` で、[`decode_image`] に回す
+fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
+    let mut decoder = jpeg_decoder::Decoder::new(bytes);
+    decoder.set_max_decoding_buffer_size(usize::try_from(MAX_DECODE_BYTES).ok()?);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let (full_width, full_height) = (u32::from(info.width), u32::from(info.height));
+    if full_width > MAX_SOURCE_PIXELS || full_height > MAX_SOURCE_PIXELS {
+        return None;
+    }
+    // 高さ `height` の枠も埋められる幅にする (丸めで 1 画素足りなくならないよう、1 足す)
+    let for_height = if height == 0 {
+        0
+    } else {
+        (u64::from(height) * u64::from(full_width)).div_ceil(u64::from(full_height.max(1))) + 1
+    };
+    let wanted = u64::from(width).max(for_height);
+    // 縦は求めない (u16::MAX には届かない) ので、幅が `wanted` 以上になる一番小さい倍率になる
+    let requested = u16::try_from(wanted).unwrap_or(u16::MAX);
+    let (out_width, out_height) = decoder.scale(requested, u16::MAX).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (out_width, out_height) = (u32::from(out_width), u32::from(out_height));
+    let image = match decoder.info()?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => RgbImage::from_raw(out_width, out_height, pixels)?,
+        jpeg_decoder::PixelFormat::L8 => RgbImage::from_raw(
+            out_width,
+            out_height,
+            pixels.iter().flat_map(|&value| [value; 3]).collect(),
+        )?,
+        _ => return None,
+    };
+    Some(Source {
+        image,
+        width: full_width,
+        height: full_height,
+    })
+}
+
+/// JPEG 以外 (と [`decode_jpeg`] が扱わない JPEG) を、原寸で展開する
+fn decode_image(bytes: &[u8]) -> Option<Source> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_PIXELS);
+    limits.max_image_height = Some(MAX_SOURCE_PIXELS);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+
+    let image = reader.decode().ok()?.into_rgb8();
+    Some(Source {
+        width: image.width(),
+        height: image.height(),
+        image,
+    })
+}
+
+/// 幅 `width` まで、縦横比を保って縮める。
+///
+/// 1350x1920 の表紙を image の Triangle で縮めると 40ms 近くかかり、展開 (25ms 前後) より
+/// 重かった。縮めるだけなので、出力の 1 画素が覆う入力の画素を、覆う割合で平均する
+/// (面積平均。OpenCV の INTER_AREA と同じ考え方) ことにして、数 ms に収める。平均を
+/// とるので、間引いたときのようなちらつき (エイリアス) は出ない
+fn resize_to_width(source: &Source, width: u32) -> RgbImage {
+    // 縦は元の画像の縦横比で決める (縮めて展開した大きさは切り上げで端数がずれる)。
+    // 丸めで幅が 1px 足りなくならないよう、縦をここで出す
+    let source_width = u64::from(source.width.max(1));
+    let height = (u64::from(source.height) * u64::from(width) + source_width / 2) / source_width;
+    area_resize(&source.image, width, (height as u32).max(1))
+}
+
+/// `image` を `width` x `height` に、面積平均で縮める (大きくはしない前提)。
+///
+/// 先に縦に縮める。行どうしを足すのは連続したメモリの足し算なので、コンパイラがまとめて
+/// 計算する命令 (SIMD) にでき、画素の多いうちに済ませると速い。横は縮めた後の少ない行で
+/// 行う。途中は小数で持つ
+fn area_resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+    let (source_width, source_height) = (image.width() as usize, image.height() as usize);
+    let (width, height) = (width as usize, height as usize);
+    let down = area_taps(source_height, height);
+    let across = area_taps(source_width, width);
+    let raw = image.as_raw();
+    let row_len = source_width * 3;
+
+    let mut out = Vec::with_capacity(width * height * 3);
+    let mut shortened = vec![0f32; row_len];
+    for taps in &down {
+        shortened.fill(0.0);
+        for &(y, weight) in taps {
+            let row = &raw[y * row_len..(y + 1) * row_len];
+            for (sum, &value) in shortened.iter_mut().zip(row) {
+                *sum += weight * f32::from(value);
+            }
+        }
+        for taps in &across {
+            let mut pixel = [0f32; 3];
+            for &(x, weight) in taps {
+                let from = &shortened[x * 3..x * 3 + 3];
+                pixel[0] += weight * from[0];
+                pixel[1] += weight * from[1];
+                pixel[2] += weight * from[2];
+            }
+            // 値は 0 以上なので、0.5 を足して切り捨てれば四捨五入になる (浮動小数から整数への `as` は
+            // 0〜255 に収める)。round() は x86-64 の既定の命令では関数呼び出しになり、画素ごとには重い
+            out.extend(pixel.map(|value| (value + 0.5) as u8));
+        }
+    }
+    RgbImage::from_raw(width as u32, height as u32, out)
+        .unwrap_or_else(|| RgbImage::new(width as u32, height as u32))
+}
+
+/// 長さ `from` の並びを `to` に縮めるとき、出力の 1 つずつが覆う入力の位置と、
+/// その覆う割合 (出力 1 つにつき合計 1)
+fn area_taps(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = from as f64 / to.max(1) as f64;
+    (0..to)
+        .map(|out| {
+            let start = out as f64 * scale;
+            let end = (start + scale).min(from as f64);
+            (start.floor() as usize..(end.ceil() as usize).min(from))
+                .filter_map(|at| {
+                    let covered = end.min(at as f64 + 1.0) - start.max(at as f64);
+                    (covered > 0.0).then(|| (at, (covered / scale) as f32))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 同時に行う数を決めた数までに抑える。
+///
+/// 一覧は画面の手前の表紙までまとめて求めるので、表紙の要求は一度に何十も届く。そのまま
+/// 全部を並べて読んで展開すると、原寸の画像を展開したもの (1 枚 5MB ほど) が要求の数だけ
+/// 同時にメモリに載る。CPU の数より多く並べても速くはならないので、ここで待たせる
+pub struct Gate {
+    active: Mutex<usize>,
+    freed: Condvar,
+    limit: usize,
+}
+
+impl Gate {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            freed: Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// 空きができるまで待って入る。返したものを手放すと出る
+    pub fn enter(&self) -> GatePass<'_> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active >= self.limit {
+            active = self
+                .freed
+                .wait(active)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *active += 1;
+        GatePass { gate: self }
+    }
+}
+
+/// [`Gate`] に入っている間持つもの
+pub struct GatePass<'a> {
+    gate: &'a Gate,
+}
+
+impl Drop for GatePass<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *active -= 1;
+        self.gate.freed.notify_one();
+    }
+}
+
+struct Entry {
+    cover: Arc<Cover>,
+    /// 最後に使った順番。小さいほど古い
+    used_at: u64,
+}
+
+/// 表紙のキャッシュ。ロックが壊れているときは、ためずに素通しする
+pub struct CoverCache {
+    inner: Mutex<Inner>,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct Inner {
+    entries: HashMap<i64, Entry>,
+    bytes: usize,
+    /// 使った順番を付けるための番号
+    clock: u64,
+}
+
+impl Default for CoverCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_CACHE_BYTES)
+    }
+}
+
+impl CoverCache {
+    pub fn with_capacity(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            max_bytes,
+        }
+    }
+
+    /// ためてあれば返す。返した表紙は「今使った」ことにする
+    pub fn get(&self, id: i64) -> Option<Arc<Cover>> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.clock += 1;
+        let clock = inner.clock;
+        let entry = inner.entries.get_mut(&id)?;
+        entry.used_at = clock;
+        Some(Arc::clone(&entry.cover))
+    }
+
+    /// 読んだ表紙をためる。上限を超えるぶんは古いものから捨てる
+    pub fn insert(&self, id: i64, cover: Arc<Cover>) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        // 1 枚で上限を超える表紙は、ためると他をすべて追い出してしまうので置かない
+        if cover.bytes.len() > self.max_bytes {
+            return;
+        }
+        inner.clock += 1;
+        let used_at = inner.clock;
+        let size = cover.bytes.len();
+        if let Some(old) = inner.entries.insert(id, Entry { cover, used_at }) {
+            inner.bytes -= old.cover.bytes.len();
+        }
+        inner.bytes += size;
+        inner.evict_until(self.max_bytes);
+    }
+
+    /// 中身を空にする。ライブラリを変えたときとスキャンの後に呼ぶ
+    pub fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.clear();
+            inner.bytes = 0;
+        }
+    }
+}
+
+impl Inner {
+    /// 合計が上限に収まるまで、長く使われていないものから捨てる
+    fn evict_until(&mut self, max_bytes: usize) {
+        if self.bytes <= max_bytes {
+            return;
+        }
+        let mut order: Vec<(u64, i64)> = self
+            .entries
+            .iter()
+            .map(|(id, entry)| (entry.used_at, *id))
+            .collect();
+        order.sort_unstable();
+        for (_, id) in order {
+            if self.bytes <= max_bytes {
+                break;
+            }
+            if let Some(entry) = self.entries.remove(&id) {
+                self.bytes -= entry.cover.bytes.len();
+            }
+        }
+    }
+}
+
+// --------------------------------------------------
+// ディスクに残す
+// --------------------------------------------------
+//
+// 1 冊につき 1 ファイル (<ID>.thumb)。頭に、作り直しが要るかを判断する鍵と、画像の種類を
+// 置いてある。鍵には表紙ファイルの印 (cover_stamp。本のファイルの中の表紙は epub_mtime) を使う:
+// 差分スキャンが「変わっていない」と判断するのと同じ値なので、表紙が差し替われば鍵がずれて
+// 自然に作り直される。
+//
+// 鍵をファイルの中に持たせているのは、NAS を読まずに判断するため。表紙のファイルを
+// 確かめに行くと、ディスクに残した意味が無くなる。
+//
+// ここに置くのはライブラリの内側だと確認済みのファイルから作ったものだけで、置き場所は
+// アプリのデータディレクトリ (本人だけが読める) の中。読むときも、この形に合わない
+// ファイルは黙って捨てて作り直す。
+
+/// 画像の種類。ファイルに入れる番号は変えない (変えると読めなくなる)
+const STORED_TYPES: &[(u8, &str)] = &[(1, "image/jpeg"), (2, "image/png"), (3, "image/webp")];
+
+fn stored_tag(content_type: &str) -> Option<u8> {
+    STORED_TYPES
+        .iter()
+        .find(|(_, name)| *name == content_type)
+        .map(|(tag, _)| *tag)
+}
+
+fn stored_type(tag: u8) -> Option<&'static str> {
+    STORED_TYPES
+        .iter()
+        .find(|(value, _)| *value == tag)
+        .map(|(_, name)| *name)
+}
+
+/// 縮小した表紙の置き場所。設定をオフにしてあるときは何もしない。
+/// ライブラリごとに 1 つ (crate::OpenLibrary)。ライブラリを切り替えても前の置き場所はそのまま残すので、
+/// 戻ってきたときに縮小し直さずに済む
+pub struct DiskCache {
+    dir: PathBuf,
+    enabled: Mutex<bool>,
+}
+
+impl DiskCache {
+    pub fn new(dir: PathBuf, enabled: bool) -> Self {
+        Self {
+            dir,
+            enabled: Mutex::new(enabled),
+        }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.lock().map(|on| *on).unwrap_or(false)
+    }
+
+    /// 設定を変える。オフにしたときは、残してあるものを消す
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.enabled.lock() {
+            *guard = enabled;
+        }
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    fn file(&self, id: i64) -> PathBuf {
+        self.dir().join(format!("{id}.thumb"))
+    }
+
+    /// 残してあるものを返す。鍵が合わない (本が更新された) ときは None
+    pub fn get(&self, id: i64, key: i64) -> Option<Cover> {
+        if !self.enabled() {
+            return None;
+        }
+        let file = self.file(id);
+        let meta = fs::symlink_metadata(&file).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_STORED_BYTES {
+            return None;
+        }
+        let mut data = fs::read(&file).ok()?;
+        if data.len() < STORED_HEADER_BYTES {
+            return None;
+        }
+        if i64::from_le_bytes(data[..8].try_into().ok()?) != key {
+            return None;
+        }
+        let content_type = stored_type(data[8])?;
+        // 頭の印だけを外す。画像をもう 1 枚分コピーしない
+        data.drain(..STORED_HEADER_BYTES);
+        Some(Cover {
+            content_type,
+            bytes: data,
+        })
+    }
+
+    /// 縮小した表紙を残す。書けなくても表示には困らないので、失敗は黙って諦める
+    pub fn put(&self, id: i64, key: i64, cover: &Cover) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(tag) = stored_tag(cover.content_type) else {
+            return;
+        };
+        let mut data = Vec::with_capacity(STORED_HEADER_BYTES + cover.bytes.len());
+        data.extend_from_slice(&key.to_le_bytes());
+        data.push(tag);
+        data.extend_from_slice(&cover.bytes);
+        let _ = self.write_atomically(id, &data);
+    }
+
+    /// 書きかけのファイルを読まないよう、一時ファイルに書いてから置き換える
+    fn write_atomically(&self, id: i64, data: &[u8]) -> std::io::Result<()> {
+        let dir = self.dir();
+        crate::private_file::ensure_private_dir(&dir)?;
+        let tmp = dir.join(format!(".{id}.{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut options = fs::OpenOptions::new();
+            // create_new: 既存のファイルやシンボリックリンクを経由して書き込まない
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut handle = options.open(&tmp)?;
+            handle.write_all(data)?;
+            fs::rename(&tmp, self.file(id))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// キャッシュから消えた本の分を捨てる。スキャンの後に呼ぶ
+    pub fn retain(&self, ids: &HashSet<i64>) {
+        if !self.enabled() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_cache_file(&path) {
+                continue;
+            }
+            // <ID>.thumb 以外 (書きかけの一時ファイルなど) は、残しておく意味が無い
+            let keep = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<i64>().ok())
+                .is_some_and(|id| ids.contains(&id));
+            if !keep {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// 残してあるものをすべて消す。ライブラリを変えたときと、設定をオフにしたときに呼ぶ
+    pub fn clear(&self) {
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if is_cache_file(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// 自分で作ったファイルだけを消す。利用者が置いたものには触らない
+fn is_cache_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "thumb" || ext == "tmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 与えた大きさの JPEG を作る
+    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+        use image::codecs::jpeg::JpegEncoder;
+        let image = image::DynamicImage::new_rgb8(width, height);
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, COVER_QUALITY)
+            .encode_image(&image.to_rgb8())
+            .unwrap();
+        bytes
+    }
+
+    /// 色の違う `colors` の枠を並べた GIF (2 枠以上ならアニメーション)
+    fn gif(width: u32, height: u32, colors: &[[u8; 3]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for [r, g, b] in colors {
+                let frame =
+                    image::RgbaImage::from_pixel(width, height, image::Rgba([*r, *g, *b, 255]));
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_gif_cover_becomes_a_jpeg_even_when_small() {
+        for (width, height) in [(100, 150), (900, 1200)] {
+            let shrunk = shrink(gif(width, height, &[[200, 30, 30]]), "image/gif").unwrap();
+            assert_eq!(shrunk.content_type, "image/jpeg");
+            let decoded = image::load_from_memory(&shrunk.bytes).unwrap();
+            assert_eq!(decoded.width(), width.min(COVER_WIDTH));
+        }
+    }
+
+    #[test]
+    fn an_animated_gif_cover_uses_the_first_frame() {
+        let bytes = gif(60, 80, &[[220, 20, 20], [20, 20, 220]]);
+        let source = decode_for(&bytes, COVER_WIDTH, 0).unwrap();
+        let pixel = source.image.get_pixel(30, 40).0;
+        assert!(
+            pixel[0] > 150 && pixel[2] < 100,
+            "最初の枠 (赤) のはず: {pixel:?}"
+        );
+        let shrunk = shrink(bytes, "image/gif").unwrap();
+        assert_eq!(shrunk.content_type, "image/jpeg");
+    }
+
+    #[test]
+    fn a_broken_gif_is_not_a_cover_and_does_not_panic() {
+        let good = gif(60, 80, &[[0, 0, 0]]);
+        assert!(shrink(b"GIF89a".to_vec(), "image/gif").is_none());
+        assert!(shrink(good[..good.len() / 2].to_vec(), "image/gif").is_none());
+        let mut garbled = good.clone();
+        for byte in garbled.iter_mut().skip(13) {
+            *byte = 0xff;
+        }
+        let _ = shrink(garbled, "image/gif");
+    }
+
+    #[test]
+    fn gate_lets_in_only_up_to_its_limit_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Gate::new(2);
+        let inside = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _pass = gate.enter();
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!((1..=2).contains(&most.load(Ordering::SeqCst)));
+        // 出た後はまた入れる
+        drop(gate.enter());
+    }
+
+    fn size_of(bytes: &[u8]) -> (u32, u32) {
+        let image = image::load_from_memory(bytes).unwrap();
+        (image.width(), image.height())
+    }
+
+    #[test]
+    fn shrinks_a_full_size_cover_to_the_grid_size() {
+        // 本のフォルダの表紙によくある大きさ
+        let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
+
+        assert_eq!(size_of(&shrunk.bytes), (COVER_WIDTH, 569), "縦横比を保つ");
+        assert_eq!(shrunk.content_type, "image/jpeg");
+    }
+
+    #[test]
+    fn decodes_a_cover_at_the_width_it_is_drawn() {
+        let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
+        let drawn = decode_to_width(&shrunk.bytes, 176).unwrap();
+        assert_eq!(drawn.dimensions(), (176, 250), "縦横比を保つ");
+        // 描く幅より小さい画像は広げない
+        let small = decode_to_width(&jpeg(120, 180), 176).unwrap();
+        assert_eq!(small.dimensions(), (120, 180));
+        assert!(decode_to_width(b"not an image", 176).is_none());
+    }
+
+    #[test]
+    fn fits_a_cover_exactly_into_the_box_it_is_drawn_in() {
+        let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
+        // 枠の縦横比が違えば、はみ出した分を切って、枠の大きさちょうどにする
+        assert_eq!(
+            decode_to_fit(&shrunk.bytes, 174, 262).unwrap().dimensions(),
+            (174, 262)
+        );
+        assert_eq!(
+            decode_to_fit(&shrunk.bytes, 48, 72).unwrap().dimensions(),
+            (48, 72)
+        );
+        // 枠より小さい画像は、広げて枠を埋める
+        assert_eq!(
+            decode_to_fit(&jpeg(120, 180), 174, 262)
+                .unwrap()
+                .dimensions(),
+            (174, 262)
+        );
+        assert!(decode_to_fit(b"not an image", 174, 262).is_none());
+    }
+
+    #[test]
+    fn keeps_the_middle_of_a_cover_that_does_not_fit() {
+        // 左半分が黒、右半分が白の横長の画像を、正方形の枠に合わせる: 真ん中の境目が残る
+        let mut image = RgbImage::new(200, 100);
+        for (x, _, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb(if x < 100 { [0; 3] } else { [255; 3] });
+        }
+        let source = Source {
+            width: 200,
+            height: 100,
+            image,
+        };
+        let fitted = fit(&source, 50, 50);
+        assert_eq!(fitted.dimensions(), (50, 50));
+        assert!(fitted.get_pixel(5, 25)[0] < 20);
+        assert!(fitted.get_pixel(44, 25)[0] > 235);
+    }
+
+    #[test]
+    fn decodes_large_enough_to_shrink_without_smearing() {
+        // 400x569 の表紙を 174x247 の枠に: 1/2 (200px) ではなく、そのまま展開してから縮める
+        let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
+        let (width, height) = decode_size_for_fit(174, 247);
+        let source = decode_for(&shrunk.bytes, width, height).unwrap();
+        assert_eq!(source.image.width(), COVER_WIDTH);
+    }
+
+    #[test]
+    fn an_area_average_keeps_the_colours() {
+        // 幅 1 画素の縞は、2 色のどちらかではなく灰色に平均される
+        let mut stripes = RgbImage::new(9, 4);
+        for (x, _, pixel) in stripes.enumerate_pixels_mut() {
+            *pixel = if x % 2 == 0 {
+                image::Rgb([0, 0, 0])
+            } else {
+                image::Rgb([200, 200, 200])
+            };
+        }
+        let halved = area_resize(&stripes, 4, 2);
+        assert_eq!(halved.dimensions(), (4, 2));
+        // 9 列を 4 列に: それぞれが 2.25 列分をとるので、灰色は少しずつ違う
+        for pixel in halved.pixels() {
+            assert!((80..=120).contains(&pixel.0[0]), "{:?}", pixel.0);
+        }
+        // 一様な色は、ちょうどその色のまま
+        let flat = RgbImage::from_pixel(1350, 1920, image::Rgb([12, 200, 99]));
+        let shrunk = area_resize(&flat, 400, 569);
+        assert!(shrunk.pixels().all(|pixel| pixel.0 == [12, 200, 99]));
+    }
+
+    #[test]
+    fn area_taps_cover_the_whole_source_once() {
+        for (from, to) in [(1350, 400), (1920, 569), (10, 3), (7, 7)] {
+            let taps = area_taps(from, to);
+            assert_eq!(taps.len(), to);
+            for out in &taps {
+                let total: f32 = out.iter().map(|(_, weight)| weight).sum();
+                assert!((total - 1.0).abs() < 1e-4, "{from}->{to}: {total}");
+            }
+            let mut coverage = vec![0f64; from];
+            for (at, weight) in taps.iter().flatten() {
+                coverage[*at] += f64::from(*weight) * from as f64 / to as f64;
+            }
+            assert!(
+                coverage.iter().all(|c| (c - 1.0).abs() < 1e-3),
+                "{from}->{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_jpeg_is_decoded_at_a_reduced_size() {
+        // 1350 の半分の 675 は 400 以上、4 分の 1 の 338 は足りないので半分で展開する
+        let source = decode_jpeg(&jpeg(1350, 1920), COVER_WIDTH, 0).unwrap();
+        assert_eq!(source.image.dimensions(), (675, 960));
+        assert_eq!(
+            (source.width, source.height),
+            (1350, 1920),
+            "元の大きさも覚えておく"
+        );
+    }
+
+    #[test]
+    fn a_grey_jpeg_is_shrunk_too() {
+        let grey = image::GrayImage::from_pixel(1200, 1600, image::Luma([90]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, COVER_QUALITY)
+            .encode_image(&grey)
+            .unwrap();
+        let shrunk = shrink(bytes, "image/jpeg").unwrap();
+        let image = image::load_from_memory(&shrunk.bytes).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (COVER_WIDTH, 533));
+        let pixel = image.get_pixel(200, 260).0;
+        assert!(
+            pixel.iter().all(|&value| value.abs_diff(90) <= 2),
+            "{pixel:?}"
+        );
+    }
+
+    #[test]
+    fn a_large_png_is_shrunk_to_a_jpeg() {
+        let png = RgbImage::from_pixel(1000, 1500, image::Rgb([30, 60, 90]));
+        let mut bytes = Vec::new();
+        png.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let shrunk = shrink(bytes, "image/png").unwrap();
+        assert_eq!(shrunk.content_type, "image/jpeg");
+        assert_eq!(size_of(&shrunk.bytes), (COVER_WIDTH, 600));
+    }
+
+    #[test]
+    fn keeps_a_cover_that_is_already_small_enough() {
+        let original = jpeg(COVER_WIDTH, 600);
+        let kept = shrink(original.clone(), "image/jpeg").unwrap();
+
+        assert_eq!(kept.bytes, original, "焼き直さない");
+    }
+
+    #[test]
+    fn keeps_the_content_type_of_a_small_cover() {
+        // 縮めたものは必ず JPEG になるが、そのまま返すものは元の形式のまま
+        let kept = shrink(jpeg(100, 150), "image/png").unwrap();
+        assert_eq!(kept.content_type, "image/png");
+    }
+
+    #[test]
+    fn refuses_data_that_is_not_an_image() {
+        assert!(shrink(b"<svg>not an image</svg>".to_vec(), "image/jpeg").is_none());
+        assert!(shrink(Vec::new(), "image/jpeg").is_none());
+    }
+
+    fn cover(size: usize) -> Arc<Cover> {
+        Arc::new(Cover {
+            content_type: "image/jpeg",
+            bytes: vec![0; size],
+        })
+    }
+
+    #[test]
+    fn serves_a_cover_again_without_reading_it_twice() {
+        let cache = CoverCache::default();
+        assert!(cache.get(1).is_none());
+
+        cache.insert(1, cover(10));
+        assert_eq!(cache.get(1).map(|c| c.bytes.len()), Some(10));
+        assert_eq!(cache.get(1).map(|c| c.content_type), Some("image/jpeg"));
+    }
+
+    #[test]
+    fn drops_the_least_recently_used_covers_when_full() {
+        let cache = CoverCache::with_capacity(30);
+        cache.insert(1, cover(10));
+        cache.insert(2, cover(10));
+        cache.insert(3, cover(10));
+
+        // 1 を使い直してから 4 を入れると、いちばん古い 2 が捨てられる
+        assert!(cache.get(1).is_some());
+        cache.insert(4, cover(10));
+
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(3).is_some());
+        assert!(cache.get(4).is_some());
+    }
+
+    #[test]
+    fn replacing_a_cover_does_not_leak_the_old_size() {
+        let cache = CoverCache::with_capacity(30);
+        cache.insert(1, cover(20));
+        cache.insert(1, cover(10));
+        cache.insert(2, cover(20));
+
+        // 1 は 10 バイトぶんとして数えられているので、両方とも残る
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_some());
+    }
+
+    #[test]
+    fn does_not_keep_a_cover_larger_than_the_whole_cache() {
+        let cache = CoverCache::with_capacity(30);
+        cache.insert(1, cover(10));
+        cache.insert(2, cover(31));
+
+        assert!(cache.get(2).is_none(), "大きすぎる表紙は置かない");
+        assert!(cache.get(1).is_some(), "他を追い出していない");
+    }
+
+    fn disk(dir: &tempfile::TempDir) -> DiskCache {
+        DiskCache::new(dir.path().join("thumbnails"), true)
+    }
+
+    fn jpeg_cover(size: usize) -> Cover {
+        Cover {
+            content_type: "image/jpeg",
+            bytes: vec![7; size],
+        }
+    }
+
+    #[test]
+    fn keeps_a_cover_on_disk_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        disk(&dir).put(1, 42, &jpeg_cover(10));
+
+        // アプリを開き直しても、同じ場所から読める
+        let stored = disk(&dir).get(1, 42).unwrap();
+        assert_eq!(stored.bytes, vec![7; 10]);
+        assert_eq!(stored.content_type, "image/jpeg");
+    }
+
+    #[test]
+    fn rebuilds_a_cover_whose_book_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = disk(&dir);
+        cache.put(1, 42, &jpeg_cover(10));
+
+        // 鍵 (cover_stamp) が変わっていれば、残してあるものは使わない
+        assert!(cache.get(1, 43).is_none());
+        // 別の本の分も混ざらない
+        assert!(cache.get(2, 42).is_none());
+    }
+
+    #[test]
+    fn keeps_the_content_type_of_a_stored_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = disk(&dir);
+        cache.put(
+            1,
+            1,
+            &Cover {
+                content_type: "image/png",
+                bytes: vec![1, 2, 3],
+            },
+        );
+
+        assert_eq!(cache.get(1, 1).unwrap().content_type, "image/png");
+    }
+
+    #[test]
+    fn stores_nothing_while_the_setting_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().join("thumbnails"), false);
+        cache.put(1, 1, &jpeg_cover(10));
+
+        assert!(cache.get(1, 1).is_none());
+        assert!(!dir.path().join("thumbnails").join("1.thumb").exists());
+    }
+
+    #[test]
+    fn turning_the_setting_off_deletes_what_was_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = disk(&dir);
+        cache.put(1, 1, &jpeg_cover(10));
+        // 利用者が置いたものには触らない
+        let other = dir.path().join("thumbnails").join("notes.txt");
+        fs::write(&other, "keep me").unwrap();
+
+        cache.set_enabled(false);
+
+        assert!(!dir.path().join("thumbnails").join("1.thumb").exists());
+        assert!(other.exists());
+
+        // 入れ直せば、また残すようになる
+        cache.set_enabled(true);
+        cache.put(1, 1, &jpeg_cover(10));
+        assert!(cache.get(1, 1).is_some());
+    }
+
+    #[test]
+    fn drops_what_is_left_of_books_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = disk(&dir);
+        cache.put(1, 1, &jpeg_cover(10));
+        cache.put(2, 1, &jpeg_cover(10));
+        let other = dir.path().join("thumbnails").join("notes.txt");
+        fs::write(&other, "keep me").unwrap();
+
+        cache.retain(&HashSet::from([1]));
+
+        assert!(cache.get(1, 1).is_some(), "残っている本");
+        assert!(cache.get(2, 1).is_none(), "消えた本");
+        assert!(other.exists(), "利用者が置いたもの");
+    }
+
+    #[test]
+    fn ignores_a_stored_file_that_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = disk(&dir);
+        cache.put(1, 1, &jpeg_cover(10));
+        let file = dir.path().join("thumbnails").join("1.thumb");
+
+        for broken in [vec![], vec![0; 4], vec![0; STORED_HEADER_BYTES]] {
+            fs::write(&file, &broken).unwrap();
+            assert!(cache.get(1, 1).is_none(), "{} バイト", broken.len());
+        }
+        // 知らない種類の画像も使わない
+        let mut unknown = 1i64.to_le_bytes().to_vec();
+        unknown.push(99);
+        unknown.extend_from_slice(&[1, 2, 3]);
+        fs::write(&file, unknown).unwrap();
+        assert!(cache.get(1, 1).is_none());
+    }
+
+    #[test]
+    fn clear_empties_the_cache() {
+        let cache = CoverCache::with_capacity(30);
+        cache.insert(1, cover(20));
+        cache.clear();
+        assert!(cache.get(1).is_none());
+
+        // 空にした後も、ためられる大きさは元のまま
+        cache.insert(2, cover(20));
+        assert!(cache.get(2).is_some());
+    }
+}

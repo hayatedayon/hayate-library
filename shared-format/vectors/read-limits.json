@@ -1,0 +1,194 @@
+{
+  "description": "共有ファイルの読み方の決まり。files は max バイトを上限にしてファイルを読む (Reader の shared_file::read_json、Library の private_file::read_json_checked) と、使えるか。json は内容、padTo はその長さ (バイト) になるまで末尾に空白を足す。使えるとき bookmarkIds は、しおりの id。counts は 1 冊の記録に入るしおりとマーカーの数が上限でどうなるか (count 個を id b0, b1, ... で作る)、noteChars はメモの文字数 (「あ」の連続)、colors はマーカーの色の読み方。",
+  "files": [
+    {
+      "name": "exactly the limit",
+      "json": "{\"bookmarks\":[{\"id\":\"a\"}]}",
+      "padTo": 200,
+      "max": 200,
+      "usable": true,
+      "bookmarkIds": [
+        "a"
+      ]
+    },
+    {
+      "name": "one byte over the limit",
+      "json": "{\"bookmarks\":[{\"id\":\"a\"}]}",
+      "padTo": 201,
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "one byte under the limit",
+      "json": "{\"bookmarks\":[{\"id\":\"a\"}]}",
+      "padTo": 199,
+      "max": 200,
+      "usable": true,
+      "bookmarkIds": [
+        "a"
+      ]
+    },
+    {
+      "name": "empty file",
+      "json": "",
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "not JSON",
+      "json": "{ not json",
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "a truncated file",
+      "json": "{\"bookmarks\":[{\"id\":\"a\"}",
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "a file with a UTF-8 byte order mark",
+      "json": "﻿{\"bookmarks\":[{\"id\":\"a\"}]}",
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "a field of the wrong type",
+      "json": "{\"bookmarks\":\"x\"}",
+      "max": 200,
+      "usable": false
+    },
+    {
+      "name": "unknown fields are ignored",
+      "json": "{\"future\":{\"a\":1},\"bookmarks\":[{\"id\":\"a\",\"newField\":[1,2]}]}",
+      "max": 200,
+      "usable": true,
+      "bookmarkIds": [
+        "a"
+      ]
+    },
+    {
+      "name": "missing fields get defaults",
+      "json": "{\"bookmarks\":[{},{\"id\":\"b\"}]}",
+      "max": 200,
+      "usable": true,
+      "bookmarkIds": [
+        "",
+        "b"
+      ]
+    },
+    {
+      "name": "an empty object",
+      "json": "{}",
+      "max": 200,
+      "usable": true,
+      "bookmarkIds": []
+    },
+    {
+      "name": "a byte order mark before the JSON",
+      "json": "﻿{}",
+      "max": 200,
+      "usable": false
+    }
+  ],
+  "counts": [
+    {
+      "kind": "bookmarks",
+      "count": 999,
+      "kept": 999
+    },
+    {
+      "kind": "bookmarks",
+      "count": 1000,
+      "kept": 1000
+    },
+    {
+      "kind": "bookmarks",
+      "count": 1001,
+      "kept": 1000
+    },
+    {
+      "kind": "highlights",
+      "count": 1999,
+      "kept": 1999
+    },
+    {
+      "kind": "highlights",
+      "count": 2000,
+      "kept": 2000
+    },
+    {
+      "kind": "highlights",
+      "count": 2001,
+      "kept": 2000
+    }
+  ],
+  "noteChars": [
+    {
+      "chars": 0,
+      "kept": 0
+    },
+    {
+      "chars": 1,
+      "kept": 1
+    },
+    {
+      "chars": 1999,
+      "kept": 1999
+    },
+    {
+      "chars": 2000,
+      "kept": 2000
+    },
+    {
+      "chars": 2001,
+      "kept": 2000
+    },
+    {
+      "chars": 5000,
+      "kept": 2000
+    }
+  ],
+  "colors": [
+    {
+      "color": "yellow",
+      "kept": "yellow"
+    },
+    {
+      "color": "green",
+      "kept": "green"
+    },
+    {
+      "color": "blue",
+      "kept": "blue"
+    },
+    {
+      "color": "pink",
+      "kept": "pink"
+    },
+    {
+      "color": "",
+      "kept": "yellow"
+    },
+    {
+      "color": "red",
+      "kept": "yellow"
+    },
+    {
+      "color": "Yellow",
+      "kept": "yellow"
+    },
+    {
+      "color": " pink",
+      "kept": "yellow"
+    },
+    {
+      "color": "pink ",
+      "kept": "yellow"
+    },
+    {
+      "color": "#ffff00",
+      "kept": "yellow"
+    }
+  ]
+}

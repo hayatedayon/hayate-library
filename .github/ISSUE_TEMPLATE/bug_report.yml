@@ -1,0 +1,77 @@
+name: バグ報告 / Bug report
+description: 表示崩れ、クラッシュ、動作しない機能の報告 / Report a UI problem, a crash, or a feature that does not work
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        日本語・英語のどちらでも構いません。 / Japanese or English is fine.
+
+        報告をありがとうございます。再現手順やライブラリの情報があると、原因を調べやすくなります。
+        Thank you for the report! Steps to reproduce and details about your library make the problem much easier to track down.
+
+        脆弱性の報告はここではなく [Security タブ](https://github.com/hayatedayon/hayate-library/security/advisories/new) から非公開でお願いします。
+        Please report vulnerabilities privately through the [Security tab](https://github.com/hayatedayon/hayate-library/security/advisories/new) instead.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 何が起きましたか / What happened
+      description: 期待した動作と、実際に起きたことを書いてください。 / Describe what you expected and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順 / Steps to reproduce
+      placeholder: |
+        1. ライブラリをスキャンする
+        2. 「シリーズでまとめる」を押す
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: library
+    attributes:
+      label: ライブラリについて / About the library
+      description: |
+        スキャンや一覧の問題では特に重要です。個人情報を含むパスや書名は伏せて構いません。
+        Especially important for scan and listing problems. Feel free to redact personal paths or titles.
+      placeholder: |
+        - 本の冊数 / Number of books:
+        - ライブラリを作ったソフト（あれば） / Software that made the library (if any):
+        - 本のフォルダに metadata.opf があるか / Whether book folders have a metadata.opf:
+        - スキャン結果のエラー数 / Errors reported by the scan:
+        - 使っている EPUB リーダー / EPUB reader in use:
+
+  - type: input
+    id: version
+    attributes:
+      label: Hayate Library のバージョン / Version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options:
+        - Windows (64bit / x64)
+        - Windows (32bit / x86)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (.deb)
+        - Linux (.rpm)
+        - Linux (.AppImage)
+        - Portable 版 / Portable build (Windows / Linux)
+        - ソースからビルド / Built from source
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: スクリーンショット・補足 / Screenshots and anything else

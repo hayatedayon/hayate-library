@@ -1,0 +1,439 @@
+// 読書の記録 (統計) の画面。Hayate Reader が記録した、読み終えた日と読んだ時間を、年ごと・
+// 月ごと・日ごとに出す。
+//
+// 棒は数を見やすくする補助で、数 (冊数と時間) はいつも文字でも出す。色だけには頼らない。
+// 本の題名は信頼できないデータなので、Text に文字として出すだけ。
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Stats, StatPeriod, StatDay, StatFinish, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { DialogBar, FocusRing, Help, Label, Scrim, StatusText } from "widgets.slint";
+
+/// 秒を「2 時間 5 分」のように言う。1 分に満たなくても、読んでいれば「1 分」とする
+export global Duration {
+    public pure function text(seconds: int) -> string {
+        if seconds <= 0 {
+            return @tr("0 min");
+        }
+        // 切り上げて分にする
+        let minutes = max(1, floor((seconds + 59) / 60));
+        let hours = floor(minutes / 60);
+        let rest = minutes - hours * 60;
+        if hours == 0 {
+            return @tr("{0} min", minutes);
+        }
+        if rest == 0 {
+            return @tr("{0} h", hours);
+        }
+        return @tr("{0} h {1} min", hours, rest);
+    }
+
+    public pure function month-name(month: int) -> string {
+        if month == 1 { return @tr("January"); }
+        if month == 2 { return @tr("February"); }
+        if month == 3 { return @tr("March"); }
+        if month == 4 { return @tr("April"); }
+        if month == 5 { return @tr("May"); }
+        if month == 6 { return @tr("June"); }
+        if month == 7 { return @tr("July"); }
+        if month == 8 { return @tr("August"); }
+        if month == 9 { return @tr("September"); }
+        if month == 10 { return @tr("October"); }
+        if month == 11 { return @tr("November"); }
+        return @tr("December");
+    }
+}
+
+/// 数と棒を並べた 1 行。押せる行は、キーボードでも選べる。上の棒は読み終えた冊数、下の棒は
+/// 読んだ時間 (どちらも、文字でも出す)
+component BarRow inherits Rectangle {
+    in property <string> label;
+    in property <string> books;
+    in property <string> time;
+    /// 棒の長さ (0〜1)
+    in property <float> books-fraction;
+    in property <float> time-fraction;
+    in property <bool> selected;
+    in property <bool> clickable: true;
+    /// 上の棒 (読み終えた冊数) を出すか。日ごとの行は時間だけ
+    in property <bool> show-books: true;
+    /// 読み上げの名前
+    in property <string> description;
+    /// 作ったときにフォーカスを取る (年の最初の行。開いたらキーボードだけで操作を始められるように)
+    in property <bool> initial: false;
+    callback clicked();
+    /// ポインタで押したとき (キーボードの Enter では出さない)。押した月の詳細へスクロールするのに使う
+    callback pointer-clicked();
+    callback reveal(length, length);
+
+    init => {
+        if root.initial {
+            focus.focus();
+        }
+    }
+
+    min-height: 32px;
+    border-radius: Theme.radius;
+    border-width: selected ? 1px : 0px;
+    border-color: Theme.accent;
+    background: selected ? Theme.accent-soft : clickable && touch.has-hover ? Theme.bg-hover : transparent;
+
+    accessible-role: button;
+    accessible-enabled: clickable;
+    accessible-label: description != "" ? description : label + " " + books + " " + time;
+    accessible-checkable: clickable;
+    accessible-checked: clickable && selected;
+    accessible-action-default => { if clickable { clicked(); } }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 12px;
+        Text {
+            width: 96px;
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font-body;
+            font-weight: root.selected ? 700 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 24px;
+            alignment: center;
+            spacing: 3px;
+            if root.show-books: Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.border;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.books-fraction, 0, 1);
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+
+            Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.border;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.time-fraction, 0, 1);
+                    border-radius: 2.5px;
+                    background: Theme.ok;
+                }
+            }
+        }
+
+        Text {
+            width: 190px;
+            text: root.books != "" ? root.books + @tr(" · ") + root.time : root.time;
+            color: Theme.text;
+            font-size: Theme.font-body;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    property <bool> focused: focus.has-focus;
+    changed focused => {
+        if focused {
+            root.reveal(root.absolute-position.y, root.height);
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.clickable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => {
+            focus.focus();
+            root.clicked();
+            root.pointer-clicked();
+        }
+    }
+}
+
+/// 読み終えた 1 冊。押すと、その本の詳細を開く
+component FinishedRow inherits Rectangle {
+    in property <StatFinish> item;
+    callback open();
+    callback reveal(length, length);
+
+    min-height: 36px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.bg-hover : transparent;
+    accessible-role: button;
+    accessible-label: item.day + " " + item.title;
+    accessible-action-default => { root.open(); }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        Text {
+            width: 88px;
+            text: item.day;
+            color: Theme.text-muted;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: item.title;
+            color: Theme.accent;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    property <bool> focused: focus.has-focus;
+    changed focused => {
+        if focused {
+            root.reveal(root.absolute-position.y, root.height);
+        }
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.open();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.open();
+        }
+    }
+}
+
+component Heading inherits Text {
+    color: Theme.text;
+    font-size: Theme.font-medium;
+    font-weight: 700;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+export component StatsDialog inherits Rectangle {
+    property <bool> narrow: root.width <= 600px;
+    property <length> inset: narrow ? 16px : 32px;
+    property <bool> scrolled: scroll.content-y < 0;
+
+    public function focus-first() {
+        bar.take-focus();
+    }
+
+    Scrim {
+        close => { Stats.close(); }
+    }
+
+    Rectangle {
+        width: root.narrow ? parent.width : min(parent.width - 48px, 720px);
+        height: root.narrow ? parent.height : parent.height - 96px;
+        border-radius: root.narrow ? 0 : 12px;
+        background: Theme.bg-card;
+        border-width: root.narrow ? 0 : 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: @tr("Reading statistics");
+
+        TouchArea { }
+
+        // 題名と × は、スクロールしない帯 (bar)。Tab の順 (中身の後に ×) を保つため、帯は中身より後ろに書く
+        scroll := ScrollView {
+            y: bar.height;
+            height: parent.height - bar.height;
+            VerticalLayout {
+                padding-left: root.inset;
+                padding-right: root.inset;
+                padding-top: 8px;
+                padding-bottom: root.inset;
+                spacing: 16px;
+
+                if !Stats.loaded && Stats.error.code == "": Help {
+                    text: @tr("Loading…");
+                }
+                if Stats.error.code != "": StatusText {
+                    text: @tr("Failed to load: {0}", Messages.error(Stats.error.code, Stats.error.detail));
+                    is-error: true;
+                }
+
+                if Stats.loaded && Stats.years.length == 0: Help {
+                    text: @tr("There are no reading records yet. Hayate Reader records the days you finish books and the time you spend reading them; they appear here. Records are kept on this computer and in the sync folder, and are never sent anywhere else.");
+                }
+
+                if Stats.loaded && Stats.years.length > 0: VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: @tr("{n} book finished" | "{n} books finished" % Stats.total-finished) + @tr(" · ") + @tr("{0} read", Duration.text(Stats.total-seconds));
+                        color: Theme.text;
+                        font-size: Theme.font-normal;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                    }
+
+                    if Stats.total-chars != "": Help {
+                        text: @tr("{0} characters read", Stats.total-chars);
+                    }
+
+                    Help {
+                        text: @tr("Bars: the top one is books finished, the bottom one is time read. The numbers are always shown.");
+                    }
+                }
+
+                if Stats.loaded && Stats.years.length > 0: VerticalLayout {
+                    spacing: 4px;
+                    Heading {
+                        text: @tr("By year");
+                    }
+
+                    for period[index] in Stats.years: BarRow {
+                        initial: index == 0;
+                        label: period.key;
+                        books: @tr("{n} finished" | "{n} finished" % period.finished);
+                        time: Duration.text(period.seconds);
+                        books-fraction: Stats.max-year-finished > 0 ? period.finished / Stats.max-year-finished : 0;
+                        time-fraction: Stats.max-year-seconds > 0 ? period.seconds / Stats.max-year-seconds : 0;
+                        selected: period.selected;
+                        description: @tr("{0}: {1}, {2}", period.key, @tr("{n} book finished" | "{n} books finished" % period.finished), Duration.text(period.seconds));
+                        clicked => { Stats.select-year(period.key); }
+                        reveal(y, h) => { root.reveal(y, h); }
+                    }
+                }
+
+                if Stats.loaded && Stats.year != 0: VerticalLayout {
+                    spacing: 4px;
+                    Heading {
+                        text: @tr("By month in {0}", Stats.year);
+                    }
+
+                    for period in Stats.months: BarRow {
+                        label: Duration.month-name(period.key);
+                        books: @tr("{n} finished" | "{n} finished" % period.finished);
+                        time: Duration.text(period.seconds);
+                        books-fraction: Stats.max-month-finished > 0 ? period.finished / Stats.max-month-finished : 0;
+                        time-fraction: Stats.max-month-seconds > 0 ? period.seconds / Stats.max-month-seconds : 0;
+                        selected: period.selected;
+                        description: @tr("{0}: {1}, {2}", Duration.month-name(period.key), @tr("{n} book finished" | "{n} books finished" % period.finished), Duration.text(period.seconds));
+                        clicked => { Stats.select-month(period.key); }
+                        pointer-clicked => { jump.running = true; }
+                        reveal(y, h) => { root.reveal(y, h); }
+                    }
+                }
+
+                // 月の詳細が始まる場所 (押した月へスクロールするときの目印)
+                detail-anchor := Rectangle {
+                    height: 0px;
+                }
+                if Stats.loaded && Stats.month != 0: VerticalLayout {
+                    spacing: 4px;
+                    Heading {
+                        text: @tr("{0} {1}", Duration.month-name(Stats.month), Stats.year);
+                    }
+
+                    if Stats.month-chars != "": Help {
+                        text: @tr("{0} characters read", Stats.month-chars);
+                    }
+
+                    if Stats.status.kind != StatusKind.none: StatusText {
+                        text: Messages.status(Stats.status);
+                        is-error: Stats.status.kind == StatusKind.error;
+                    }
+
+                    if Stats.finished.length > 0: Label {
+                        text: @tr("Finished this month");
+                    }
+                    for item in Stats.finished: FinishedRow {
+                        item: item;
+                        open => { Stats.open-book(item.key); }
+                        reveal(y, h) => { root.reveal(y, h); }
+                    }
+
+                    if Stats.days.length > 0: Label {
+                        text: @tr("Time read each day");
+                    }
+                    for day in Stats.days: BarRow {
+                        label: @tr("Day {0}", day.day);
+                        books: "";
+                        show-books: false;
+                        time: Duration.text(day.seconds);
+                        books-fraction: 0;
+                        time-fraction: Stats.max-day-seconds > 0 ? day.seconds / Stats.max-day-seconds : 0;
+                        clickable: false;
+                        description: @tr("{0} {1}: {2}", Duration.month-name(Stats.month), day.day, Duration.text(day.seconds));
+                    }
+                }
+            }
+        }
+
+        bar := DialogBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            title: @tr("Reading statistics");
+            inset: root.inset;
+            close-label: @tr("Close");
+            divider: root.scrolled;
+            close => { Stats.close(); }
+        }
+    }
+
+    // 月をポインタで押したら、その月の詳細 (読み終えた本・日ごとの時間) が見えるところへスクロールする。
+    // 並べ直しが済んでから動かす
+    jump := Timer {
+        interval: 80ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            scroll.content-y = clamp(-(detail-anchor.y - 8px), min(0px, scroll.visible-height - scroll.content-height), 0px);
+        }
+    }
+
+    /// フォーカスの当たった行が見えるようにスクロールする
+    function reveal(y: length, h: length) {
+        let top = scroll.absolute-position.y + 4px;
+        let bottom = top + scroll.visible-height - 8px;
+        let delta = y < top ? top - y : min(0px, bottom - y - h);
+        scroll.content-y = clamp(scroll.content-y + delta,
+            min(0px, scroll.visible-height - scroll.content-height), 0px);
+    }
+}

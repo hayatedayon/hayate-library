@@ -1,0 +1,34 @@
+name: 機能要望 / Feature request
+description: 追加してほしい機能の提案 / Suggest a feature
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        日本語・英語のどちらでも構いません。 / Japanese or English is fine.
+
+        提案をありがとうございます。どんな場面で困っているかが分かると、よりよい形を一緒に考えやすくなります。
+        Thank you for the suggestion! Describing the situation you ran into helps find the best way to address it.
+
+        同じ要望の Issue がすでにないか、先に確認してください。
+        Please check whether an issue for the same request already exists.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 困っていること / The problem
+      description: どんな場面で不便を感じたかを書いてください。 / Describe the situation where you ran into this.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案する機能 / Proposed feature
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 代わりに試したこと / What you tried instead

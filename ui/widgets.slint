@@ -1,0 +1,1093 @@
+// 画面のあちこちで使う部品 (ボタン・チップ・× ボタン・窓の後ろの覆い・選択欄・入力欄・
+// チェックボックスなど)。
+//
+// 色は Theme (theme.slint) だけから取る。キーボードのフォーカスは、部品の外側に描く輪
+// (FocusRing) で示し、オンになっている状態 (枠と地の色) と見分けられるようにする。
+// 入力欄とチェックボックスは std-widgets を使わずに、同じ読み上げの情報を持つものを自前で持つ
+// (std-widgets の fluent はアクセントの色が決まっていて、アプリの青と合わない)。入力欄は
+// std-widgets と同じく TextInput の上に作るので、入力方式 (IME) はそのまま効く。
+
+import { Theme } from "theme.slint";
+
+/// キーボードのフォーカスの輪。親いっぱいに置き、その外側に 3px 離して描く
+export component FocusRing inherits Rectangle {
+    in property <length> radius: Theme.radius;
+    accessible-role: none;
+    Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: 2px;
+        border-color: Theme.focus-ring;
+    }
+}
+
+/// 24×24 の枠で描いた線のアイコン (SVG の path の commands)。ボタンの中で使う
+export component Icon inherits Path {
+    in property <color> color: Theme.text;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: 1.8px;
+    fill: transparent;
+    accessible-role: none;
+}
+
+/// アイコンの形 (24×24 の枠)
+export global Icons {
+    out property <string> search: "M 11 4 A 7 7 0 1 1 10.99 4 Z M 16 16 L 21 21";
+    out property <string> scan: "M 20 12 A 8 8 0 1 1 17.66 6.34 M 20 4 L 20 9 L 15 9";
+    out property <string> statistics: "M 3 4 L 3 20 L 21 20 M 8 16 L 8 11 M 13 16 L 13 6 M 18 16 L 18 9";
+    out property <string> settings: "M 15 12 A 3 3 0 1 1 9 12 A 3 3 0 1 1 15 12 Z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z";
+    out property <string> filter: "M 3 5 L 21 5 L 14 13 L 14 19 L 10 21 L 10 13 Z";
+    /// 本棚に並んだ本の背 (シリーズでまとめる)
+    out property <string> series: "M 4 4 L 8 4 L 8 20 L 4 20 Z M 10 4 L 14 4 L 14 20 L 10 20 Z M 16 5.5 L 19.8 4.5 L 22.8 19.2 L 19 20.2 Z";
+    out property <string> check: "M 5 12.5 L 10 17.5 L 19 7";
+    out property <string> close: "M 6 6 L 18 18 M 18 6 L 6 18";
+}
+
+/// ボタン。primary は強調 (アクセントの地)、active はオンになっている切り替え、danger は
+/// 取り消しにくい操作。icon があれば文字の前に描き、icon-only なら文字を出さない (読み上げには
+/// 文字を使う)
+export component AppButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> active;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    in property <bool> small;
+    in property <bool> large;
+    /// 線のアイコン (Icons の形)
+    in property <string> icon;
+    /// 文字を隠してアイコンだけにする
+    in property <bool> icon-only;
+    /// オンの切り替えに、チェックの印を付ける
+    in property <bool> toggle;
+    /// 読み上げ用の名前。無ければ text
+    in property <string> label;
+    /// アイコンの右上に出す数 (絞り込みの条件の数など)。0 なら出さない
+    in property <int> badge;
+    out property <bool> has-focus: focus.has-focus;
+    callback clicked();
+
+    public function take-focus() {
+        focus.focus();
+    }
+
+    /// アイコンだけでオンのときは、地をアクセントで塗る (薄い地と枠だけでは、フォーカスの輪と
+    /// 紛れて、オンかどうか分からない)
+    property <bool> filled: primary || (active && icon-only);
+    property <bool> show-check: toggle && active && !icon-only;
+    property <bool> show-icon: icon != "" && !show-check;
+    property <length> pad: large ? 32px : small ? 10px : 14px;
+    property <color> fg: !enabled ? Theme.text-muted
+        : filled ? Theme.accent-text
+        : active ? Theme.accent
+        : danger ? Theme.error
+        : Theme.text;
+
+    /// 文字がすべて入る幅。使う側が min-width を小さくすれば、縮めて文字を省略する
+    out property <length> natural-width: icon-only
+        ? self.min-height
+        : txt.preferred-width + 2 * pad + ((show-icon || show-check) ? 24px : 0);
+    preferred-width: natural-width;
+    min-width: natural-width;
+    // 並べた先で伸ばさない (FlexboxLayout で alignment: stretch のとき)
+    max-width: natural-width;
+    min-height: max(small ? 28px : 34px, txt.preferred-height + (large ? 24px : small ? 8px : 16px));
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: filled ? (touch.has-hover && enabled ? Theme.accent-hover : Theme.accent)
+        : active ? Theme.accent
+        : touch.has-hover && enabled ? Theme.border-strong : Theme.border;
+    background: filled ? (touch.has-hover && enabled ? Theme.accent-hover : Theme.accent)
+        : active ? Theme.accent-soft
+        : touch.has-hover && enabled ? Theme.bg-hover : Theme.bg-card;
+    opacity: enabled ? 1 : 0.5;
+    animate background, border-color { duration: 150ms; }
+
+    accessible-role: button;
+    accessible-label: label != "" ? label : text;
+    accessible-enabled: enabled;
+    accessible-checkable: toggle;
+    accessible-checked: toggle && active;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    HorizontalLayout {
+        padding-left: icon-only ? 0 : pad;
+        padding-right: icon-only ? 0 : pad;
+        // アイコンだけのときは 0。隠した文字 (幅 0) もレイアウトには残るので、間隔を空けると
+        // アイコンが間隔の半分だけ左に寄る
+        spacing: icon-only ? 0 : 6px;
+        alignment: center;
+        if show-icon || show-check: VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: show-check ? Icons.check : root.icon;
+                color: root.fg;
+            }
+        }
+        txt := Text {
+            visible: !root.icon-only;
+            min-width: 0;
+            max-width: root.icon-only ? 0 : 10000px;
+            horizontal-stretch: 1;
+            text: root.text;
+            color: root.fg;
+            font-size: large ? Theme.font-medium : small ? Theme.font-body : Theme.font-normal;
+            font-weight: primary ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    // 数の小さな印。アイコンだけのときは文字で数を出せないので
+    if root.badge > 0 && root.icon-only: Rectangle {
+        x: parent.width - self.width / 2 - 4px;
+        y: -6px;
+        width: max(18px, badge-text.preferred-width + 8px);
+        height: 18px;
+        border-radius: 9px;
+        border-width: 2px;
+        border-color: Theme.bg-header;
+        background: Theme.error;
+        badge-text := Text {
+            text: root.badge;
+            color: #ffffff;
+            font-size: Theme.font-tiny;
+            font-weight: 700;
+            accessible-role: none;
+        }
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    // アイコンだけのときは、ポインタを乗せて少しすると名前を出す (Slint にはツールチップが無い)
+    // 押したら閉じ、ポインタが離れるまで出し直さない (押した後の画面に重ならないように)
+    property <bool> tip-suppressed;
+    property <bool> tip-wanted: icon-only && touch.has-hover && !tip-suppressed;
+    property <bool> tip-open;
+    changed tip-wanted => {
+        if !tip-wanted && tip-open {
+            tip.close();
+            tip-open = false;
+        }
+    }
+    property <bool> hovering: touch.has-hover;
+    changed hovering => {
+        if !hovering {
+            tip-suppressed = false;
+        }
+    }
+    Timer {
+        interval: 600ms;
+        running: root.tip-wanted && !root.tip-open;
+        triggered => {
+            tip.show();
+            root.tip-open = true;
+        }
+    }
+
+    tip := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: root.height + 6px;
+        width: tip-label.preferred-width + 16px;
+        height: tip-label.preferred-height + 8px;
+        close-policy: no-auto-close;
+        Rectangle {
+            border-radius: 4px;
+            background: Theme.text;
+            tip-label := Text {
+                text: root.label != "" ? root.label : root.text;
+                color: Theme.bg-card;
+                font-size: Theme.font-small;
+                accessible-role: none;
+            }
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: enabled ? pointer : default;
+        clicked => {
+            root.tip-suppressed = true;
+            if enabled {
+                focus.focus();
+                root.clicked();
+            }
+        }
+    }
+}
+
+/// 絞り込みの候補のチップ。押すとオンとオフが切り替わる
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+
+    min-width: txt.preferred-width + (selected ? 40px : 24px);
+    height: max(28px, txt.preferred-height + 10px);
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: selected ? Theme.accent : touch.has-hover ? Theme.border-strong : Theme.border;
+    background: selected ? Theme.accent-soft : touch.has-hover ? Theme.bg-hover : Theme.bg-card;
+
+    accessible-role: button;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    accessible-action-default => { clicked(); }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 4px;
+        alignment: center;
+        if root.selected: VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 14px;
+                height: 14px;
+                commands: Icons.check;
+                color: Theme.accent;
+            }
+        }
+        txt := Text {
+            text: root.text;
+            color: selected ? Theme.accent : Theme.text;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    if focus.has-focus: FocusRing {
+        radius: root.height / 2;
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}
+
+/// 窓の右上の ×
+export component CloseButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    public function take-focus() {
+        focus.focus();
+    }
+
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    background: touch.has-hover ? Theme.bg-hover : transparent;
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+
+    Icon {
+        commands: Icons.close;
+        color: touch.has-hover ? Theme.text : Theme.text-muted;
+    }
+
+    if focus.has-focus: FocusRing {
+        radius: 16px;
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 窓 (詳細・設定・ライセンス) の上の固定の帯。題名と × を、スクロールする中身から切り離して
+/// 置く (中身が × の下を通って重ならない)。題名は 1 行で、長ければ末尾を … にする。
+/// `divider` がオンのとき (中身がスクロールしているとき) だけ、帯の下に区切りの線を引く。
+/// 帯の外にあたる窓の角の丸みは、帯が地を持たないので窓の地がそのまま見える
+export component DialogBar inherits Rectangle {
+    in property <string> title;
+    in property <length> title-size: Theme.font-title;
+    in property <string> close-label;
+    /// 初回の設定のように、閉じられない窓では × を出さない
+    in property <bool> show-close: true;
+    in property <bool> divider: false;
+    /// 題名の左の余白 (窓の中身の余白に合わせる)
+    in property <length> inset: 32px;
+    callback close();
+
+    public function take-focus() {
+        close-button.take-focus();
+    }
+
+    height: 56px;
+
+    HorizontalLayout {
+        padding-left: root.inset;
+        padding-right: 12px;
+        spacing: 12px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: root.title-size;
+            font-weight: 700;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            // 出さないときは、場所も取らず、Tab も届かない (visible: false)
+            close-button := CloseButton {
+                visible: root.show-close;
+                width: root.show-close ? 32px : 0px;
+                label: root.close-label;
+                clicked => { root.close(); }
+            }
+        }
+    }
+
+    if root.divider: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+/// 窓の後ろの暗い覆い。押すと close。後ろの一覧には、押すこともスクロールも届かない
+export component Scrim inherits Rectangle {
+    callback close();
+    background: Theme.scrim;
+    TouchArea {
+        clicked => { root.close(); }
+        scroll-event(event) => { accept }
+    }
+}
+
+/// 知らせの 1 行。エラーは赤、済んだものは緑
+export component StatusText inherits Text {
+    in property <bool> is-error;
+    in property <bool> is-ok;
+    color: is-error ? Theme.error : is-ok ? Theme.ok : Theme.text-muted;
+    font-size: Theme.font-body;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+/// 小見出し
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: Theme.font-normal;
+    font-weight: 600;
+}
+
+/// 補足の文
+export component Help inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-small;
+    wrap: word-wrap;
+}
+
+/// 入力欄。std-widgets の LineEdit と同じく TextInput の上に作り、同じ読み上げの情報を持つ
+/// (入力方式と読み上げに対応する)。見た目だけを Theme に合わせる。文字が入っていてフォーカスが
+/// あるときは、右に消すボタンを出す
+export component AppLineEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> enabled <=> input.enabled;
+    /// 読み上げ用の名前
+    in property <string> label;
+    /// 左に描くアイコン (Icons の形)。無ければ出さない
+    in property <string> icon;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+
+    public function select-all() {
+        input.select-all();
+    }
+
+    min-width: 1px;
+    min-height: max(34px, input.preferred-height + 14px);
+    vertical-stretch: 0;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    // フォーカスは外側の輪 (FocusRing) で示すので、枠は変えない
+    border-color: touch.has-hover || input.has-focus ? Theme.border-strong : Theme.border;
+    background: Theme.bg-input;
+    opacity: enabled ? 1 : 0.5;
+    forward-focus: input;
+
+    accessible-role: text-input;
+    accessible-label: label;
+    accessible-enabled: root.enabled;
+    accessible-value <=> text;
+    accessible-placeholder-text: placeholder-text;
+    accessible-action-set-value(v) => {
+        text = v;
+        edited(v);
+    }
+    accessible-action-set-selection-offsets(anchor, focus) => { input.set-selection-offsets(anchor, focus); }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 16px;
+                height: 16px;
+                commands: root.icon;
+                color: Theme.text-muted;
+            }
+        }
+
+        field := Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                vertical-alignment: center;
+                text: (root.text == "" && input.preedit-text == "") ? root.placeholder-text : "";
+                font-size: Theme.font-normal;
+                color: Theme.text-muted;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            ContextMenuArea {
+                enabled: root.enabled;
+                Menu {
+                    MenuItem {
+                        title: @tr("Undo");
+                        activated => { input.undo(); }
+                    }
+
+                    MenuItem {
+                        title: @tr("Redo");
+                        activated => { input.redo(); }
+                    }
+
+                    MenuSeparator { }
+
+                    MenuItem {
+                        title: @tr("Cut");
+                        activated => { input.cut(); }
+                    }
+
+                    MenuItem {
+                        title: @tr("Copy");
+                        enabled: !root.text.is-empty;
+                        activated => { input.copy(); }
+                    }
+
+                    MenuItem {
+                        title: @tr("Paste");
+                        activated => { input.paste(); }
+                    }
+
+                    MenuItem {
+                        title: @tr("Select All");
+                        enabled: !root.text.is-empty;
+                        activated => { input.select-all(); }
+                    }
+                }
+
+                input := TextInput {
+                    // 文字が枠より長いとき、カーソルが見えるように左へずらす (std-widgets と同じ)
+                    property <length> computed-x;
+                    x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                    width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                    height: 100%;
+                    vertical-alignment: center;
+                    single-line: true;
+                    color: Theme.text;
+                    font-size: Theme.font-normal;
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: Theme.accent-text;
+                    // 読み上げは root が受け持つ
+                    accessible-role: none;
+
+                    cursor-position-changed(cursor-position) => {
+                        if cursor-position.x + self.computed-x < 0 {
+                            self.computed-x = -cursor-position.x;
+                        } else if cursor-position.x + self.computed-x > parent.width - self.text-cursor-width {
+                            self.computed-x = parent.width - cursor-position.x - self.text-cursor-width;
+                        }
+                    }
+                    edited => { root.edited(self.text); }
+                    accepted => { root.accepted(self.text); }
+                }
+            }
+        }
+
+        if root.text != "" && root.enabled && input.has-focus: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: clear-touch.has-hover ? Theme.bg-hover : transparent;
+                Icon {
+                    width: 14px;
+                    height: 14px;
+                    commands: Icons.close;
+                    color: Theme.text-muted;
+                }
+
+                clear-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        input.text = "";
+                        root.edited("");
+                        input.focus();
+                    }
+                }
+            }
+        }
+    }
+
+    if input.has-focus: FocusRing { }
+}
+
+/// チェックボックス。押すかスペースでオンとオフが切り替わる
+export component AppCheckbox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    function toggle() {
+        if !enabled {
+            return;
+        }
+        checked = !checked;
+        toggled();
+    }
+
+    min-height: max(24px, txt.preferred-height);
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { toggle(); }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            box := Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border-width: root.checked ? 0 : 1.5px;
+                border-color: touch.has-hover ? Theme.accent : Theme.border-strong;
+                background: root.checked ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : Theme.bg-input;
+                if root.checked: Icon {
+                    width: 14px;
+                    height: 14px;
+                    commands: Icons.check;
+                    color: Theme.accent-text;
+                    stroke-width: 2.4px;
+                }
+                if focus.has-focus: FocusRing {
+                    radius: 4px;
+                }
+            }
+        }
+
+        txt := Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.font-normal;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.toggle();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.toggle();
+        }
+    }
+}
+
+/// 選択欄の一覧が開いているか。開いている間の Esc は、窓ではなく一覧を閉じる (app-window.slint)
+export global SelectPopup {
+    in-out property <bool> open;
+}
+
+/// 選択欄の一覧の 1 行。detail があれば、名前の下に小さく出す (2 行まで折り返す)
+component SelectItem inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    /// 今は使えない (つながっていないライブラリ)。名前を薄くして、そう書き添える
+    in property <bool> unavailable;
+    in property <bool> selected;
+    in property <bool> highlighted;
+    callback clicked();
+    height: 30px;
+    border-radius: 4px;
+    background: highlighted || touch.has-hover ? Theme.bg-hover : selected ? Theme.accent-soft : transparent;
+
+    property <string> note: unavailable ? @tr("Folder not found") : "";
+
+    accessible-role: list-item;
+    accessible-label: note != "" ? text + " (" + note + ")" : text;
+    accessible-description: detail;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+
+    if root.detail == "": Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.text;
+        color: selected ? Theme.accent : Theme.text;
+        font-size: Theme.font-normal;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.detail != "": VerticalLayout {
+        x: 10px;
+        width: parent.width - 20px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        Text {
+            text: root.note != "" ? root.text + @tr(" · ") + root.note : root.text;
+            color: root.unavailable ? Theme.text-muted : root.selected ? Theme.accent : Theme.text;
+            font-size: Theme.font-normal;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+        // 場所は省略せず、折り返してすべて出す
+        Text {
+            text: root.detail;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            wrap: char-wrap;
+            vertical-stretch: 1;
+            overflow: clip;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 選択欄。
+///
+/// std-widgets の ComboBox は、フォーカスがある間にホイールを回すと選んだものが変わる。
+/// 選んだ後にそのまま一覧や詳細をスクロールすると、ポインタが上を通っただけで並べ替えや
+/// 読書状態が変わってしまうので、ホイールでは変わらないものを自前で持つ (ホイールは
+/// 後ろのスクロールに回す)。キーは HTML の select と同じ: ↑↓・Home・End で選び直し、
+/// Enter・Space で一覧を開く。一覧の中では ↑↓ で動かし、Enter で選び、Esc で閉じる
+export component AppSelect inherits Rectangle {
+    in property <[string]> model;
+    in property <string> placeholder-text;
+    /// 一覧で名前の下に出す説明 (ライブラリの場所など)。あれば一覧の行を高くする
+    in property <[string]> details;
+    /// 一覧で「今は使えない」と書き添える項目
+    in property <[bool]> unavailable;
+    /// 一覧の幅 (0 なら選択欄の幅。説明を出すときは広くする)
+    in property <length> popup-width;
+    /// 選んでいるもの。自分では書き換えず、選ばれたら selected で知らせる (使う側が入れ直す)。
+    /// 書き換えると、使う側の結び付き (current-index: Detail.book.mark など) が外れ、
+    /// 別の本を開いても前の本の値のままになる
+    in property <int> current-index;
+    in property <bool> enabled: true;
+    /// 幅が限られる場所では、文字と矢印の周りの余白を詰める
+    in property <bool> compact;
+    /// 読み上げ用の名前
+    in property <string> label;
+    out property <bool> has-focus: focus.has-focus;
+    callback selected(int);
+
+    property <string> current-value: current-index >= 0 && current-index < model.length ? model[current-index] : "";
+    /// 一覧の中で、キーで選ぼうとしている行
+    property <int> highlighted: -1;
+    property <length> item-height: details.length > 0 ? 58px : 30px;
+    property <int> visible-items: min(10, model.length);
+    /// 一覧が開いているか
+    property <bool> popup-open;
+
+    public function take-focus() {
+        focus.focus();
+    }
+
+    function choose(index: int) {
+        if !enabled || index < 0 || index >= model.length || index == current-index {
+            return;
+        }
+        selected(index);
+    }
+
+    function open-popup() {
+        if !enabled || model.length == 0 {
+            return;
+        }
+        highlighted = current-index;
+        popup.show();
+    }
+
+    function close-popup() {
+        popup.close();
+        focus.focus();
+    }
+
+    min-width: 60px;
+    preferred-width: txt.preferred-width + 48px;
+    min-height: max(34px, txt.preferred-height + 16px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: popup-open ? Theme.accent : touch.has-hover && enabled ? Theme.border-strong : Theme.border;
+    background: Theme.bg-input;
+    opacity: enabled ? 1 : 0.5;
+    animate border-color { duration: 150ms; }
+
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-value: current-value;
+    accessible-enabled: enabled;
+    accessible-expandable: true;
+    accessible-expanded: popup-open;
+    accessible-action-expand => { open-popup(); }
+    accessible-action-default => { open-popup(); }
+
+    txt := Text {
+        x: root.compact ? 8px : 12px;
+        width: parent.width - (root.compact ? 30px : 40px);
+        text: root.current-value != "" ? root.current-value : root.placeholder-text;
+        color: Theme.text;
+        font-size: Theme.font-normal;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    // 下向きの矢印
+    Path {
+        x: parent.width - (root.compact ? 18px : 22px);
+        y: (parent.height - 6px) / 2;
+        width: 10px;
+        height: 6px;
+        commands: "M 0 0 L 5 5 L 10 0";
+        stroke: Theme.text-muted;
+        stroke-width: 1.5px;
+        accessible-role: none;
+    }
+
+    if focus.has-focus: FocusRing { }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == Key.UpArrow {
+                root.choose(root.current-index - 1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.choose(root.current-index + 1);
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.choose(0);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.choose(root.model.length - 1);
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " {
+                root.open-popup();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // ホイールは受け取らない (後ろのスクロールに回る)
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus.focus();
+            root.open-popup();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: max(root.width, root.popup-width, 160px);
+        height: root.visible-items * root.item-height + 10px;
+        close-policy: close-on-click-outside;
+        forward-focus: inner;
+
+        inner := FocusScope {
+            focus-changed-event => {
+                root.popup-open = self.has-focus;
+                SelectPopup.open = self.has-focus;
+            }
+            key-pressed(event) => {
+                if event.text == Key.UpArrow {
+                    root.highlighted = max(0, root.highlighted - 1);
+                    list.content-y = min(0, max(list.content-y, -root.highlighted * root.item-height));
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.highlighted = min(root.model.length - 1, root.highlighted + 1);
+                    list.content-y = max(list.content-y, -root.highlighted * root.item-height);
+                    list.content-y = min(list.content-y, -(root.highlighted + 1 - root.visible-items) * root.item-height);
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == " " {
+                    root.choose(root.highlighted);
+                    root.close-popup();
+                    return accept;
+                }
+                if event.text == Key.Escape || event.text == Key.Tab {
+                    root.close-popup();
+                    return accept;
+                }
+                accept
+            }
+
+            Rectangle {
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.bg-card;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: Theme.shadow;
+
+                list := Flickable {
+                    x: 5px;
+                    y: 5px;
+                    width: parent.width - 10px;
+                    height: parent.height - 10px;
+                    content-height: root.model.length * root.item-height;
+                    // 開いたときに、選んでいる行が見えるようにする
+                    content-y: -max(0, min(root.current-index - root.visible-items + 1, root.model.length - root.visible-items)) * root.item-height;
+                    for value[index] in root.model: SelectItem {
+                        y: index * root.item-height;
+                        width: parent.width;
+                        height: root.item-height;
+                        text: value;
+                        detail: index < root.details.length ? root.details[index] : "";
+                        unavailable: index < root.unavailable.length && root.unavailable[index];
+                        selected: index == root.current-index;
+                        highlighted: index == root.highlighted;
+                        clicked => {
+                            root.choose(index);
+                            root.close-popup();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 区分のタブ 1 つ。選んでいるタブには下線を引く
+component TabItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    /// タブ列にキーボードのフォーカスがあるか (輪は選んでいるタブに出す)
+    in property <bool> focused;
+    in property <int> index;
+    in property <int> count;
+    callback clicked();
+
+    min-width: 48px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    background: touch.has-hover && !selected ? Theme.bg-hover : transparent;
+
+    accessible-role: tab;
+    accessible-label: text;
+    accessible-item-index: index;
+    accessible-item-count: count;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+
+    // 文字の幅に余白を足した大きさ。狭いときは、レイアウトが縮めて文字を … にする
+    preferred-width: label.preferred-width + 24px;
+
+    label := Text {
+        x: 12px;
+        width: parent.width - 24px;
+        text: root.text;
+        color: root.selected ? Theme.accent : Theme.text;
+        font-size: Theme.font-normal;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    if root.selected: Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        background: Theme.accent;
+    }
+
+    if root.selected && root.focused: FocusRing {
+        radius: 6px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 区分のタブ列 (設定の上)。Tab キーでは 1 か所に止まり、← →・Home・End で隣のタブに移って
+/// そのまま切り替える (切り替えの重い中身ではないので、選ぶ操作を分けない)。選んでいるタブは
+/// 読み上げに伝える (`accessible-item-selected`)。使う側が `current` を入れ直す (`selected` で知らせる)
+export component AppTabs inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    /// 読み上げ用の名前
+    in property <string> label;
+    callback selected(int);
+
+    public function take-focus() {
+        focus.focus();
+    }
+
+    height: 40px;
+    accessible-role: tab-list;
+    accessible-label: label;
+    accessible-item-count: labels.length;
+    accessible-delegate-focus: current;
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow {
+                root.selected(max(0, root.current - 1));
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                root.selected(min(root.labels.length - 1, root.current + 1));
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.selected(0);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.selected(root.labels.length - 1);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for text[index] in root.labels: TabItem {
+            text: text;
+            index: index;
+            count: root.labels.length;
+            selected: index == root.current;
+            focused: focus.has-focus;
+            clicked => {
+                focus.focus();
+                root.selected(index);
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}

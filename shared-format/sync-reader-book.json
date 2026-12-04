@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "fingerprint": "v1:6:da01564fe7117561",
+  "identifier": "urn:uuid:0e4b0a44-5a0e-4d3b-9d52-6a1c3f0a1e01",
+  "title": "吾輩は猫である",
+  "author": "夏目漱石",
+  "authors": [
+    { "name": "夏目漱石", "role": "aut" },
+    { "name": "Jane Roe", "role": "trl" }
+  ],
+  "state": {
+    "path": "",
+    "identifier": "urn:uuid:0e4b0a44-5a0e-4d3b-9d52-6a1c3f0a1e01",
+    "fingerprint": "v1:6:da01564fe7117561",
+    "title": "吾輩は猫である",
+    "author": "夏目漱石",
+    "authors": [
+      { "name": "夏目漱石", "role": "aut" },
+      { "name": "Jane Roe", "role": "trl" }
+    ],
+    "chapterIndex": 3,
+    "pageInChapter": 2,
+    "chapterProgress": 0.25,
+    "chapterTextOffset": 1200,
+    "progress": 0.4,
+    "finished": false,
+    "lastReadAt": "2026-01-02T03:04:05.678Z"
+  },
+  "forgottenAt": "2026-01-01T00:00:00.000Z",
+  "annotations": {
+    "path": "",
+    "identifier": "urn:uuid:0e4b0a44-5a0e-4d3b-9d52-6a1c3f0a1e01",
+    "fingerprint": "v1:6:da01564fe7117561",
+    "title": "吾輩は猫である",
+    "author": "夏目漱石",
+    "authors": [
+      { "name": "夏目漱石", "role": "aut" },
+      { "name": "Jane Roe", "role": "trl" }
+    ],
+    "updatedAt": "2026-01-02T03:04:05.678Z",
+    "bookmarks": [
+      {
+        "id": "bm-1767323045678-abc123",
+        "chapterIndex": 3,
+        "pageInChapter": 2,
+        "label": "一",
+        "excerpt": "吾輩は猫である。名前はまだ無い。",
+        "page": 12,
+        "progress": 0.4,
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-02T00:00:00.000Z",
+        "note": "書き出し"
+      }
+    ],
+    "highlights": [],
+    "deleted": []
+  }
+}

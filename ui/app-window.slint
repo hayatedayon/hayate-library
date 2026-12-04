@@ -1,0 +1,268 @@
+// Hayate Library のウィンドウ。
+//
+// 画面の中身は部品ごとのファイルにある。
+//
+//   state.slint           Rust とのあいだで受け渡す値と操作 (Library・Detail・Prefs)
+//   messages.slint        Rust が返すコードの文言
+//   header.slint          ヘッダー・絞り込み・統計・スキャン・シリーズの見出し
+//   grid.slint            本の一覧 (見えている行だけを作る)
+//   shelf.slint           一覧の上の「続きを読む」
+//   card.slint            一覧のカード
+//   book-dialog.slint     本の詳細と原寸の表紙
+//   settings-dialog.slint 設定とライセンス
+//   stats-dialog.slint    読書の記録 (読み終えた日と読んだ時間の統計)
+//   duplicates-dialog.slint  同じ本が複数ある候補 (同じファイル・題名と著者が同じ)
+//
+// 文言は @tr で英語で書き、訳は translations/<言語>/LC_MESSAGES/hayate-library.po に置く。
+
+// 画面の標準フォント (読書 UDゴシック)。実行ファイルに埋め込まれ、ウィンドウを作るときに登録される
+// (どの OS・どのレンダラでも、システムのフォントに頼らない)。太字は Bold の 1 つで、600 と 700 が当たる
+import "fonts/DokushoUD/DokushoUDGothic-Regular.ttf";
+import "fonts/DokushoUD/DokushoUDGothic-Bold.ttf";
+
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Detail, Duplicates, Library, MarkSearch, Organization, Prefs, Stats } from "state.slint";
+import { ContinueShelf } from "shelf.slint";
+import { Header, ScanToast, SeriesBar, StatsBar } from "header.slint";
+import { BookGrid, EmptyState } from "grid.slint";
+import { BookDialog, CoverViewer } from "book-dialog.slint";
+import { LicensesDialog, SettingsDialog } from "settings-dialog.slint";
+import { StatsDialog } from "stats-dialog.slint";
+import { DuplicatesDialog } from "duplicates-dialog.slint";
+import { MarkResults } from "mark-results.slint";
+import { SelectPopup } from "widgets.slint";
+
+export { Library, Detail, Duplicates, MarkSearch, Organization, Prefs, Stats, Theme }
+export { Messages } from "messages.slint";
+export { Card, CardRow, Choice, DuplicateRow, LibraryEntry, Mark, BookInfo, MarkHit, ScanLine, LicenseChunk, ShelfItem, StatDay, StatFinish, StatPeriod, Status, StatusKind, ViewMode } from "state.slint";
+
+export component AppWindow inherits Window {
+    title: "Hayate Library";
+    icon: @image-url("../icons/128x128.png");
+    background: Theme.bg;
+    default-font-family: "Dokusho UD Gothic";
+    default-font-size: 14px;
+    min-width: 480px;
+    min-height: 360px;
+    preferred-width: 1200px;
+    preferred-height: 820px;
+
+    /// 窓を閉じたときに、一覧にフォーカスを戻す
+    property <bool> dialog-open: Detail.open || Prefs.open || Prefs.licenses-open || Stats.open || Duplicates.open || Detail.cover-viewer-open;
+    changed dialog-open => {
+        if !dialog-open {
+            // 検索の対象がメモ・マーカーのときは、本の一覧ではなく結果に戻す
+            if Library.search-target == 1 {
+                results.take-focus();
+            } else {
+                grid.take-focus();
+            }
+        }
+    }
+
+    public function focus-grid() {
+        grid.take-focus();
+    }
+
+    // std-widgets (スクロールバーなど) の色合いをテーマに合わせる。システムに従うときは
+    // unknown にすると、Palette はシステムの色合いに従い、Theme.dark もそれを見る
+    property <int> theme-mode: Theme.mode;
+    function apply-theme() {
+        Palette.color-scheme = theme-mode == 1 ? ColorScheme.light : theme-mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+    init => {
+        apply-theme();
+        tall = self.height >= 600px;
+        filter-height-limit = self.height * 0.58;
+    }
+    changed theme-mode => { apply-theme(); }
+
+    /// ウィンドウが「続きを読む」を出せる高さか。高さから直接決めると、並べた部品の高さと
+    /// ウィンドウの高さが互いを決め合うので、変わったときに入れる
+    property <bool> tall: true;
+    property <length> filter-height-limit: 209px;
+    changed height => {
+        tall = self.height >= 600px;
+        filter-height-limit = self.height * 0.58;
+    }
+
+    /// 「続きを読む」を出すか。検索・絞り込み・シリーズの中では、そちらの一覧に集中する。
+    /// 低いウィンドウでは一覧の場所を取りすぎるので出さない
+    property <bool> shelf-shown: Library.search-target == 0 && Library.shelf.length > 0 && !Library.narrowed && !Library.series-open
+        && Library.empty == 0 && tall;
+
+    keys := FocusScope {
+        // 窓が開いているときの Esc は、中の部品 (選択欄など) より先にここで受け取って窓を閉じる。
+        // 選択欄は Esc を自分で受け取って止めるので、後から受け取るのでは閉じられない
+        capture-key-pressed(event) => {
+            // 選択欄の一覧が開いている間は、キーは一覧のもの (Esc で閉じるのは一覧だけ)
+            if SelectPopup.open {
+                return reject;
+            }
+            // 検索欄で ↓ を押すと、最初のカードへ (入力欄は ↓ を自分で受け取るので、先にここで)
+            if !dialog-open && header.search-has-focus && event.text == Key.DownArrow {
+                if Library.search-target == 1 {
+                    results.take-focus();
+                } else {
+                    grid.take-focus();
+                    Library.navigate("first");
+                }
+                return accept;
+            }
+            if event.text != Key.Escape || !dialog-open {
+                return reject;
+            }
+            if Detail.cover-viewer-open {
+                Detail.close-cover();
+            } else if Stats.open {
+                Stats.close();
+            } else if Duplicates.open {
+                Duplicates.close();
+            } else if Prefs.licenses-open {
+                // 設定の上に重ねて開くので、先に閉じる
+                Prefs.close-licenses();
+            } else if Prefs.open {
+                Prefs.close();
+            } else if Detail.open {
+                Detail.close();
+            }
+            accept
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if header.search-has-focus {
+                    // 検索欄では、入れた文字を消す (シリーズからは戻らない)。HTML の検索欄と同じ
+                    header.clear-search();
+                } else if Library.filters-open {
+                    Library.toggle-filters();
+                    header.focus-filter-button();
+                } else if Library.series-open {
+                    Library.back-from-series();
+                }
+                return accept;
+            }
+            if dialog-open {
+                return reject;
+            }
+            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                // 一覧の外 (ヘッダーのボタンなど) にいても、/ で検索欄へ、Backspace でシリーズから
+                // 戻る。入力欄は文字として受け取るので、ここへは来ない
+                if event.text == "/" {
+                    header.focus-search();
+                    return accept;
+                }
+                if event.text == Key.Backspace && Library.series-open {
+                    Library.back-from-series();
+                    grid.take-focus();
+                    return accept;
+                }
+            }
+            // Ctrl+Shift+F (Cmd+Shift+F) は、検索の対象を本とメモ・マーカーで切り替えて、検索欄へ
+            if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && !event.modifiers.alt && (event.text == "f" || event.text == "F") {
+                Library.search-target-selected(Library.search-target == 0 ? 1 : 0);
+                header.focus-search();
+                return accept;
+            }
+            // Ctrl+F (Cmd+F) は、どこにいても検索欄へ
+            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt && (event.text == "f" || event.text == "F") {
+                header.focus-search();
+                return accept;
+            }
+            reject
+        }
+
+        // ヘッダー・統計・シリーズの見出しの上で回したホイールは、一覧に回す (その上の部品が
+        // 受け取らなかったものだけ。選択欄もホイールは受け取らない)
+        TouchArea {
+            scroll-event(event) => {
+                if dialog-open || self.mouse-y >= grid-area.y {
+                    return reject;
+                }
+                grid.scroll-by(event.delta-y);
+                accept
+            }
+        }
+
+        VerticalLayout {
+            header := Header { max-filter-height: root.filter-height-limit; }
+
+            StatsBar { }
+
+            if root.shelf-shown: ContinueShelf { }
+            if root.shelf-shown: Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            // 戻るボタンは、シリーズの見出しと一緒に消える。フォーカスを一覧に移しておく
+            if Library.series-open: SeriesBar {
+                back => {
+                    Library.back-from-series();
+                    grid.take-focus();
+                }
+            }
+
+            grid-area := Rectangle {
+                vertical-stretch: 1;
+                grid := BookGrid {
+                    width: parent.width;
+                    height: parent.height;
+                    leave-top => { header.focus-search(); }
+                    search-requested => { header.focus-search(); }
+                }
+
+                // 検索の対象がメモ・マーカーのときは、本の一覧の上に結果を重ねる (一覧の
+                // スクロールの位置は、そのまま残す)
+                results := MarkResults {
+                    visible: Library.search-target == 1;
+                    width: parent.width;
+                    height: parent.height;
+                    leave-top => { header.focus-search(); }
+                }
+
+                // 本が無いときは、一覧の代わりに案内を出す
+                if Library.empty != 0 && Library.search-target == 0: Rectangle {
+                    background: Theme.bg;
+                    EmptyState {
+                        width: parent.width;
+                        height: parent.height;
+                        open-settings => { Library.open-settings(); }
+                        clear-search => { header.clear-and-focus-search(); }
+                    }
+                }
+            }
+        }
+
+        // スキャンの知らせは、一覧の上に重ねる (並べると、出入りのたびに下の部品が動く)。
+        // 窓より下に置き、窓が開いている間は窓が上に来る
+        if Library.scan-line.shown: ScanToast {
+            area-width: parent.width;
+            area-height: parent.height;
+            dismissed => { Library.dismiss-scan-line(); }
+        }
+
+        // 窓は keys の中に置く (窓の中の部品から Esc などが keys に届くように)
+        if Detail.open: book-dialog := BookDialog {
+            init => { self.focus-first(); }
+        }
+
+        if Detail.cover-viewer-open: CoverViewer { }
+
+        if Prefs.open: SettingsDialog {
+            init => { self.focus-first(); }
+        }
+
+        if Prefs.licenses-open: LicensesDialog {
+            init => { self.focus-first(); }
+        }
+
+        if Stats.open: StatsDialog {
+            init => { self.focus-first(); }
+        }
+
+        if Duplicates.open: DuplicatesDialog {
+            init => { self.focus-first(); }
+        }
+    }
+}

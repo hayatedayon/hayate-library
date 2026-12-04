@@ -1,0 +1,407 @@
+{
+  "description": "青空文庫のテキストの符号化と見出しの読み方。hex のバイトを読み、符号化は、先頭の UTF-8 の BOM を除いて UTF-8 として正しければ UTF-8、そうでなければ BOM があれば UTF-16、無ければ Shift_JIS。decoded は読んだ文字列。行は CRLF・LF・CR のどれでも区切る。見出しは最初の空行か罫線 (前後の空白は無視) の前までの行。罫線は - ‐ ― － ー だけでできた 10 文字以上の行。title は見出しの 1 行目。見出しが 9 行以上のときは著者は無い (題名は 1 行目のまま)。見出しが 2〜8 行のとき、最後の行が「訳」で終わり、その前にも 2 行目以降の行があれば、著者は「その前の行」と「最後の行 (翻訳者)」の 2 つ、そうでなければ最後の行の 1 つ。authors は Hayate Library が持つ著者の一覧、author は Hayate Reader が持つ 1 つの著者 (EPUB の複数の dc:creator と同じく最初の 1 つ。authors の先頭、無ければ空)。 `identifier` は Reader だけが使う、青空文庫のテキストの本の識別子 (`aozora:<題名>:<著者>`。題名が空なら空)。保存した読書位置・しおり・マーカーを、本が移動したときに結び付ける鍵の 1 つなので、変えると記録が結び付かなくなる (Library は使わない)。",
+  "cases": [
+    {
+      "name": "utf-8",
+      "hex": "e590bee8bca9e381afe78cabe381a7e38182e3828b0ae5a48fe79baee6bcb1e79fb30a0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910ae3808ae3808befbc9ae383abe383930a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a0ae38080e590bee8bca9e3808ae3828fe3818ce381afe38184e3808be381afe78cabe381a7e38182e3828be380820a0ae5ba95e69cacefbc9ae3808ce590bee8bca9e381afe78cabe381a7e38182e3828be3808de5b2a9e6b3a2e69687e5baab0a",
+      "decoded": "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n-------------------------------------------------------\n\n　吾輩《わがはい》は猫である。\n\n底本：「吾輩は猫である」岩波文庫\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "utf-8 with a byte order mark",
+      "hex": "efbbbfe590bee8bca9e381afe78cabe381a7e38182e3828b0ae5a48fe79baee6bcb1e79fb30a0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910ae3808ae3808befbc9ae383abe383930a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a0ae38080e590bee8bca9e3808ae3828fe3818ce381afe38184e3808be381afe78cabe381a7e38182e3828be380820a0ae5ba95e69cacefbc9ae3808ce590bee8bca9e381afe78cabe381a7e38182e3828be3808de5b2a9e6b3a2e69687e5baab0a",
+      "decoded": "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n-------------------------------------------------------\n\n　吾輩《わがはい》は猫である。\n\n底本：「吾輩は猫である」岩波文庫\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "shift_jis",
+      "hex": "8ce1947982cd944c82c582a082e90a89c496da9ff990ce0a0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a81798365834c83588367928682c98cbb82ea82e98b4c8d8682c982c282a282c4817a0a817381748146838b83720a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a0a81408ce19479817382ed82aa82cd82a2817482cd944c82c582a082e981420a0a92ea967b814681758ce1947982cd944c82c582a082e981768ae2946795b68cc90a",
+      "decoded": "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n-------------------------------------------------------\n\n　吾輩《わがはい》は猫である。\n\n底本：「吾輩は猫である」岩波文庫\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "utf-8, CRLF",
+      "hex": "e590bee8bca9e381afe78cabe381a7e38182e3828b0d0ae5a48fe79baee6bcb1e79fb30d0a0d0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910d0ae3808ae3808befbc9ae383abe383930d0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0d0a0d0ae38080e590bee8bca9e3808ae3828fe3818ce381afe38184e3808be381afe78cabe381a7e38182e3828be380820d0a0d0ae5ba95e69cacefbc9ae3808ce590bee8bca9e381afe78cabe381a7e38182e3828be3808de5b2a9e6b3a2e69687e5baab0d0a",
+      "decoded": "吾輩は猫である\r\n夏目漱石\r\n\r\n-------------------------------------------------------\r\n【テキスト中に現れる記号について】\r\n《》：ルビ\r\n-------------------------------------------------------\r\n\r\n　吾輩《わがはい》は猫である。\r\n\r\n底本：「吾輩は猫である」岩波文庫\r\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "shift_jis, CRLF",
+      "hex": "8ce1947982cd944c82c582a082e90d0a89c496da9ff990ce0d0a0d0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0d0a81798365834c83588367928682c98cbb82ea82e98b4c8d8682c982c282a282c4817a0d0a817381748146838b83720d0a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0d0a0d0a81408ce19479817382ed82aa82cd82a2817482cd944c82c582a082e981420d0a0d0a92ea967b814681758ce1947982cd944c82c582a082e981768ae2946795b68cc90d0a",
+      "decoded": "吾輩は猫である\r\n夏目漱石\r\n\r\n-------------------------------------------------------\r\n【テキスト中に現れる記号について】\r\n《》：ルビ\r\n-------------------------------------------------------\r\n\r\n　吾輩《わがはい》は猫である。\r\n\r\n底本：「吾輩は猫である」岩波文庫\r\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "a title only",
+      "hex": "e9a18ce5908de381a0e381910a0ae38080e69cace69687e380820a",
+      "decoded": "題名だけ\n\n　本文。\n",
+      "title": "題名だけ",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名だけ:"
+    },
+    {
+      "name": "a title only, shift_jis",
+      "hex": "91e896bc82be82af0a0a8140967b95b681420a",
+      "decoded": "題名だけ\n\n　本文。\n",
+      "title": "題名だけ",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名だけ:"
+    },
+    {
+      "name": "a subtitle between the title and the author",
+      "hex": "e38193e38193e3828d0ae28095e28095e589afe9a18ce28095e280950ae5a48fe79baee6bcb1e79fb30a0ae69cace696870a",
+      "decoded": "こころ\n――副題――\n夏目漱石\n\n本文\n",
+      "title": "こころ",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:こころ:夏目漱石"
+    },
+    {
+      "name": "the header ends at a rule, not a blank line",
+      "hex": "e9a18ce5908d0ae89197e880850a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a",
+      "decoded": "題名\n著者\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n-------------------------------------------------------\n",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "a header of 8 lines takes the last line",
+      "hex": "e4b8800ae4ba8c0ae4b8890ae59b9b0ae4ba940ae585ad0ae4b8830ae585ab0a0ae69cace696870a",
+      "decoded": "一\n二\n三\n四\n五\n六\n七\n八\n\n本文\n",
+      "title": "一",
+      "author": "八",
+      "authors": [
+        "八"
+      ],
+      "identifier": "aozora:一:八"
+    },
+    {
+      "name": "no header (the text starts with a blank line)",
+      "hex": "0ae9a18ce5908d0ae89197e880850a",
+      "decoded": "\n題名\n著者\n",
+      "title": "",
+      "author": "",
+      "authors": [],
+      "identifier": ""
+    },
+    {
+      "name": "a full-width space line ends the header",
+      "hex": "e9a18ce5908d0ae380800ae89197e880850a",
+      "decoded": "題名\n　\n著者\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "blanks around the header lines are trimmed",
+      "hex": "2020e9a18ce5908d20200ae38080e89197e88085e380800a0ae69cace696870a",
+      "decoded": "  題名  \n　著者　\n\n本文\n",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "a line of 9 dashes is not a rule",
+      "hex": "e9a18ce5908d0a2d2d2d2d2d2d2d2d2d0a0ae69cace696870a",
+      "decoded": "題名\n---------\n\n本文\n",
+      "title": "題名",
+      "author": "---------",
+      "authors": [
+        "---------"
+      ],
+      "identifier": "aozora:題名:---------"
+    },
+    {
+      "name": "a line of 10 dashes is a rule",
+      "hex": "e9a18ce5908d0a2d2d2d2d2d2d2d2d2d2d0ae89197e880850ae69cace696870a",
+      "decoded": "題名\n----------\n著者\n本文\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "a rule of prolonged sound marks",
+      "hex": "e9a18ce5908d0ae383bce383bce383bce383bce383bce383bce383bce383bce383bce383bc0ae89197e880850a",
+      "decoded": "題名\nーーーーーーーーーー\n著者\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "a rule of full-width hyphen-minus",
+      "hex": "e9a18ce5908d0aefbc8defbc8defbc8defbc8defbc8defbc8defbc8defbc8defbc8defbc8d0ae89197e880850a",
+      "decoded": "題名\n－－－－－－－－－－\n著者\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "a rule of horizontal bars",
+      "hex": "e9a18ce5908d0ae28095e28095e28095e28095e28095e28095e28095e28095e28095e280950ae89197e880850a",
+      "decoded": "題名\n――――――――――\n著者\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "a rule of hyphens (U+2010)",
+      "hex": "e9a18ce5908d0ae28090e28090e28090e28090e28090e28090e28090e28090e28090e280900ae89197e880850a",
+      "decoded": "題名\n‐‐‐‐‐‐‐‐‐‐\n著者\n",
+      "title": "題名",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名:"
+    },
+    {
+      "name": "a plain ASCII text",
+      "hex": "6e6f7465730a0a66697273740a7365636f6e640a",
+      "decoded": "notes\n\nfirst\nsecond\n",
+      "title": "notes",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:notes:"
+    },
+    {
+      "name": "empty",
+      "hex": "",
+      "decoded": "",
+      "title": "",
+      "author": "",
+      "authors": [],
+      "identifier": ""
+    },
+    {
+      "name": "a translator line after the author",
+      "hex": "e5a489e8baab0a4449452056455257414e444c554e470ae38395e383a9e383b3e38384e383bbe382abe38395e382ab0ae58e9fe794b0e7bea9e4babae8a8b30a0ae69cace696870a",
+      "decoded": "変身\nDIE VERWANDLUNG\nフランツ・カフカ\n原田義人訳\n\n本文\n",
+      "title": "変身",
+      "author": "フランツ・カフカ",
+      "authors": [
+        "フランツ・カフカ",
+        "原田義人訳"
+      ],
+      "identifier": "aozora:変身:フランツ・カフカ"
+    },
+    {
+      "name": "a translator line after the author, shift_jis",
+      "hex": "95cf90670a4449452056455257414e444c554e470a83748389839383638145834a8374834a0a8cb493638b60906c96f30a0a967b95b60a",
+      "decoded": "変身\nDIE VERWANDLUNG\nフランツ・カフカ\n原田義人訳\n\n本文\n",
+      "title": "変身",
+      "author": "フランツ・カフカ",
+      "authors": [
+        "フランツ・カフカ",
+        "原田義人訳"
+      ],
+      "identifier": "aozora:変身:フランツ・カフカ"
+    },
+    {
+      "name": "a translator line with blanks around it",
+      "hex": "e9a18ce5908d0ae89197e880850ae38080e58e9fe794b0e7bea9e4babae8a8b3e380800a0ae69cace696870a",
+      "decoded": "題名\n著者\n　原田義人訳　\n\n本文\n",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者",
+        "原田義人訳"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "a translator line before a rule",
+      "hex": "e5a489e8baab0ae382abe38395e382ab0ae58e9fe794b0e7bea9e4babae8a8b30a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a0ae69cace696870a",
+      "decoded": "変身\nカフカ\n原田義人訳\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n-------------------------------------------------------\n\n本文\n",
+      "title": "変身",
+      "author": "カフカ",
+      "authors": [
+        "カフカ",
+        "原田義人訳"
+      ],
+      "identifier": "aozora:変身:カフカ"
+    },
+    {
+      "name": "a translator line right after the title",
+      "hex": "e9a18ce5908d0ae58e9fe794b0e7bea9e4babae8a8b30a0ae69cace696870a",
+      "decoded": "題名\n原田義人訳\n\n本文\n",
+      "title": "題名",
+      "author": "原田義人訳",
+      "authors": [
+        "原田義人訳"
+      ],
+      "identifier": "aozora:題名:原田義人訳"
+    },
+    {
+      "name": "a line ending in 編 is not a translator",
+      "hex": "e9a18ce5908d0ae89197e880850ae6a0a1e8a882e88085e7b7a80a0ae69cace696870a",
+      "decoded": "題名\n著者\n校訂者編\n\n本文\n",
+      "title": "題名",
+      "author": "校訂者編",
+      "authors": [
+        "校訂者編"
+      ],
+      "identifier": "aozora:題名:校訂者編"
+    },
+    {
+      "name": "a line with 訳 in the middle is not a translator",
+      "hex": "e9a18ce5908d0ae89197e880850ae8a8b3e88085e38182e381a8e3818ce3818de4bb98e3818d0a0ae69cace696870a",
+      "decoded": "題名\n著者\n訳者あとがき付き\n\n本文\n",
+      "title": "題名",
+      "author": "訳者あとがき付き",
+      "authors": [
+        "訳者あとがき付き"
+      ],
+      "identifier": "aozora:題名:訳者あとがき付き"
+    },
+    {
+      "name": "a header of 8 lines ending in a translator line",
+      "hex": "e4b8800ae4ba8c0ae4b8890ae59b9b0ae4ba940ae585ad0ae89197e880850ae58e9fe794b0e7bea9e4babae8a8b30a0ae69cace696870a",
+      "decoded": "一\n二\n三\n四\n五\n六\n著者\n原田義人訳\n\n本文\n",
+      "title": "一",
+      "author": "著者",
+      "authors": [
+        "著者",
+        "原田義人訳"
+      ],
+      "identifier": "aozora:一:著者"
+    },
+    {
+      "name": "a header of 9 lines has no author",
+      "hex": "e4b8800ae4ba8c0ae4b8890ae59b9b0ae4ba940ae585ad0ae4b8830ae585ab0ae4b99d0a0ae69cace696870a",
+      "decoded": "一\n二\n三\n四\n五\n六\n七\n八\n九\n\n本文\n",
+      "title": "一",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:一:"
+    },
+    {
+      "name": "a header of 9 lines ending in a translator line has no author",
+      "hex": "e4b8800ae4ba8c0ae4b8890ae59b9b0ae4ba940ae585ad0ae4b8830ae89197e880850ae58e9fe794b0e7bea9e4babae8a8b30a0ae69cace696870a",
+      "decoded": "一\n二\n三\n四\n五\n六\n七\n著者\n原田義人訳\n\n本文\n",
+      "title": "一",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:一:"
+    },
+    {
+      "name": "20 lines without a blank line have no author",
+      "hex": "e8a18c300ae8a18c310ae8a18c320ae8a18c330ae8a18c340ae8a18c350ae8a18c360ae8a18c370ae8a18c380ae8a18c390ae8a18c31300ae8a18c31310ae8a18c31320ae8a18c31330ae8a18c31340ae8a18c31350ae8a18c31360ae8a18c31370ae8a18c31380ae8a18c31390a",
+      "decoded": "行0\n行1\n行2\n行3\n行4\n行5\n行6\n行7\n行8\n行9\n行10\n行11\n行12\n行13\n行14\n行15\n行16\n行17\n行18\n行19\n",
+      "title": "行0",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:行0:"
+    },
+    {
+      "name": "lines ended by CR only",
+      "hex": "e9a18ce5908d0de89197e880850d0de69cace696870d",
+      "decoded": "題名\r著者\r\r本文\r",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "a title only, lines ended by CR only",
+      "hex": "e9a18ce5908de381a0e381910d0de38080e69cace69687e380820d",
+      "decoded": "題名だけ\r\r　本文。\r",
+      "title": "題名だけ",
+      "author": "",
+      "authors": [],
+      "identifier": "aozora:題名だけ:"
+    },
+    {
+      "name": "mixed line ends",
+      "hex": "e9a18ce5908d0d0ae589afe9a18c0de89197e880850a0d0ae69cace696870a",
+      "decoded": "題名\r\n副題\r著者\n\r\n本文\n",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "utf-16 little endian with a byte order mark",
+      "hex": "fffe3e54298f6f302b73673042308b300a000f59ee76316ff3770a000a0000302c67876502300a00",
+      "decoded": "吾輩は猫である\n夏目漱石\n\n　本文。\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "utf-16 big endian with a byte order mark",
+      "hex": "feff543e8f29306f732b30673042308b000d000a590f76ee6f3177f3000d000a000d000a3000672c65873002000d000a",
+      "decoded": "吾輩は猫である\r\n夏目漱石\r\n\r\n　本文。\r\n",
+      "title": "吾輩は猫である",
+      "author": "夏目漱石",
+      "authors": [
+        "夏目漱石"
+      ],
+      "identifier": "aozora:吾輩は猫である:夏目漱石"
+    },
+    {
+      "name": "a rule indented with a full-width space ends the header",
+      "hex": "e9a18ce5908d0ae89197e880850ae380802d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0ae38090e38386e382ade382b9e38388e4b8ade381abe78fbee3828ce3828be8a898e58fb7e381abe381a4e38184e381a6e380910a2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d0a0ae69cace696870a",
+      "decoded": "題名\n著者\n　-------------------------------------------------------\n【テキスト中に現れる記号について】\n-------------------------------------------------------\n\n本文\n",
+      "title": "題名",
+      "author": "著者",
+      "authors": [
+        "著者"
+      ],
+      "identifier": "aozora:題名:著者"
+    },
+    {
+      "name": "a full-width space line first means no header",
+      "hex": "e380800ae9a18ce5908d0ae89197e880850a",
+      "decoded": "　\n題名\n著者\n",
+      "title": "",
+      "author": "",
+      "authors": [],
+      "identifier": ""
+    }
+  ]
+}

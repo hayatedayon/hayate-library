@@ -1,0 +1,253 @@
+// 詳細にある本の整理と、設定にある本棚の管理。
+
+import { Theme } from "theme.slint";
+import { Detail, Organization, Prefs, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { AppButton, AppLineEdit, AppSelect, Help, Label, StatusText } from "widgets.slint";
+
+export component BookOrganizationPanel inherits VerticalLayout {
+    callback reveal(length, length);
+    public function focus-first() { favorite-button.take-focus(); }
+    private property <int> choice: -1;
+    private property <string> chosen;
+    private property <string> id: choice >= 0 && choice < Detail.collection-choices.length
+        ? Detail.collection-choices[choice].id : "";
+    private property <bool> member: id != "" && Detail.collection-choices[choice].member;
+    // 保存中も操作を受け付ける。Rust 側で入力順に確定する。
+    private property <bool> can-edit: Detail.loaded;
+    private property <int> created: Detail.collection-created;
+    private property <int> generation: Detail.generation;
+
+    changed generation => {
+        choice = -1;
+        new-name.text = "";
+    }
+    changed created => { new-name.text = ""; }
+    changed id => {
+        if id != chosen { choice = -1; }
+    }
+
+    spacing: 10px;
+    Rectangle {
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        favorite-button := AppButton {
+            text: Detail.favorite ? @tr("Remove favorite") : @tr("Add favorite");
+            active: Detail.favorite;
+            enabled: root.can-edit;
+            clicked => { Detail.toggle-favorite(); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+
+        AppSelect {
+            width: 136px;
+            label: @tr("Rating");
+            model: Organization.rating-choices;
+            current-index: Detail.rating;
+            enabled: root.can-edit;
+            selected(index) => { Detail.rate(index); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    Label { text: @tr("Collections"); }
+
+    for name in Detail.joined: Text {
+        text: name;
+        wrap: word-wrap;
+        font-size: Theme.font-body;
+        color: Theme.text;
+    }
+
+    if Detail.collection-names.length > 0: HorizontalLayout {
+        spacing: 8px;
+        AppSelect {
+            horizontal-stretch: 1;
+            label: @tr("Choose collection");
+            placeholder-text: self.label;
+            model: Detail.collection-names;
+            current-index: root.choice;
+            enabled: root.can-edit;
+            selected(index) => {
+                root.chosen = Detail.collection-choices[index].id;
+                root.choice = index;
+            }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+
+        AppButton {
+            text: root.member ? @tr("Remove book") : @tr("Add book");
+            enabled: root.can-edit && root.id != "";
+            clicked => { Detail.change-membership(root.id, false); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    if Detail.book.series != "" && Detail.collection-names.length > 0: HorizontalLayout {
+        alignment: start;
+        AppButton {
+            text: @tr("Add all volumes");
+            enabled: root.can-edit && root.id != "";
+            clicked => { Detail.change-membership(root.id, true); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        new-name := AppLineEdit {
+            horizontal-stretch: 1;
+            label: @tr("New collection name");
+            placeholder-text: @tr("New collection name");
+            enabled: root.can-edit;
+            accepted => {
+                if self.text != "" { Detail.create-collection(self.text); }
+            }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        AppButton {
+            text: @tr("Create and add");
+            enabled: root.can-edit && new-name.text != "";
+            clicked => { Detail.create-collection(new-name.text); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    if Detail.organization-status.kind == StatusKind.error: StatusText {
+        text: Messages.status(Detail.organization-status);
+        is-error: true;
+    }
+}
+
+export component ManageCollections inherits VerticalLayout {
+    callback reveal(length, length);
+    private property <int> choice: -1;
+    private property <string> id: choice >= 0 && choice < Organization.catalog.length
+        ? Organization.catalog[choice].id : "";
+    private property <string> name: id != "" ? Organization.catalog[choice].name : "";
+    private property <string> confirming-id;
+    private property <[string]> names: Organization.names;
+
+    // 更新で並びが変わっても、前と違う本棚を操作しない。
+    changed names => {
+        if choice >= 0 && names.length > 0 { manage-picker.take-focus(); }
+        choice = -1;
+        confirming-id = "";
+    }
+
+    spacing: 10px;
+    Label { text: @tr("Collections"); }
+
+    manage-picker := AppSelect {
+        width: 250px;
+        label: @tr("Manage collections");
+        placeholder-text: self.label;
+        model: Organization.names;
+        current-index: root.choice;
+        enabled: !Organization.busy;
+        selected(index) => {
+            root.choice = index;
+            root.confirming-id = "";
+        }
+        changed has-focus => {
+            if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+        }
+    }
+
+    if id != "": VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            rename := AppLineEdit {
+                horizontal-stretch: 1;
+                label: @tr("Collection name");
+                property <string> selected-name: root.name;
+                text: selected-name;
+                changed selected-name => { self.text = selected-name; }
+                enabled: !Organization.busy;
+                accepted => {
+                    if self.text != "" { Prefs.rename-collection(root.id, self.text); }
+                }
+                changed has-focus => {
+                    if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+            AppButton {
+                text: @tr("Rename");
+                enabled: !Organization.busy && rename.text != "";
+                clicked => { Prefs.rename-collection(root.id, rename.text); }
+                changed has-focus => {
+                    if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            delete-button := AppButton {
+                text: @tr("Delete collection");
+                enabled: !Organization.busy;
+                clicked => {
+                    root.confirming-id = root.id;
+                }
+                changed has-focus => {
+                    if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+        }
+        if root.confirming-id == root.id: VerticalLayout {
+            spacing: 6px;
+            Help {
+                text: @tr("Delete “{0}”? The books stay in your library.", root.name);
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                AppButton {
+                    text: @tr("Cancel");
+                    init => { self.take-focus(); }
+                    clicked => {
+                        root.confirming-id = "";
+                        delete-button.take-focus();
+                    }
+                    changed has-focus => {
+                        if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                }
+                AppButton {
+                    text: @tr("Confirm deletion");
+                    enabled: !Organization.busy;
+                    danger: true;
+                    clicked => { Prefs.delete-collection(root.confirming-id); }
+                    changed has-focus => {
+                        if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                }
+            }
+        }
+    }
+
+    if Prefs.organization-status.kind == StatusKind.error: StatusText {
+        text: Messages.status(Prefs.organization-status);
+        is-error: true;
+    }
+}

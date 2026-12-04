@@ -1,0 +1,13 @@
+# zizmor (ワークフローのセキュリティ検査) の設定: https://docs.zizmor.sh/configuration/
+# 実行は `npm run lint:workflows` と CI の Workflow lint (CONTRIBUTING.md の「ワークフローの検査」)。
+#
+# ここに書くのは、直さない (または直せない) と決めた検出だけ。理由を必ず書き、場所は
+# ファイルで指す (行番号は編集でずれる)。新しい検出は、まず直す。
+
+rules:
+  # `uses: ./.github/workflows/ci.yml` を `$/.github/workflows/ci.yml` に変える提案。GitHub の
+  # 新しい書き方 (2026 年 7 月) だが、再利用できるワークフローで動くことを、GitHub の公式の
+  # 文書で確かめられず (zizmor の文書の例は Action)、CI で動かせないので直さない。
+  self-repository:
+    ignore:
+      - release.yml

@@ -1,0 +1,983 @@
+{
+  "description": "ほかの端末が同期のフォルダに書いた本の記録 (devices/<端末>/reader/books/<指紋の FNV-1a 64>.json) から、この端末の読書位置がどうなるか。指紋は fingerprint。local はこの端末の共有ファイルにある読書位置 (null なら無い)、devices はほかの端末の記録で、端末の名前は 16 桁の 16 進の昇順 (リストの順)。own はこの端末自身のフォルダにある記録、files は直接置くファイル (name はその名前、nameOf はその指紋から付ける名前、fingerprint は中の指紋、raw は中身そのまま)。後に読んだ方 (lastReadAt。文字列として比べる) を採る。同じ時刻なら、本の中で進んでいる方を採る。進んでいるとは、読了 (finished) が true の方、どちらも同じなら本全体の進み具合 (progress) が大きい方。この端末の記録かほかの端末の記録かは関係しない。時刻も読了も進み具合も同じなら、この端末の記録を残し、ほかの端末の間では端末の名前の小さい方 (先に読む方。記録の見える値は同じなので見本では見えず、Reader のテストが確かめる)。anyOrder が true なら、記録をどの端末に割り当てても結果は同じ。noState はしおりなどだけで読書位置の無い記録。Reader は sync::pull、Library は Sync::reader_states と reading_state の merge_states で確かめる。 日時が「now + 24 時間 (constants.json の limits.futureSeconds)」より後のほかの端末の記録は、先すぎるものとして、無いものとして扱う (ちょうど now + 24 時間は先すぎない)。この端末の記録 (local) の日時が先すぎるときは、消さずに、日時を now として比べる (ほかの端末の now より後の記録は勝てる。now と同じ日時なら、進んでいる方。この端末の記録が残るときも、日時は now に直して書く (消さない)。ほかの端末に使える記録が無くても (先すぎるものだけでも)、now に直す)。now は見本の先頭の now (2026-01-10T00:00:00.000Z) で、項目に now があればそれを使う。",
+  "now": "2026-01-10T00:00:00.000Z",
+  "fingerprint": "v1:2:00000000000000aa",
+  "cases": [
+    {
+      "name": "no other device: the local state stays",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      }
+    },
+    {
+      "name": "no state anywhere",
+      "local": null,
+      "devices": [],
+      "anyOrder": false,
+      "expected": null
+    },
+    {
+      "name": "a newer state on another device wins",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      }
+    },
+    {
+      "name": "an older state on another device is ignored",
+      "local": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.1,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same time: the state further along on another device wins",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.9,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same time: the local state is further along, so it stays",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.1,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same time and the same progress: the local state stays",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same time: a small difference in progress decides (a later chapter or a later place in a chapter)",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.501,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.501,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same time: a finished state is further along than an unfinished one, even with less progress",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": true
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": true
+      }
+    },
+    {
+      "name": "the same time: the local finished state stays against an unfinished one with more progress",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": true
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.9,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": true
+      }
+    },
+    {
+      "name": "the same time, both finished: the one with more progress wins",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.6,
+        "finished": true
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 1.0,
+          "finished": true
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 1.0,
+        "finished": true
+      }
+    },
+    {
+      "name": "the same time as the local one on two other devices: the furthest of the three wins (any order)",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.4,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.6,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.6,
+        "finished": false
+      }
+    },
+    {
+      "name": "three other devices at the same time, none the local one: the furthest wins (any order)",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.7,
+        "finished": false
+      }
+    },
+    {
+      "name": "three other devices at the same time, one finished: the finished one wins (any order)",
+      "local": null,
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.4,
+          "finished": true
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.9,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.4,
+        "finished": true
+      }
+    },
+    {
+      "name": "three other devices at the same time and the local one, which is the furthest: it stays (any order)",
+      "local": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.8,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.8,
+        "finished": false
+      }
+    },
+    {
+      "name": "an older time loses even when it is further along",
+      "local": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.9,
+          "finished": true
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      }
+    },
+    {
+      "name": "a newer time wins even when it is less far along",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.1,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      }
+    },
+    {
+      "name": "no local state: the other device's is taken",
+      "local": null,
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      }
+    },
+    {
+      "name": "the finished flag comes with the newest state",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 1.0,
+        "finished": true
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": false
+      }
+    },
+    {
+      "name": "a finished state on another device",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 1.0,
+          "finished": true
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 1.0,
+        "finished": true
+      }
+    },
+    {
+      "name": "a time one millisecond later wins",
+      "local": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.001Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.001Z",
+        "progress": 0.2,
+        "finished": false
+      }
+    },
+    {
+      "name": "three devices: the newest wins, whatever the order (any order)",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-04T00:00:00.000Z",
+          "progress": 0.4,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-03T00:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-04T00:00:00.000Z",
+        "progress": 0.4,
+        "finished": false
+      }
+    },
+    {
+      "name": "three devices, none newer than the local one (any order)",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.1,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T12:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "three devices and no local state (any order)",
+      "local": null,
+      "devices": [
+        {
+          "lastReadAt": "2026-01-01T00:00:00.000Z",
+          "progress": 0.1,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-03T00:00:00.000Z",
+          "progress": 0.3,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      }
+    },
+    {
+      "name": "a clock running ahead by more than a day is not used: the state further along at the same time wins (any order)",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2099-01-01T00:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-03T00:00:00.000Z",
+          "progress": 0.6,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.6,
+        "finished": false
+      }
+    },
+    {
+      "name": "a clock running ahead by less than a day still wins over later reading (any order)",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-10T23:59:59.999Z",
+          "progress": 0.7,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-03T00:00:00.000Z",
+          "progress": 0.6,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-10T23:59:59.999Z",
+        "progress": 0.7,
+        "finished": false
+      }
+    },
+    {
+      "name": "exactly a day ahead of now is used",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-11T00:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-11T00:00:00.000Z",
+        "progress": 0.7,
+        "finished": false
+      }
+    },
+    {
+      "name": "one millisecond more than a day ahead is not used",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-11T00:00:00.001Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future state alone, with no local state, is not used",
+      "local": null,
+      "devices": [
+        {
+          "lastReadAt": "9999-12-31T23:59:59.999Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": null
+    },
+    {
+      "name": "a far future state does not hide the older state of another device (any order)",
+      "local": null,
+      "devices": [
+        {
+          "lastReadAt": "9999-12-31T23:59:59.999Z",
+          "progress": 0.9,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.2,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future local state is kept with the time now: another device's older state does not replace it",
+      "local": {
+        "lastReadAt": "2099-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-10T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future local state counts as now: another device's state dated after now (within a day) replaces it",
+      "local": {
+        "lastReadAt": "2099-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-10T12:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-10T12:00:00.000Z",
+        "progress": 0.2,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future local state counts as now: at the same time as now, the state further along wins (any order)",
+      "local": {
+        "lastReadAt": "2099-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-10T00:00:00.000Z",
+          "progress": 0.95,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-10T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-10T00:00:00.000Z",
+        "progress": 0.95,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future local state counts as now: at the same time as now, a state less far along does not replace it",
+      "local": {
+        "lastReadAt": "2099-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-10T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-10T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "a far future local state stays, with the time now, when no other device has a usable state",
+      "local": {
+        "lastReadAt": "2099-01-01T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "9999-12-31T23:59:59.999Z",
+          "progress": 0.1,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-10T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "time catches up: a state a few days ahead is used once now is later",
+      "now": "2026-01-12T00:00:00.000Z",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-12T12:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-12T12:00:00.000Z",
+        "progress": 0.7,
+        "finished": false
+      }
+    },
+    {
+      "name": "the same state is not used while now is earlier (now is not moved)",
+      "local": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-12T12:00:00.000Z",
+          "progress": 0.7,
+          "finished": false
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.3,
+        "finished": false
+      }
+    },
+    {
+      "name": "two other devices at the same time: the state further along wins, whichever device it is on (any order)",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.2,
+          "finished": false
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.8,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.8,
+        "finished": false
+      }
+    },
+    {
+      "name": "a record of this device itself is ignored",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "own": {
+        "lastReadAt": "2026-01-03T00:00:00.000Z",
+        "progress": 0.9,
+        "finished": false
+      }
+    },
+    {
+      "name": "a record with no state (only marks) changes nothing",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [
+        {
+          "noState": true
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      }
+    },
+    {
+      "name": "a state of the other device with no local state, next to a record with no state (any order)",
+      "local": null,
+      "devices": [
+        {
+          "noState": true
+        },
+        {
+          "lastReadAt": "2026-01-02T00:00:00.000Z",
+          "progress": 0.5,
+          "finished": false
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "lastReadAt": "2026-01-02T00:00:00.000Z",
+        "progress": 0.5,
+        "finished": false
+      }
+    },
+    {
+      "name": "a file that is not named for its book is not used",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "files": [
+        {
+          "name": "0000000000000000.json",
+          "state": {
+            "lastReadAt": "2026-01-03T00:00:00.000Z",
+            "progress": 0.9,
+            "finished": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "a file that holds another book is not used",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "files": [
+        {
+          "nameOf": "v1:2:00000000000000aa",
+          "fingerprint": "v1:3:00000000000000bb",
+          "state": {
+            "lastReadAt": "2026-01-03T00:00:00.000Z",
+            "progress": 0.9,
+            "finished": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "a file that is not JSON is not used",
+      "local": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "devices": [],
+      "anyOrder": false,
+      "expected": {
+        "lastReadAt": "2026-01-01T00:00:00.000Z",
+        "progress": 0.1,
+        "finished": false
+      },
+      "files": [
+        {
+          "nameOf": "v1:2:00000000000000aa",
+          "raw": "{ not json"
+        }
+      ]
+    }
+  ]
+}

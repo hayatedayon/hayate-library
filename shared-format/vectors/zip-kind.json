@@ -1,0 +1,1342 @@
+{
+  "description": "zip を開く / 棚に並べるときの見分け方。entries は zip の項目を並べた順 (名前は zip に書かれたまま)。{\"name\": …} は中身を見ない項目。{\"name\": \"…{i}…\", \"count\": n} は {i} を 1 から n にした n 個の項目。.txt は parts (文字列、または {\"repeat\": 文字列, \"times\": 回数}) をつなげ、encoding は utf-8 (省略時)・utf-8-bom・shift_jis。reader と library は別々の期待値で、kind は aozora / comic / text (reader だけ) / none。none の error は manyTexts / noBook (library には単独の非青空文庫テキストの notAozora もある)。title は aozora の題名。(1) 名前のどこかの部分が . で始まる項目と __MACOSX の下、フォルダは数えない。拡張子の大文字小文字は問わない。(2) .txt が 1 つで青空文庫形式なら aozora。複数の .txt のどれかが青空文庫形式なら manyTexts (残りが説明か別作品かを決めず、黙って捨てない)。(3) .txt がどれも青空文庫形式でなく画像が 10 枚以上なら、.txt が何個でも comic。(4) .txt が無く画像が 1 枚以上でも comic。(5) 残る .txt が 1 つなら reader は text、library は none/notAozora (置いただけの非青空文庫 .txt と同じ)。(6) .txt が複数なら manyTexts。(7) .txt も画像も無ければ noBook。画像は jpg/jpeg/png/webp/gif。青空文庫形式は先頭 16 KiB の凡例「【テキスト中に現れる記号について】」、または先頭 16 KiB / 末尾 8 KiB に行頭「底本：」「底本:」(全角・半角の字下げを除く)。16 KiB 以下なら末尾は別に読まず、末尾は先頭と重ねず 2 バイト境界に揃える。UTF-8 (BOM 可) として正しければ UTF-8、そうでなければ BOM があれば UTF-16、無ければ Shift_JIS。各 .txt は展開して 32 MiB まで。青空文庫形式でないテキストも、Reader の .txt 直接と同じ符号化・見出し・本文変換を通る。",
+  "cases": [
+    {
+      "name": "aozora zip: legend and colophon",
+      "entries": [
+        {
+          "name": "neko.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip: legend only",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip: a short work with a colophon only",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "題名\n著者\n\n　本文。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "題名"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "題名"
+      }
+    },
+    {
+      "name": "aozora zip: colophon after the first 16 KiB, found in the tail",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "題名\n著者\n\n　本文。\n",
+            {
+              "repeat": "本文の行です。\n",
+              "times": 3000
+            },
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "題名"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "題名"
+      }
+    },
+    {
+      "name": "aozora zip: half-width colon after 底本",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "題名\n著者\n\n　本文。\n\n底本:「x」\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "題名"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "題名"
+      }
+    },
+    {
+      "name": "aozora zip: colophon indented by an ideographic space",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "題名\n著者\n\n　本文。\n\n　底本：「x」\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "題名"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "題名"
+      }
+    },
+    {
+      "name": "aozora zip: shift_jis",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "こころ\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　こころ。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ],
+          "encoding": "shift_jis"
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "こころ"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "こころ"
+      }
+    },
+    {
+      "name": "aozora zip: utf-8 with a byte order mark",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "こころ\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　こころ。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ],
+          "encoding": "utf-8-bom"
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "こころ"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "こころ"
+      }
+    },
+    {
+      "name": "aozora zip: upper-case extension",
+      "entries": [
+        {
+          "name": "NEKO.TXT",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip: text inside a folder",
+      "entries": [
+        {
+          "name": "neko/neko.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip with 12 pictures (illustrations) is still aozora",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        },
+        {
+          "name": "fig/{i}.png",
+          "count": 12
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip with 1 picture",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        },
+        {
+          "name": "fig{i}.jpg",
+          "count": 1
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "aozora zip with hidden files and a hidden text",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        },
+        {
+          "name": "__MACOSX/._a.txt"
+        },
+        {
+          "name": "._a.txt"
+        },
+        {
+          "name": ".hidden/b.txt"
+        },
+        {
+          "name": "dir/"
+        }
+      ],
+      "reader": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      },
+      "library": {
+        "kind": "aozora",
+        "title": "吾輩は猫である"
+      }
+    },
+    {
+      "name": "comic zip: one picture",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 1
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: pictures only",
+      "entries": [
+        {
+          "name": "page{i}.png",
+          "count": 3
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: pictures in a folder",
+      "entries": [
+        {
+          "name": "My Comic/{i}.webp",
+          "count": 3
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: pictures with a folder and its entry",
+      "entries": [
+        {
+          "name": "c/"
+        },
+        {
+          "name": "c/p{i}.gif",
+          "count": 2
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: upper-case picture extensions",
+      "entries": [
+        {
+          "name": "A.JPG"
+        },
+        {
+          "name": "B.Png"
+        },
+        {
+          "name": "C.WEBP"
+        },
+        {
+          "name": "D.Gif"
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: ComicInfo.xml and distribution junk",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 4
+        },
+        {
+          "name": "ComicInfo.xml"
+        },
+        {
+          "name": "Thumbs.db"
+        },
+        {
+          "name": "x.nfo"
+        },
+        {
+          "name": "x.url"
+        },
+        {
+          "name": ".DS_Store"
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: pictures with a hidden text",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 2
+        },
+        {
+          "name": "__MACOSX/._readme.txt"
+        },
+        {
+          "name": ".note.txt"
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: hidden pictures do not count but a real one does",
+      "entries": [
+        {
+          "name": "__MACOSX/1.jpg"
+        },
+        {
+          "name": "._2.jpg"
+        },
+        {
+          "name": "3.jpg"
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: 10 pictures and a plain description in English",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "Scans by someone.\nPlease do not redistribute.\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: 10 pictures and a plain description in Japanese, shift_jis",
+      "entries": [
+        {
+          "name": "{i}.png",
+          "count": 10
+        },
+        {
+          "name": "info.txt",
+          "parts": [
+            "スキャン：誰か\n再配布はご遠慮ください。\n"
+          ],
+          "encoding": "shift_jis"
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: 10 pictures and a description in utf-8",
+      "entries": [
+        {
+          "name": "p/{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "説明.txt",
+          "parts": [
+            "全 10 ページ。\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: 25 pictures in folders and a description",
+      "entries": [
+        {
+          "name": "v1/{i}.jpg",
+          "count": 12
+        },
+        {
+          "name": "v2/{i}.jpg",
+          "count": 13
+        },
+        {
+          "name": "v1/readme.txt",
+          "parts": [
+            "info\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: 10 pictures with upper-case extensions and a description",
+      "entries": [
+        {
+          "name": "{i}.JPG",
+          "count": 10
+        },
+        {
+          "name": "README.TXT",
+          "parts": [
+            "info\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: description that mentions Aozora Bunko and uses 《》 and ［＃ in a line",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "info.txt",
+          "parts": [
+            "これは《青空文庫》の作品のスキャンです。\n注 ［＃ は付けていません。\n底本は下に書きます。 底本：なし\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: description with a legend-like rule line only",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "info.txt",
+          "parts": [
+            "-------------------------------------------------------\nscan info\n-------------------------------------------------------\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "comic zip: description with 底本 in the middle of the file, not found",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "info.txt",
+          "parts": [
+            "説明\n\n",
+            {
+              "repeat": "本文の行です。\n",
+              "times": 3000
+            },
+            "底本：「x」\n",
+            {
+              "repeat": "後ろの行です。\n",
+              "times": 3000
+            }
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "one plain text and 9 pictures",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 9
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "Scans by someone.\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "one plain text and 1 picture",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 1
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "hello\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "one plain text and no pictures",
+      "entries": [
+        {
+          "name": "memo.txt",
+          "parts": [
+            "hello\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "one plain text and 5 visible pictures, the other 10 hidden",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 5
+        },
+        {
+          "name": "__MACOSX/{i}.jpg",
+          "count": 10
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "x\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "one plain text and 12 pictures of other formats",
+      "entries": [
+        {
+          "name": "{i}.bmp",
+          "count": 6
+        },
+        {
+          "name": "{i}.tiff",
+          "count": 6
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "x\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "an aozora-like ruby text without a legend or colophon is not aozora",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "題名\n著者\n\n　吾輩《わがはい》は猫である。\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "two texts and pictures",
+      "entries": [
+        {
+          "name": "{i}.jpg",
+          "count": 20
+        },
+        {
+          "name": "a.txt",
+          "parts": [
+            "a\n"
+          ]
+        },
+        {
+          "name": "b.txt",
+          "parts": [
+            "b\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "two aozora texts",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        },
+        {
+          "name": "sub/b.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "one aozora text and one description",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "吾輩は猫である\n夏目漱石\n\n-------------------------------------------------------\n【テキスト中に現れる記号について】\n《》：ルビ\n［＃］：入力者注\n-------------------------------------------------------\n\n　吾輩は猫である。\n\n",
+            "底本：「吾輩は猫である」岩波文庫\n入力：誰か\n"
+          ]
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "x\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "no text and no pictures: other files only",
+      "entries": [
+        {
+          "name": "Thumbs.db"
+        },
+        {
+          "name": "x.nfo"
+        },
+        {
+          "name": "x.url"
+        },
+        {
+          "name": "readme.md"
+        },
+        {
+          "name": "ComicInfo.xml"
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "noBook"
+      },
+      "library": {
+        "kind": "none",
+        "error": "noBook"
+      }
+    },
+    {
+      "name": "no text and pictures in formats the reader does not take",
+      "entries": [
+        {
+          "name": "{i}.bmp",
+          "count": 20
+        },
+        {
+          "name": "{i}.jpg.bak",
+          "count": 3
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "noBook"
+      },
+      "library": {
+        "kind": "none",
+        "error": "noBook"
+      }
+    },
+    {
+      "name": "no text and only hidden pictures",
+      "entries": [
+        {
+          "name": "__MACOSX/1.jpg"
+        },
+        {
+          "name": "._2.png"
+        },
+        {
+          "name": ".hidden/3.jpg"
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "noBook"
+      },
+      "library": {
+        "kind": "none",
+        "error": "noBook"
+      }
+    },
+    {
+      "name": "an empty zip",
+      "entries": [],
+      "reader": {
+        "kind": "none",
+        "error": "noBook"
+      },
+      "library": {
+        "kind": "none",
+        "error": "noBook"
+      }
+    },
+    {
+      "name": "a folder named like a text is not a text",
+      "entries": [
+        {
+          "name": "book.txt/"
+        },
+        {
+          "name": "{i}.jpg",
+          "count": 1
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "2 plain descriptions and 9 pictures",
+      "entries": [
+        {
+          "name": "note0.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note1.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "pages/{i}.png",
+          "count": 9
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "2 plain descriptions and 10 pictures",
+      "entries": [
+        {
+          "name": "note0.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note1.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "pages/{i}.png",
+          "count": 10
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "3 plain descriptions and 9 pictures",
+      "entries": [
+        {
+          "name": "note0.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note1.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note2.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "pages/{i}.png",
+          "count": 9
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "3 plain descriptions and 10 pictures",
+      "entries": [
+        {
+          "name": "note0.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note1.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "note2.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "pages/{i}.png",
+          "count": 10
+        }
+      ],
+      "reader": {
+        "kind": "comic"
+      },
+      "library": {
+        "kind": "comic"
+      }
+    },
+    {
+      "name": "one aozora text, one plain description and 0 pictures stay ambiguous",
+      "entries": [
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "{i}.jpg",
+          "count": 0
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "one aozora text, one plain description and 9 pictures stay ambiguous",
+      "entries": [
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "{i}.jpg",
+          "count": 9
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "one aozora text, one plain description and 10 pictures stay ambiguous",
+      "entries": [
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "readme.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "{i}.jpg",
+          "count": 10
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "a markerless second work must not be silently discarded",
+      "entries": [
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "other-work.txt",
+          "parts": [
+            "別の作品\n別の作者\n\n風が吹いた。\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "two aozora texts and 10 pictures",
+      "entries": [
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "second.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "{i}.png",
+          "count": 10
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "three texts with aozora last and 10 pictures",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "b.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "work.txt",
+          "parts": [
+            "題名\n著者\n\n本文。\n底本：「作品」\n"
+          ]
+        },
+        {
+          "name": "{i}.png",
+          "count": 10
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "a short work without legend or colophon",
+      "entries": [
+        {
+          "name": "short.txt",
+          "parts": [
+            "短い作品\n作者\n\n　風が吹いた。\n"
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "one plain text and 9 pictures with extra hidden texts",
+      "entries": [
+        {
+          "name": "memo.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": ".hidden/another.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "__MACOSX/extra.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "{i}.png",
+          "count": 9
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    },
+    {
+      "name": "two plain texts and 9 visible pictures plus hidden tenth",
+      "entries": [
+        {
+          "name": "a.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "b.txt",
+          "parts": [
+            "説明のテキストです。\\n"
+          ]
+        },
+        {
+          "name": "{i}.png",
+          "count": 9
+        },
+        {
+          "name": ".hidden/10.png"
+        }
+      ],
+      "reader": {
+        "kind": "none",
+        "error": "manyTexts"
+      },
+      "library": {
+        "kind": "none",
+        "error": "manyTexts"
+      }
+    },
+    {
+      "name": "an empty single text opens as text",
+      "entries": [
+        {
+          "name": "empty.txt",
+          "parts": [
+            ""
+          ]
+        }
+      ],
+      "reader": {
+        "kind": "text"
+      },
+      "library": {
+        "kind": "none",
+        "error": "notAozora"
+      }
+    }
+  ]
+}

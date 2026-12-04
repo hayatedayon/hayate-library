@@ -1,0 +1,12 @@
+# テキストは、どの OS のどの Git の設定でも LF で取り出し、LF でコミットする
+# (.editorconfig と同じ)。Git for Windows の既定 (core.autocrlf=true) では CRLF で
+# 取り出され、`npm run licenses:check` などの照合や include_str! で埋め込む文書が変わる。
+# バイナリのファイルは Git が中身から見分ける。
+* text=auto eol=lf
+
+# `npm run licenses` が作る。プルリクエストの差分では畳む。
+THIRD_PARTY_LICENSES.txt linguist-generated=true
+
+# 同梱のフォント (scripts/fonts/dokusho-ud.js が SHA-256 で照合する)。改行の変換をしない
+*.ttf binary
+ui/fonts/DokushoUD/OFL.txt -text

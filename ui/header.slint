@@ -1,0 +1,583 @@
+// 一覧の上に並ぶもの: ヘッダー (検索・並べ替え・表示・絞り込み・シリーズでまとめる・
+// スキャン・読書の記録・設定)、絞り込みパネル、統計、開いているシリーズの見出し。スキャンの知らせは、
+// 一覧の上に重ねて出す (ScanToast)。
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Library, Organization, Prefs, Stats, StatusKind } from "state.slint";
+import { Messages } from "messages.slint";
+import { AppButton, AppLineEdit, AppSelect, Chip, CloseButton, Icons } from "widgets.slint";
+
+/// 絞り込みの項目の名前
+component FilterLabel inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-body;
+    font-weight: 600;
+    vertical-alignment: center;
+    min-width: 90px;
+}
+
+/// 絞り込みの選択欄。名前と組にして、狭いウィンドウでは組ごと次の段に折り返す
+component FilterSelect inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> current-index;
+    callback selected(int);
+    callback reveal(length, length);
+    spacing: 8px;
+    FilterLabel {
+        text: root.label;
+    }
+
+    AppSelect {
+        width: 240px;
+        label: root.label;
+        model: root.model;
+        current-index: root.current-index;
+        selected(index) => { root.selected(index); }
+        changed has-focus => {
+            if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+        }
+    }
+}
+
+/// 絞り込みパネル。タグ・著者・出版社は metadata.opf 由来の値だが、文字として出すだけ
+component FilterPanel inherits VerticalLayout {
+    callback reveal(length, length);
+    in property <length> side: 24px;
+    padding-left: side;
+    padding-right: side;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    spacing: 10px;
+
+    FlexboxLayout {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        FilterLabel {
+            text: @tr("Reading status");
+        }
+
+        for label[i] in [@tr("All"), @tr("Unread"), @tr("Reading"), @tr("Finished")]: Chip {
+            text: label;
+            selected: Library.status-filter == i;
+            clicked => { Library.status-filter-selected(i); }
+        }
+    }
+
+    FlexboxLayout {
+        spacing-horizontal: 8px;
+        spacing-vertical: 8px;
+        cross-axis-alignment: center;
+        AppButton {
+            text: @tr("Favorites");
+            active: Library.favorite-filter;
+            clicked => { Library.favorite-filter-toggled(); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        AppSelect {
+            width: 160px;
+            label: @tr("Minimum rating");
+            model: Organization.rating-filters;
+            current-index: Library.min-rating-filter;
+            selected(index) => { Library.rating-filter-selected(index); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        AppSelect {
+            width: 160px;
+            label: @tr("Collection filter");
+            model: Library.collection-filter-names;
+            current-index: Library.collection-filter-index;
+            selected(index) => { Library.collection-filter-selected(index); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    FlexboxLayout {
+        spacing-horizontal: 16px;
+        spacing-vertical: 8px;
+        cross-axis-alignment: center;
+        FilterSelect {
+            label: @tr("Author");
+            model: Library.author-names;
+            current-index: Library.author-index;
+            selected(index) => { Library.author-selected(index); }
+            reveal(y, h) => { root.reveal(y, h); }
+        }
+
+        FilterSelect {
+            label: @tr("Publisher");
+            model: Library.publisher-names;
+            current-index: Library.publisher-index;
+            selected(index) => { Library.publisher-selected(index); }
+            reveal(y, h) => { root.reveal(y, h); }
+        }
+
+        if Library.filter-count > 0: AppButton {
+            text: @tr("Clear all filters");
+            clicked => { Library.clear-filters(); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        FilterLabel {
+            text: @tr("Tags");
+            vertical-alignment: top;
+        }
+
+        if Library.tags.length == 0: Text {
+            text: @tr("No book has tags");
+            // 余った幅を、左の見出しと半分ずつに分けない (分けると、案内が中央寄りに出て、
+            // ほかの行の左揃えとずれる)
+            horizontal-stretch: 1;
+            color: Theme.text-muted;
+            font-size: Theme.font-body;
+        }
+        if Library.tags.length > 0: ScrollView {
+            min-height: 0;
+            max-height: 150px;
+            preferred-height: tags.preferred-height;
+            tags := FlexboxLayout {
+                width: parent.width;
+                spacing: 6px;
+                for choice in Library.tags: Chip {
+                    text: @tr("{0} ({1})", choice.name, choice.count);
+                    selected: choice.selected;
+                    clicked => { Library.tag-toggled(choice.name); }
+                }
+            }
+        }
+    }
+}
+
+export component Header inherits Rectangle {
+    in property <length> max-filter-height: 320px;
+    out property <bool> search-has-focus: search.has-focus;
+
+    public function focus-search() {
+        search.focus();
+        search.select-all();
+    }
+
+    /// 検索欄の文字を消す
+    public function clear-search() {
+        if search.text != "" {
+            search.text = "";
+            Library.search-edited("");
+        }
+    }
+
+    /// 検索欄の文字を消して、検索欄にフォーカスを移す (0 件の案内の「検索を消す」)
+    public function clear-and-focus-search() {
+        clear-search();
+        search.focus();
+    }
+
+    public function focus-filter-button() {
+        filter-button.take-focus();
+    }
+
+    background: Theme.bg-header;
+    vertical-stretch: 0;
+
+    // ボタンの文字を隠すかどうかは、ボタンの実際の幅を足して決める (文字の大きさの設定・
+    // 表示言語・絞り込みの数で幅が変わるので、決まったウィンドウの幅では決めない)。幅が
+    // 足りなくなるにつれて、シリーズでまとめる → スキャン → 絞り込みと読書の記録の順に文字を隠し、それでも
+    // 足りなければ、検索欄を 1 段目に、ほかの部品をその下の段に置く。どの場合も、ほかの部品は
+    // 右端に寄せる (設定の歯車はいつも右端)。ヘッダー自身の幅で決めると、部品の幅とヘッダーの
+    // 幅が互いを決め合うので、ウィンドウの幅 (一覧の幅。grid.slint が入れる) で決める
+    property <length> side: Library.side;
+    property <length> gap: 12px;
+
+    // 幅を測るための文字 (画面には出さない)。AppButton と同じ文字の大きさ
+    filter-measure := Text {
+        text: Library.filter-count == 0 ? @tr("Filter") : @tr("Filter ({0})", Library.filter-count);
+        font-size: Theme.font-normal;
+        visible: false;
+        accessible-role: none;
+    }
+    group-measure := Text {
+        text: @tr("Group by series");
+        font-size: Theme.font-normal;
+        visible: false;
+        accessible-role: none;
+    }
+    scan-measure := Text {
+        text: Library.scanning ? @tr("Scanning...") : @tr("Scan");
+        font-size: Theme.font-normal;
+        visible: false;
+        accessible-role: none;
+    }
+    stats-measure := Text {
+        text: @tr("Reading statistics");
+        font-size: Theme.font-normal;
+        visible: false;
+        accessible-role: none;
+    }
+    /// アイコンと文字のボタンの幅 (AppButton の natural-width と同じ: 文字 + 左右 14px + アイコン 24px)
+    pure function labeled(text-width: length) -> length {
+        return text-width + 2 * 14px + 24px;
+    }
+    /// アイコンだけのボタンの幅 (AppButton の min-height と同じ)
+    property <length> icon-button: max(34px, filter-measure.preferred-height + 16px);
+
+    /// 検索の対象の選択欄の幅
+    property <length> target-width: 190px;
+    /// 検索欄と、ほかの部品に使える幅 (検索の対象の選択欄の分を除く)
+    property <length> avail: Library.list-width - 2 * side - (Library.libraries.length > 1 ? 200px + gap : 0) - target-width - gap;
+    property <length> stats-labeled: Prefs.first-run ? 0px : labeled(stats-measure.preferred-width) + gap;
+    property <length> stats-icon: Prefs.first-run ? 0px : icon-button + gap;
+    /// 検索欄のほかの部品の幅 (段ごと)。読書の記録が出るときはボタンと間隔を足す
+    property <length> rest0: 170px + 140px + labeled(filter-measure.preferred-width) + labeled(group-measure.preferred-width)
+        + labeled(scan-measure.preferred-width) + icon-button + 7 * gap + stats-labeled;
+    property <length> rest1: 170px + 140px + labeled(filter-measure.preferred-width) + icon-button
+        + labeled(scan-measure.preferred-width) + icon-button + 7 * gap + stats-labeled;
+    property <length> rest2: 150px + 130px + labeled(filter-measure.preferred-width) + 3 * icon-button + 7 * gap + stats-labeled;
+    property <length> rest3: 150px + 130px + 4 * icon-button + 7 * gap + stats-icon;
+    /// 0: すべての名前を出す、1: シリーズでまとめるを隠す、2: スキャンも、3: 絞り込みと読書の記録も、
+    /// 4: 検索欄を 1 段目に、ほかをその下の段に
+    property <int> level: avail - rest0 >= 180px ? 0
+        : avail - rest1 >= 150px ? 1
+        : avail - rest2 >= 130px ? 2
+        : avail - rest3 >= 110px ? 3 : 4;
+    property <bool> narrow: level >= 4;
+    property <bool> compact: level >= 1;
+    property <bool> mid: level >= 2;
+    property <bool> tight: level >= 3;
+    /// 検索欄の幅 (横に並べるとき)。残りの幅いっぱい、ただし 320px まで
+    property <length> search-width: min(320px, avail - (level == 0 ? rest0 : level == 1 ? rest1 : level == 2 ? rest2 : rest3));
+    /// 下の段に置くときの選択欄の幅。入りきらなければ縮める
+    /// (下の段にはライブラリの切り替えが無いので、段の幅いっぱいを使える)
+    /// 並べ替えと表示の 2 つの選択欄が分け合う幅の合計。間隔は 6px (読書 UD は字が広く、8px だと
+    /// 並べ替えの「タイトル A→Z」が切れた)
+    property <length> narrow-total: max(160px, min(260px, Library.list-width - 2 * side - 4 * icon-button - 5 * 6px
+        - (Prefs.first-run ? 0px : icon-button + 6px)));
+    /// 並べ替えの選択欄の幅 (表示より長い文字が入るので、合計の 57%)
+    property <length> narrow-sort: min(144px, root.narrow-total * 0.57);
+
+    VerticalLayout {
+        // 1 つ目の枠に検索欄、2 つ目の枠にほかの部品。広いときは横に、狭いときは縦に並べる
+        GridLayout {
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing-horizontal: root.gap;
+            spacing-vertical: 10px;
+
+            HorizontalLayout {
+                row: 0;
+                col: 0;
+                spacing: root.gap;
+                horizontal-stretch: root.narrow ? 1 : 0;
+
+                // ライブラリの切り替え。2 つ以上登録しているときだけ出す
+                // 閉じているときはフォルダの名前だけ、開いた一覧ではその下に場所をすべて出す
+                if Library.libraries.length > 1: AppSelect {
+                    width: 200px;
+                    label: @tr("Libraries");
+                    model: Library.library-names;
+                    details: Library.library-paths;
+                    unavailable: Library.library-missing;
+                    popup-width: min(560px, Library.list-width - 2 * root.side);
+                    current-index: Library.library-index;
+                    selected(index) => { Library.library-selected(index); }
+                }
+
+                // 検索の対象。↑↓ で切り替わる。Ctrl+Shift+F でも切り替わる
+                AppSelect {
+                    width: root.target-width;
+                    label: @tr("Search in");
+                    model: [@tr("Books"), @tr("Notes & highlights")];
+                    current-index: Library.search-target;
+                    selected(index) => { Library.search-target-selected(index); }
+                }
+
+                search := AppLineEdit {
+                    min-width: root.narrow ? 120px : root.search-width;
+                    preferred-width: root.search-width;
+                    max-width: root.narrow ? 100000px : root.search-width;
+                    horizontal-stretch: 1;
+                    icon: Icons.search;
+                    label: @tr("Search");
+                    placeholder-text: Library.search-target == 1 ? @tr("Search notes, highlights and bookmarks") : @tr("Search titles, authors and tags");
+                    edited(text) => { Library.search-edited(text); }
+                }
+            }
+
+            // ほかの部品。枠の右端に寄せる
+            HorizontalLayout {
+                row: root.narrow ? 1 : 0;
+                col: root.narrow ? 0 : 1;
+                horizontal-stretch: 1;
+                alignment: end;
+                spacing: root.narrow ? 6px : root.gap;
+
+                AppSelect {
+                    width: root.narrow ? root.narrow-sort : root.mid ? 150px : 170px;
+                    compact: root.narrow && !Prefs.first-run;
+                    label: @tr("Sort");
+                    model: [
+                        @tr("Title A→Z"),
+                        @tr("Title Z→A"),
+                        @tr("Author A→Z"),
+                        @tr("Author Z→A"),
+                        @tr("Recently added"),
+                        @tr("Recently read"),
+                    ];
+                    current-index: Library.sort-index;
+                    selected(index) => { Library.sort-selected(index); }
+                }
+
+                AppSelect {
+                    width: root.narrow ? root.narrow-total - root.narrow-sort : root.mid ? 130px : 140px;
+                    compact: root.narrow && !Prefs.first-run;
+                    label: @tr("View");
+                    model: [@tr("Large covers"), @tr("Medium covers"), @tr("Small covers"), @tr("List")];
+                    current-index: Library.view-index;
+                    selected(index) => { Library.view-selected(index); }
+                }
+
+                // 絞り込みを掛けている間はオン。パネルを開いているだけならオンにしない
+                filter-button := AppButton {
+                    text: filter-measure.text;
+                    icon: Icons.filter;
+                    icon-only: root.tight;
+                    badge: Library.filter-count;
+                    active: Library.filter-count > 0;
+                    clicked => { Library.toggle-filters(); }
+                }
+
+                AppButton {
+                    text: group-measure.text;
+                    icon: Icons.series;
+                    icon-only: root.compact;
+                    toggle: true;
+                    active: Library.group-series;
+                    clicked => { Library.toggle-group-series(); }
+                }
+
+                // スキャン・読書の記録・設定は、目立たせない
+                AppButton {
+                    text: scan-measure.text;
+                    icon: Icons.scan;
+                    icon-only: root.mid;
+                    enabled: !Library.scanning;
+                    clicked => { Library.scan(); }
+                }
+
+                if !Prefs.first-run: AppButton {
+                    text: stats-measure.text;
+                    icon: Icons.statistics;
+                    icon-only: root.tight;
+                    clicked => { Stats.show(); }
+                }
+
+                AppButton {
+                    text: @tr("Settings");
+                    icon: Icons.settings;
+                    icon-only: true;
+                    clicked => { Library.open-settings(); }
+                }
+            }
+        }
+
+        if Library.filters-open: HorizontalLayout {
+            padding-left: root.side;
+            padding-right: root.side;
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+        if Library.filters-open: filter-scroll := ScrollView {
+            min-height: 0;
+            preferred-height: body.preferred-height;
+            max-height: root.max-filter-height;
+            body := FilterPanel {
+                width: parent.width;
+                side: root.side;
+                reveal(y, h) => {
+                    let top = self.absolute-position.y - filter-scroll.content-y + 4px;
+                    let bottom = top + filter-scroll.visible-height - 8px;
+                    let delta = y < top ? top - y : min(0px, bottom - y - h);
+                    filter-scroll.content-y = clamp(filter-scroll.content-y + delta,
+                        min(0px, filter-scroll.visible-height - filter-scroll.content-height), 0px);
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+/// 冊数・著者数・シリーズ数
+export component StatsBar inherits VerticalLayout {
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        padding-left: Library.side;
+        padding-right: Library.side;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        // 検索や絞り込みで狭めている間は、合う数を先に出す (0 件でも、一覧が空なのではないと分かる)
+        Text {
+            text: Library.open-status.kind != StatusKind.none ? Messages.status(Library.open-status)
+                : Library.stats-error.code != ""
+                ? @tr("Failed to load: {0}", Messages.error(Library.stats-error.code, Library.stats-error.detail))
+                : !Library.stats-loaded ? ""
+                : Library.narrowed && !Library.series-open
+                ? @tr("{n} match" | "{n} matches" % Library.result-count) + @tr(" · ")
+                    + @tr("{0} in the library", Messages.books(Library.total-books))
+                : Messages.books(Library.total-books) + @tr(" · ")
+                    + @tr("{n} author" | "{n} authors" % Library.total-authors) + @tr(" · ")
+                    + @tr("{n} series" | "{n} series" % Library.total-series);
+            color: Library.open-status.kind == StatusKind.error ? Theme.error
+                : Library.open-status.kind == StatusKind.ok ? Theme.ok
+                : Library.narrowed && !Library.series-open ? Theme.text : Theme.text-muted;
+            font-size: Theme.font-body;
+            overflow: elide;
+            accessible-role: text;
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+/// スキャンの進み具合・結果の知らせ。窓の下に、一覧の上へ重ねて出す。
+///
+/// 知らせは出たり消えたりする (完了は 5 秒で消え、始めと終わりは押した覚えのないときにも
+/// 出る)。並べる部品の間に挟むと、出入りのたびに下の一覧・読みかけの本・ボタンが知らせの高さ
+/// だけ動き、押そうとした部品が逃げる。重ねるなら何も動かない。そのかわり、出ている間は一覧の
+/// 下の端を隠す (上の端は隠さない)。完了と失敗には ×。失敗は、× を押すか次のスキャンを
+/// 始めるまで残る
+export component ScanToast inherits Rectangle {
+    /// 重ねる先 (窓) の大きさ
+    in property <length> area-width;
+    in property <length> area-height;
+    callback dismissed();
+
+    property <bool> failed: Library.scan-line.phase == 3;
+
+    width: min(area-width - 2 * Library.side, 720px);
+    height: row.preferred-height;
+    x: (area-width - self.width) / 2;
+    y: area-height - self.height - 12px;
+    background: failed ? Theme.bg-card : Theme.ok-soft;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: failed ? Theme.error : Theme.ok-line;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Theme.shadow;
+
+    // 下の一覧に押しが抜けないように受け止める (ホイールは、受けずに一覧へ回す)
+    TouchArea { }
+
+    row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: Library.scan-line.phase >= 2 ? 4px : 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        Text {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            text: Library.scan-line.phase == 0 ? @tr("Starting scan...")
+                : Library.scan-line.phase == 1 ? @tr("Scanning: {0} / {1}", Library.scan-line.scanned, Library.scan-line.total)
+                : Library.scan-line.phase == 2 ? @tr("Done: checked {0} (added or updated {1} / removed {2} / errors {3})", Library.scan-line.total, Library.scan-line.updated, Library.scan-line.removed, Library.scan-line.errors)
+                : @tr("Error: {0}", Messages.error(Library.scan-line.error.code, Library.scan-line.error.detail));
+            color: failed ? Theme.error : Theme.ok;
+            font-size: Theme.font-normal;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+
+        if Library.scan-line.phase >= 2: CloseButton {
+            label: @tr("Close");
+            y: (parent.height - self.height) / 2;
+            clicked => { root.dismissed(); }
+        }
+    }
+}
+
+/// 開いているシリーズの見出し。戻るボタン・シリーズ名・冊数を左に、「続きを読む」を右に置く
+export component SeriesBar inherits Rectangle {
+    /// 戻るボタンを押した
+    callback back();
+    background: Theme.bg;
+    vertical-stretch: 0;
+    VerticalLayout {
+        // 狭いウィンドウでは「続きを読む」を次の段に折り返す
+        FlexboxLayout {
+            padding-left: Library.side;
+            padding-right: Library.side;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing-horizontal: 12px;
+            spacing-vertical: 8px;
+            alignment: stretch;
+            cross-axis-alignment: center;
+            AppButton {
+                text: @tr("← Back");
+                clicked => { root.back(); }
+            }
+
+            Text {
+                text: Library.series-name;
+                color: Theme.text;
+                font-size: Theme.font-large;
+                font-weight: 600;
+                overflow: elide;
+                min-width: 60px;
+                max-width: self.preferred-width;
+                horizontal-stretch: 0;
+                accessible-role: text;
+            }
+
+            Text {
+                text: Messages.books(Library.series-total);
+                color: Theme.text-muted;
+                font-size: Theme.font-body;
+                max-width: self.preferred-width;
+                horizontal-stretch: 0;
+            }
+
+            // 「続きを読む」を右端に寄せる
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0;
+                height: 1px;
+            }
+
+            // 読みかけ・読み終えた巻があるシリーズでだけ出す
+            if Library.continue-title != "": AppButton {
+                text: @tr("Continue: {0}", Library.continue-title);
+                primary: true;
+                // 長い題名は省略して、ウィンドウに収める
+                min-width: min(self.natural-width, 160px);
+                clicked => { Library.continue-series(); }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}

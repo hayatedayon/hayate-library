@@ -1,0 +1,50 @@
+{
+  "version": 2,
+  "marks": {
+    "v1:6:da01564fe7117561": {
+      "status": "finished",
+      "setAt": "2026-01-04T00:00:00.000Z"
+    },
+    "v1:0:a8c7f832281a39c5": {
+      "status": null,
+      "setAt": "2026-01-05T00:00:00.000Z"
+    }
+  },
+  "finished": {
+    "v1:6:da01564fe7117561": "2026-01-02T03:04:05.678Z"
+  },
+  "organization": {
+    "collections": {
+      "0123456789abcdef0123456789abcdef": {
+        "value": null,
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      },
+      "0123456789abcdef0123456789abcdee": {
+        "value": "読書会",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    "books": {
+      "v1:6:da01564fe7117561": {
+        "favorite": {
+          "value": null,
+          "updatedAt": "2026-01-02T00:00:00.000Z"
+        },
+        "rating": {
+          "value": 3,
+          "updatedAt": "2026-01-02T00:00:00.000Z"
+        },
+        "memberships": {
+          "0123456789abcdef0123456789abcdef": {
+            "value": null,
+            "updatedAt": "2026-01-02T00:00:00.000Z"
+          },
+          "0123456789abcdef0123456789abcdee": {
+            "value": true,
+            "updatedAt": "2026-01-03T00:00:00.000Z"
+          }
+        }
+      }
+    }
+  }
+}

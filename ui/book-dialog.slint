@@ -1,0 +1,527 @@
+// 本の詳細と、原寸の表紙。
+//
+// 表示する値は metadata.opf (や本のファイルの中の書誌) 由来の信頼できないデータで、
+// Hayate Reader のしおりの抜き書きやメモも同じ。どれも Text に文字として出すだけ。
+// 説明文は HTML から文字だけを取り出したもの (src/ui/html_text.rs)。
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BookOrganizationPanel } from "organization.slint";
+import { Detail, Mark, StatusKind } from "state.slint";
+import { Duration } from "stats-dialog.slint";
+import { Messages } from "messages.slint";
+import { AppButton, AppSelect, CloseButton, DialogBar, Help, Scrim, StatusText } from "widgets.slint";
+
+component Meta inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-body;
+    wrap: word-wrap;
+}
+
+component Tag inherits Rectangle {
+    in property <string> text;
+    // 並べる枠より長いタグは、枠の幅まで縮めて末尾を … にする
+    preferred-width: t.preferred-width + 20px;
+    min-width: 0px;
+    height: t.preferred-height + 8px;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.bg-card;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        t := Text {
+            text: root.text;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// しおり・メモ・マーカー 1 つ
+component MarkItem inherits Rectangle {
+    in property <Mark> mark;
+    in property <bool> can-open;
+    callback open();
+
+    property <string> untitled: mark.highlight ? @tr("Highlight") : @tr("Bookmark");
+    property <string> heading: mark.label != "" ? mark.label : mark.page > 0 ? @tr("Page {0}", mark.page) : untitled;
+    property <color> band: mark.color == "yellow" ? #f5d547 : mark.color == "green" ? #7bd88f : mark.color == "blue" ? #6cb6ff : mark.color == "pink" ? #ff8fc7 : Theme.accent;
+
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.bg;
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            Text {
+                text: heading;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            if mark.excerpt != "": HorizontalLayout {
+                spacing: 8px;
+                if mark.highlight: Rectangle {
+                    width: 4px;
+                    background: band;
+                    border-radius: 2px;
+                }
+                Text {
+                    text: mark.excerpt;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-body;
+                    wrap: word-wrap;
+                }
+            }
+            // メモ。左の線で抜き書きと分け、文字は線から離す
+            if mark.note != "": Rectangle {
+                background: Theme.bg-card;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 3px;
+                        border-radius: 1.5px;
+                        background: Theme.border-strong;
+                    }
+
+                    VerticalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: mark.note;
+                            color: Theme.text;
+                            font-size: Theme.font-body;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            if mark.page > 0 || mark.percent > 0 || mark.date != "": Meta {
+                text: {
+                    let page = mark.label != "" && mark.page > 0 ? @tr("Page {0}", mark.page) : "";
+                    let percent = mark.percent > 0 ? @tr("{0}% in", mark.percent) : "";
+                    let sep = @tr(" · ");
+                    let a = page != "" && percent != "" ? page + sep + percent : page + percent;
+                    a != "" && mark.date != "" ? a + sep + mark.date : a + mark.date
+                }
+                font-size: Theme.font-small;
+            }
+        }
+
+        if can-open: VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 0;
+            AppButton {
+                text: @tr("Read from here");
+                label: @tr("Read from {0} in Hayate Reader", heading);
+                small: true;
+                clicked => { root.open(); }
+            }
+        }
+    }
+}
+
+/// 詳細の表紙。切らずに、元の縦横比のまま幅 `cover-width` で出す (小さな画像も広げる)。
+/// 押すと原寸で開く。展開は画面の画素で 180px ぶんにしてある (detail.rs)。
+/// 読み込むまでは 2:3 の下地
+component DetailCover inherits Rectangle {
+    in property <length> cover-width: 180px;
+    property <image> cover: Detail.book.cover;
+    property <bool> loaded: cover.width > 0 && cover.height > 0;
+    width: cover-width;
+    height: loaded ? cover-width * cover.height / cover.width : cover-width * 1.5;
+    border-radius: Theme.radius;
+    background: loaded ? transparent : Theme.placeholder;
+    clip: true;
+    accessible-role: button;
+    accessible-label: @tr("View the cover at full size");
+    accessible-enabled: Detail.book.has-cover;
+    accessible-action-default => { Detail.open-cover(); }
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.cover;
+        image-fit: fill;
+    }
+
+    TouchArea {
+        enabled: Detail.book.has-cover;
+        mouse-cursor: Detail.book.has-cover ? pointer : default;
+        clicked => { Detail.open-cover(); }
+    }
+}
+
+export component BookDialog inherits Rectangle {
+    /// 狭いウィンドウ。詳細をウィンドウいっぱいに出し、中の余白を小さくする
+    property <bool> narrow: root.width <= 600px;
+    /// 詳細の中の余白
+    property <length> inset: narrow ? 20px : 32px;
+    public function focus-first() {
+        read-btn.take-focus();
+    }
+
+    // 原寸の表紙を閉じたら、こちらにフォーカスを戻す (Esc が届くように)
+    property <bool> viewer-open: Detail.cover-viewer-open;
+    changed viewer-open => {
+        if !viewer-open {
+            read-btn.take-focus();
+        }
+    }
+
+    /// 見出し (題名) が、スクロールして帯の下に隠れたか
+    property <bool> title-hidden: title-text.absolute-position.y + title-text.height <= bar.absolute-position.y + bar.height;
+
+    // 次の巻へ移ったときも、先頭から見せる
+    property <int> generation: Detail.generation;
+    changed generation => {
+        scroll.content-y = 0;
+        read-btn.take-focus();
+    }
+
+    Scrim {
+        close => { Detail.close(); }
+    }
+
+    panel := Rectangle {
+        width: root.narrow ? parent.width : min(parent.width - 48px, 760px);
+        // 中身の高さに合わせ、ウィンドウに収まらなければスクロールする。狭いウィンドウでは
+        // ウィンドウいっぱい
+        height: root.narrow ? parent.height : min(parent.height - 96px, bar.height + content.preferred-height);
+        border-radius: root.narrow ? 0 : 12px;
+        background: Theme.bg-card;
+        border-width: root.narrow ? 0 : 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: Detail.book.title;
+
+        TouchArea { }
+
+        // × と、題名が見出しから外れたときの題名は、スクロールしない帯 (bar) に置く。
+        // Tab の順 (中身の後に ×) を保つため、帯は中身より後ろに書き、位置は座標で決める
+        scroll := ScrollView {
+            y: bar.height;
+            height: parent.height - bar.height;
+            content := VerticalLayout {
+                padding-left: root.inset;
+                padding-right: root.inset;
+                padding-top: 0;
+                padding-bottom: root.inset;
+                spacing: 20px;
+
+                // 表紙を左に、書誌・説明・開くボタン・しおりを右の列に並べる。
+                // 狭いウィンドウ (幅 600px 以下) では、表紙を上に小さく出す (下の文字と同じく左に揃える)
+                HorizontalLayout {
+                    spacing: root.narrow ? 0 : 24px;
+                    if !root.narrow: VerticalLayout {
+                        alignment: start;
+                        DetailCover {
+                            cover-width: 180px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 20px;
+                        alignment: start;
+                        horizontal-stretch: 1;
+                        min-width: 200px;
+
+                        if root.narrow: HorizontalLayout {
+                            alignment: start;
+                            DetailCover {
+                                cover-width: 120px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            title-text := Text {
+                                text: Detail.book.title;
+                                color: Theme.text;
+                                font-size: Theme.font-display;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                min-width: 0;
+                            }
+
+                            // 押せないので、リンクの色 (アクセント) にはしない
+                            Text {
+                                text: Detail.book.authors;
+                                color: Theme.text;
+                                font-size: Theme.font-medium;
+                                wrap: word-wrap;
+                            }
+
+                            if Detail.book.publisher != "": Meta {
+                                text: @tr("Publisher: {0}", Detail.book.publisher);
+                            }
+
+                            if Detail.book.series != "": Meta {
+                                text: Detail.book.series-index != "" ? @tr("Series: {0} #{1}", Detail.book.series, Detail.book.series-index)
+                                    : @tr("Series: {0}", Detail.book.series);
+                            }
+
+                            if Detail.book.published-date != "": Meta {
+                                text: @tr("Published: {0}", Detail.book.published-date);
+                            }
+
+                            Meta {
+                                text: @tr("Format: {0}", Detail.book.format == "txt" ? @tr("Aozora Bunko text") : Detail.book.format == "cbz" ? @tr("Comic (CBZ)") : @tr("EPUB"));
+                            }
+
+                            if Detail.book.tags.length > 0: FlexboxLayout {
+                                spacing: 6px;
+                                for tag in Detail.book.tags: Tag {
+                                    text: tag;
+                                }
+                            }
+                        }
+
+                        // 読書のまとまり: どこまで読んだか (Hayate Reader の記録) と、手で付ける状態。
+                        // 2 つは同じことを言うので、1 つの枠にまとめる
+                        Rectangle {
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.bg;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                if Detail.book.reading != 0: HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: Theme.border;
+                                            Rectangle {
+                                                x: 0;
+                                                width: parent.width * (Detail.book.reading == 2 ? 100 : clamp(Detail.book.percent, 0, 100)) / 100;
+                                                border-radius: 3px;
+                                                background: Detail.book.reading == 2 ? Theme.ok : Theme.accent;
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 0;
+                                        text: Detail.book.reading == 2 ? @tr("You finished this book") : Messages.progress(Detail.book.percent);
+                                        color: Theme.text;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        accessible-role: text;
+                                    }
+                                }
+
+                                // Hayate Reader が記録した、読み終えた日と読んだ時間 (この端末とほかの端末の合計)
+                                if Detail.finish-count > 0: FlexboxLayout {
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Text {
+                                        text: @tr("Finished on");
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-body;
+                                        vertical-alignment: center;
+                                    }
+
+                                    for day in Detail.finish-days: Tag {
+                                        text: day;
+                                    }
+                                    if Detail.finish-count > Detail.finish-days.length: Meta {
+                                        text: @tr("and {0} more", Detail.finish-count - Detail.finish-days.length);
+                                    }
+                                }
+                                if Detail.read-seconds > 0: Meta {
+                                    text: @tr("Time spent reading: {0}", Duration.text(Detail.read-seconds));
+                                }
+
+                                FlexboxLayout {
+                                    spacing: 10px;
+                                    cross-axis-alignment: center;
+                                    // 手で付けた状態は、読み込むまで分からない。違う値を一瞬出さないよう、
+                                    // 届くまで隠しておく (場所はとっておく)
+                                    Text {
+                                        text: @tr("Reading status");
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-body;
+                                        vertical-alignment: center;
+                                        opacity: Detail.loaded ? 1 : 0;
+                                    }
+
+                                    AppSelect {
+                                        preferred-width: 280px;
+                                        min-width: 180px;
+                                        opacity: Detail.loaded ? 1 : 0;
+                                        enabled: !Detail.marking && Detail.loaded;
+                                        label: @tr("Reading status");
+                                        model: [@tr("Automatic (from Hayate Reader)"), @tr("Unread"), @tr("Reading"), @tr("Finished")];
+                                        current-index: Detail.book.mark;
+                                        selected(index) => { Detail.mark-selected(index); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if Detail.book.description != "": Text {
+                            text: Detail.book.description;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-normal;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                        }
+
+                        VerticalLayout {
+                            spacing: 10px;
+                            FlexboxLayout {
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                read-btn := AppButton {
+                                    text: Detail.reader-available
+                                        ? (Detail.book.reading == 1 ? @tr("Continue in Hayate Reader") : @tr("Open in Hayate Reader"))
+                                        : (Detail.book.reading == 1 ? @tr("Continue reading") : @tr("Open in app"));
+                                    primary: true;
+                                    large: true;
+                                    enabled: !Detail.opening;
+                                    clicked => { Detail.read(); }
+                                }
+
+                                // Hayate Reader が見つかったときだけ出す。既定のアプリで開く
+                                if Detail.reader-available: AppButton {
+                                    text: @tr("Open in another app");
+                                    enabled: !Detail.opening;
+                                    clicked => { Detail.open-other(); }
+                                }
+
+                                AppButton {
+                                    text: @tr("Show in folder");
+                                    enabled: !Detail.opening;
+                                    clicked => { Detail.reveal(); }
+                                }
+
+                                AppButton {
+                                    text: @tr("Organize");
+                                    enabled: Detail.loaded;
+                                    clicked => { organization-panel.focus-first(); }
+                                }
+                            }
+
+                            if Detail.status.kind != StatusKind.none: StatusText {
+                                text: Messages.status(Detail.status);
+                                is-error: Detail.status.kind == StatusKind.error;
+                                is-ok: Detail.status.kind == StatusKind.ok;
+                            }
+                        }
+
+                        // シリーズの次の巻。押すとその巻の詳細に移る
+                        if Detail.book.has-next: HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text {
+                                text: @tr("Next volume");
+                                color: Theme.text-muted;
+                                font-size: Theme.font-body;
+                                vertical-alignment: center;
+                            }
+
+                            AppButton {
+                                text: Detail.book.next-title;
+                                small: true;
+                                clicked => { Detail.next-volume(); }
+                            }
+                        }
+
+                    }
+                }
+                // Hayate Reader で付けたしおり・メモ・マーカー。詳細の横幅いっぱいに並べる
+                if Detail.marks.length > 0: VerticalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    Text {
+                        text: @tr("Bookmarks, notes and highlights ({n})" | "Bookmarks, notes and highlights ({n})" % Detail.marks.length);
+                        color: Theme.text;
+                        font-size: Theme.font-medium;
+                        font-weight: 700;
+                    }
+
+                    if !Detail.reader-available: Help {
+                        text: @tr("Once Hayate Reader is found, you can open the book at a bookmark or a highlight.");
+                    }
+                    // for で並べた部品の高さを、Slint は部品の preferred-width で折り返したときの
+                    // 高さで見積もる (何もしなければ、抜き書きやメモを 1 行に並べた幅)。長い文が
+                    // 1 行ぶんと数えられ、詳細の高さとスクロールできる範囲が足りずに一番下が切れる。
+                    // 実際に並べる幅を渡しておく (中身から決まる幅を使うと循環する)
+                    for mark in Detail.marks: MarkItem {
+                        preferred-width: panel.width - 2 * root.inset;
+                        mark: mark;
+                        can-open: Detail.reader-available;
+                        open => { Detail.open-mark(mark.id); }
+                    }
+                }
+                organization-panel := BookOrganizationPanel {
+                    reveal(y, h) => {
+                        let top = scroll.absolute-position.y + 4px;
+                        let bottom = top + scroll.visible-height - 8px;
+                        let delta = y < top ? top - y : min(0px, bottom - y - h);
+                        scroll.content-y = clamp(scroll.content-y + delta,
+                            min(0px, scroll.visible-height - scroll.content-height), 0px);
+                    }
+                }
+            }
+        }
+
+        bar := DialogBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 48px;
+            // 見出しがスクロールで帯の下に隠れたら、題名 (1 行、長ければ …) を帯に出す
+            title: title-hidden ? Detail.book.title : "";
+            title-size: Theme.font-medium;
+            inset: root.inset;
+            close-label: @tr("Close");
+            divider: title-hidden;
+            close => { Detail.close(); }
+        }
+    }
+}
+
+/// 原寸の表紙。押すか Esc で閉じる
+export component CoverViewer inherits Rectangle {
+    // 表紙を見せるので、どちらのテーマでも暗い地
+    background: #000000e6;
+    accessible-role: image;
+    accessible-label: @tr("View the cover at full size");
+    Image {
+        width: parent.width - 48px;
+        height: parent.height - 48px;
+        source: Detail.full-cover;
+        image-fit: contain;
+    }
+
+    TouchArea {
+        clicked => { Detail.close-cover(); }
+        scroll-event(event) => { accept }
+    }
+}

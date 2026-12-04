@@ -1,0 +1,1470 @@
+{
+  "description": "同じ本の記録を、ほかの端末の記録と合わせる規則。しおり・マーカーは id ごとに updatedAt の新しい方 (同じ時刻なら先の記録の方)、deleted にある印は、外した日時より後に変えたものだけ残す。外した日時は印の種類によらず id で効く。日時は文字列として比べる。local はこの端末の記録 (無い項目もある。無ければ空の記録)、records はほかの端末の記録。Reader は local を土台に annotations::merge を records の順に当て、Library は annotations の merge に local と records を渡す。expected は残る印を並びの順に。anyOrder が true なら、records をどの順に並べても (しおりの並びは別にして) 残る印と選ばれる版 (note) が同じ。deleted の欄は、合わせた記録に残る外した印で、Reader だけが記録を作るので Reader だけが確かめる。 日時が「now + 24 時間 (constants.json の limits.futureSeconds)」より後の印・外した印は、先すぎるものとして、ほかの端末の記録のものは無いものとして扱う (今回の取り込みでは使わない。時間が追いつけば、次の取り込みで普通に使われる)。この端末の記録 (local) のものは消さず、日時を now として扱い、合わせた記録にも now を書く (expected の stamps。同じ日時なら local が勝つ)。ちょうど now + 24 時間は先すぎない。now は見本の先頭の now (2026-01-10T00:00:00.000Z) で、項目に now があればそれを使う。",
+  "now": "2026-01-10T00:00:00.000Z",
+  "cases": [
+    {
+      "name": "one record is kept as it is",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "x"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "y"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "z"
+            }
+          ],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "x"
+          },
+          {
+            "id": "b2",
+            "note": "y"
+          }
+        ],
+        "highlights": [
+          {
+            "id": "h1",
+            "note": "z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "two records with different marks: the first record's marks come first",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "two"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "one"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b2",
+            "note": "two"
+          },
+          {
+            "id": "b1",
+            "note": "one"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "the later change wins (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "old"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "new"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "new"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "the later change wins for highlights too (any order)",
+      "records": [
+        {
+          "bookmarks": [],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "new"
+            }
+          ],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "old"
+            }
+          ],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [
+          {
+            "id": "h1",
+            "note": "new"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the same time: the first record wins",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "mine"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "theirs"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "mine"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "the same time: the first record wins (swapped)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "theirs"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "mine"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "theirs"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "a change before the deletion is dropped (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": ""
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a change after the deletion survives (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "again"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "again"
+          }
+        ],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a change at the very time of the deletion is dropped (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": ""
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a deletion in the same record as the mark",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": ""
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "kept"
+            }
+          ],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b2",
+            "note": "kept"
+          }
+        ],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the latest of several deletions counts (any order)",
+      "records": [
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ]
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": ""
+            }
+          ],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-03T00:00:00.000Z"
+            }
+          ]
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-03T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a deletion applies to a highlight with that id too (any order)",
+      "records": [
+        {
+          "bookmarks": [],
+          "highlights": [
+            {
+              "id": "x1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": ""
+            }
+          ],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "x1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "x1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "three devices: the newest change wins, the oldest deletion does not matter (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "a"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "b"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "b"
+          }
+        ],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "three devices: a deletion newer than every change removes the mark (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "a"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "b"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-03T00:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-03T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "three devices with different marks and edits (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "a1"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "a2"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "a"
+            }
+          ],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "b1"
+            },
+            {
+              "id": "b3",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "b3"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "b"
+            }
+          ],
+          "deleted": [
+            {
+              "id": "b2",
+              "deletedAt": "2026-01-02T00:00:00.000Z"
+            }
+          ]
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "c2"
+            },
+            {
+              "id": "b4",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "c4"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h2",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "c"
+            }
+          ],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "b1"
+          },
+          {
+            "id": "b2",
+            "note": "c2"
+          },
+          {
+            "id": "b3",
+            "note": "b3"
+          },
+          {
+            "id": "b4",
+            "note": "c4"
+          }
+        ],
+        "highlights": [
+          {
+            "id": "h1",
+            "note": "b"
+          },
+          {
+            "id": "h2",
+            "note": "c"
+          }
+        ],
+        "deleted": [
+          {
+            "id": "b2",
+            "deletedAt": "2026-01-02T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a clock running ahead by less than a day: its later time wins, and an edit stamped just after it wins again (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-10T12:00:00.000Z",
+              "note": "from a fast clock"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-10T12:00:00.000Z",
+              "note": "fast"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-10T12:00:00.001Z",
+              "note": "edited after"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "slow"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "edited after"
+          },
+          {
+            "id": "b2",
+            "note": "fast"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "a clock running ahead by more than a day: its marks are not used, even an edit stamped just after it (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2099-01-01T00:00:00.000Z",
+              "note": "from a fast clock"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2099-01-01T00:00:00.000Z",
+              "note": "fast"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2099-01-01T00:00:00.001Z",
+              "note": "edited after"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-03T00:00:00.000Z",
+              "note": "slow"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b2",
+            "note": "slow"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "exactly a day ahead of now is used, one millisecond more is not (bookmarks and highlights, any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-11T00:00:00.000Z",
+              "note": "at the limit"
+            },
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-11T00:00:00.001Z",
+              "note": "over the limit"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-11T00:00:00.000Z",
+              "note": "at the limit"
+            },
+            {
+              "id": "h2",
+              "updatedAt": "2026-01-11T00:00:00.001Z",
+              "note": "over the limit"
+            }
+          ],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "at the limit"
+          }
+        ],
+        "highlights": [
+          {
+            "id": "h1",
+            "note": "at the limit"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a mark from a far future time on another device does not replace this device's older mark, and a later edit here is not held down (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "ours"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "9999-12-31T23:59:59.999Z",
+              "note": "theirs, from a broken clock"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "ours"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "a far future mark on this device is kept, its time becomes now, and it beats another device's older mark (any order)",
+      "local": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "updatedAt": "2099-01-01T00:00:00.000Z",
+            "note": "ours, from a broken clock"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      },
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "theirs"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "ours, from a broken clock"
+          }
+        ],
+        "highlights": [],
+        "stamps": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-01-10T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a far future mark on this device still loses to another device's change dated after now (within a day)",
+      "local": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "updatedAt": "2099-01-01T00:00:00.000Z",
+            "note": "ours, from a broken clock"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      },
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-10T12:00:00.000Z",
+              "note": "theirs, later than now"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "theirs, later than now"
+          }
+        ],
+        "highlights": [],
+        "stamps": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-01-10T12:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a far future highlight on this device is kept with the time now; a far future mark on another device is not used (any order)",
+      "local": {
+        "bookmarks": [],
+        "highlights": [
+          {
+            "id": "h1",
+            "updatedAt": "9999-12-31T23:59:59.999Z",
+            "note": "ours, highlight"
+          }
+        ],
+        "deleted": []
+      },
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "9999-12-31T23:59:59.999Z",
+              "note": "theirs, from a broken clock"
+            }
+          ],
+          "highlights": [
+            {
+              "id": "h1",
+              "updatedAt": "2026-01-05T00:00:00.000Z",
+              "note": "theirs, older"
+            }
+          ],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [
+          {
+            "id": "h1",
+            "note": "ours, highlight"
+          }
+        ],
+        "stamps": [
+          {
+            "id": "h1",
+            "updatedAt": "2026-01-10T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a far future deletion on this device is kept with the time now: it removes an older mark of another device (any order)",
+      "local": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "9999-12-31T23:59:59.999Z"
+          }
+        ]
+      },
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "theirs, older"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-10T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "an edit made on this device while the clock was ahead is not lost: it survives, and another device's later edit then wins (now moves forward)",
+      "now": "2026-02-01T00:00:00.000Z",
+      "local": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-03-15T00:00:00.000Z",
+            "note": "ours, made while the clock was ahead"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      },
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-02-01T06:00:00.000Z",
+              "note": "theirs, edited after"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "theirs, edited after"
+          }
+        ],
+        "highlights": [],
+        "stamps": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-02-01T06:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the same local mark while another device has nothing: it stays and its time becomes now",
+      "now": "2026-02-01T00:00:00.000Z",
+      "local": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-03-15T00:00:00.000Z",
+            "note": "ours, made while the clock was ahead"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      },
+      "records": [],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "ours, made while the clock was ahead"
+          }
+        ],
+        "highlights": [],
+        "stamps": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-02-01T00:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a local mark within a day of now is not changed",
+      "local": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-01-10T12:00:00.000Z",
+            "note": "ours, a little ahead"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      },
+      "records": [],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "ours, a little ahead"
+          }
+        ],
+        "highlights": [],
+        "stamps": [
+          {
+            "id": "b1",
+            "updatedAt": "2026-01-10T12:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a far future deletion does not remove a mark (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "kept"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "9999-12-31T23:59:59.999Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "kept"
+          }
+        ],
+        "highlights": [],
+        "deleted": []
+      }
+    },
+    {
+      "name": "a deletion within a day still removes an older mark (any order)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "gone"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": [
+            {
+              "id": "b1",
+              "deletedAt": "2026-01-10T12:00:00.000Z"
+            }
+          ]
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [],
+        "highlights": [],
+        "deleted": [
+          {
+            "id": "b1",
+            "deletedAt": "2026-01-10T12:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "time catches up: the same far future mark is used once now is later (now moves forward)",
+      "now": "2099-01-01T00:00:00.000Z",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "ours"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2099-01-01T12:00:00.000Z",
+              "note": "theirs, once the clock has caught up"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "theirs, once the clock has caught up"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "a far future mark while now is earlier is not used: the same records as above (now is not moved)",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "ours"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2099-01-01T12:00:00.000Z",
+              "note": "theirs, once the clock has caught up"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "ours"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "times are compared as strings: a later ms is later",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.009Z",
+              "note": "a"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.010Z",
+              "note": "b"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": true,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "b"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "order of marks: the first record's order, then the marks only the others have",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b3",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "3"
+            },
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "1"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b4",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "4"
+            },
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "1new"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        },
+        {
+          "bookmarks": [
+            {
+              "id": "b2",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "2"
+            },
+            {
+              "id": "b4",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "4late"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b3",
+            "note": "3"
+          },
+          {
+            "id": "b1",
+            "note": "1new"
+          },
+          {
+            "id": "b4",
+            "note": "4"
+          },
+          {
+            "id": "b2",
+            "note": "2"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "a mark written twice in the first record: the first one counts",
+      "records": [
+        {
+          "bookmarks": [
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "note": "first"
+            },
+            {
+              "id": "b1",
+              "updatedAt": "2026-01-02T00:00:00.000Z",
+              "note": "second"
+            }
+          ],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [
+          {
+            "id": "b1",
+            "note": "first"
+          }
+        ],
+        "highlights": []
+      }
+    },
+    {
+      "name": "no records at all",
+      "records": [
+        {
+          "bookmarks": [],
+          "highlights": [],
+          "deleted": []
+        }
+      ],
+      "anyOrder": false,
+      "expected": {
+        "bookmarks": [],
+        "highlights": []
+      }
+    }
+  ]
+}
