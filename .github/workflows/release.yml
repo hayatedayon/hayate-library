@@ -191,6 +191,8 @@ jobs:
           (cd "$work" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
           install -D -m 644 "$licenses/BUNDLED_LIBRARIES.txt" \
             "$work/squashfs-root/usr/share/doc/hayate-library/BUNDLED_LIBRARIES.txt"
+          # 展開時に所有者だけが読めるディレクトリも、配布先では全ユーザーが通れるようにする。
+          chmod -R a+rX "$work/squashfs-root"
           rm "$appimage"
           (cd "$work" && OUTPUT="$GITHUB_WORKSPACE/$appimage" ARCH=x86_64 \
             "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
