@@ -27,6 +27,8 @@ It is a lightweight app for Windows, macOS, and Linux.
 
 Download the file for your OS from the [release page](https://github.com/hayatedayon/hayate-library/releases/latest).
 
+Starting with 0.1.1, the file name lists the app, version, OS and CPU architecture in that order. Windows installers include `-setup` and portable builds include `-portable`. On macOS, choose `macos-arm64` for Apple silicon or `macos-x64` for Intel. For portable builds, choose `-portable.zip` on Windows or `-portable.tar.gz` on Linux.
+
 | OS | File | Requirements |
 | --- | --- | --- |
 | Windows (x64) | `.msi` or `.exe` (NSIS installer) | Windows 10 or later |

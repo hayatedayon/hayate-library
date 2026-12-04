@@ -198,20 +198,6 @@ jobs:
             "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
             --appimage-extract-and-run --appdir squashfs-root --output appimage)
 
-      # 配布物のファイル名を hayate-library_<版>_… にそろえる。GitHub はリリースの添付
-      # ファイルの空白をピリオドに書き換えるので、productName ("Hayate Library") の付いた
-      # ものは直す。productName 自体は、OS のアプリの一覧 (スタートメニューやランチャー) に出す
-      # 名前として残す。
-      - name: Normalize package file names
-        shell: bash
-        run: |
-          set -euo pipefail
-          find "$PACKAGES" -maxdepth 1 -type f -name 'Hayate Library*' -print0 |
-            while IFS= read -r -d '' path; do
-              base=$(basename "$path")
-              mv -v "$path" "$PACKAGES/hayate-library${base#Hayate Library}"
-            done
-
       # Portable 版: インストールせずにアプリを動かすための、実行ファイルだけのもの。
       # ライセンスのファイルは、インストーラと同じく一緒に入れる。
       - name: Package the portable build (Linux)
@@ -260,42 +246,48 @@ jobs:
           node scripts/tools/install.js cargo-cyclonedx cyclonedx
           node scripts/sbom/build.js --platform "$PLATFORM" --out "$PACKAGES"
 
-      - name: Verify release assets
+      - name: Normalize and verify release assets
         id: assets
         shell: bash
+        env:
+          PLATFORM: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          case "$RUNNER_OS" in
-            Linux)
-              required=(
-                "$PACKAGES/*.deb"
-                "$PACKAGES/*.rpm"
-                "$PACKAGES/*.AppImage"
-                "$PACKAGES/*-portable.tar.gz"
-                "$PACKAGES/licenses/BUNDLED_LIBRARIES.txt"
-                "$PACKAGES/licenses/*-appimage-sources.tar"
-              )
-              ;;
-            Windows)
-              required=(
-                "$PACKAGES/*.msi"
-                "$PACKAGES/*.exe"
-                "$PACKAGES/*-portable.zip"
-              )
-              ;;
-            macOS) required=("$PACKAGES/*.dmg") ;;
-            *) echo "::error::Unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          required+=("$PACKAGES/*.cdx.json")
-
+          version=$(jq -r .version package.json)
+          stem="hayate-library-${version}-$PLATFORM"
           files=()
-          for pattern in "${required[@]}"; do
+          add() {
+            local pattern="$1" name="$2" file target
             if ! file=$(compgen -G "$pattern") || [[ "$file" == *$'\n'* || ! -f "$file" || ! -s "$file" ]]; then
               echo "::error::Expected exactly one non-empty release file matching $pattern"
-              exit 1
+              return 1
             fi
-            files+=("$file")
-          done
+            target="${file%/*}/$name"
+            if [[ "$file" != "$target" ]]; then
+              mv -v -- "$file" "$target"
+            fi
+            files+=("$target")
+          }
+          case "$RUNNER_OS" in
+            Linux)
+              add "$PACKAGES/*.deb" "$stem.deb"
+              add "$PACKAGES/*.rpm" "$stem.rpm"
+              add "$PACKAGES/*.AppImage" "$stem.AppImage"
+              add "$PACKAGES/*-portable.tar.gz" "$stem-portable.tar.gz"
+              add "$PACKAGES/licenses/BUNDLED_LIBRARIES.txt" "BUNDLED_LIBRARIES.txt"
+              add "$PACKAGES/licenses/*-appimage-sources.tar" "$stem-appimage-sources.tar"
+              ;;
+            Windows)
+              add "$PACKAGES/*.msi" "$stem-setup.msi"
+              add "$PACKAGES/*.exe" "$stem-setup.exe"
+              add "$PACKAGES/*-portable.zip" "$stem-portable.zip"
+              ;;
+            macOS)
+              add "$PACKAGES/*.dmg" "$stem.dmg"
+              ;;
+            *) echo "::error::Unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          add "$PACKAGES/$stem.cdx.json" "$stem.cdx.json"
           {
             echo 'paths<<EOF'
             printf '%s\n' "${files[@]}"
