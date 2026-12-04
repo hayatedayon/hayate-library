@@ -27,6 +27,11 @@ if (names.length === 0) {
 }
 
 const key = `${process.platform}-${process.arch}`;
+// Windows 標準の tar.exe は ZIP を展開できる。Git for Windows の tar は
+// ドライブ名を含むアーカイブのパスをリモートホストとして扱うことがある。
+const tar = process.platform === "win32"
+  ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
+  : "tar";
 mkdirSync(dir, { recursive: true });
 
 for (const name of names) {
@@ -58,9 +63,9 @@ for (const name of names) {
   if (asset.member) {
     const work = mkdtempSync(path.join(tmpdir(), "hayate-tool-"));
     try {
-      const archive = path.join(work, asset.name);
-      writeFileSync(archive, body);
-      const extracted = spawnSync("tar", ["-xf", archive, "-C", work], { stdio: "inherit" });
+      writeFileSync(path.join(work, asset.name), body);
+      const extracted = spawnSync(tar, ["-xf", asset.name], { cwd: work, stdio: "inherit" });
+      if (extracted.error) throw extracted.error;
       if (extracted.status !== 0) process.exit(extracted.status ?? 2);
       copyFileSync(path.join(work, asset.member), target);
     } finally {

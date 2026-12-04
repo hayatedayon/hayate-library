@@ -131,6 +131,20 @@ jobs:
       - name: Build the app
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # cargo-packager 0.11.8 は AppRun を 0764 で保存するため、appimagetool が拒否する。
+      - name: Prepare AppRun (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          apprun=$(mktemp)
+          trap 'rm -f "$apprun"' EXIT
+          curl --fail --silent --show-error --location --retry 3 -o "$apprun" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          printf '%s  %s\n' f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f "$apprun" |
+            sha256sum --check
+          install -D -m 0755 "$apprun" "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+
       # Linux は deb と AppImage、Windows は NSIS (.exe) と WiX (.msi)、macOS は dmg。
       - name: Package the app
         shell: bash
