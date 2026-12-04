@@ -383,6 +383,10 @@ html[lang=ja] .band .wrap>h2[data-sub]::after{content:attr(data-sub);margin-left
 .band h2{margin-bottom:1.5rem}
 .band .intro,.band .sub,.band .note{font-size:1rem}
 .hero-band{padding:3rem 0 4.5rem;background:var(--bg)!important}
+.hero-band .eyebrow{--wordmark-name:#141a2e;color:var(--wordmark-name)}
+.hero-band .wordmark-accent{color:var(--wordmark-accent)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .hero-band .eyebrow{--wordmark-name:#fff}}
+:root[data-theme=dark] .hero-band .eyebrow{--wordmark-name:#fff}
 .sc h1{font-size:clamp(2.2rem,5.6vw,4rem);margin:0 0 1rem;line-height:1.18;max-width:18em}
 .sc h1 span{display:inline-block}
 .points{list-style:none;margin:1.5rem 0 2rem;padding:0;display:flex;flex-wrap:wrap;gap:.5rem 2rem}
@@ -577,7 +581,8 @@ def accent_css(app: dict) -> str:
     def decl(d):
         return f'--accent:{d["accent"]};--btn-bg:{d["btn_bg"]};--btn-ink:{d["btn_ink"]}'
     return (f':root{{{decl(a["light"])}}}\n@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{{decl(a["dark"])}}}}}\n'
-            f':root[data-theme=dark]{{{decl(a["dark"])}}}\n')
+            f':root[data-theme=dark]{{{decl(a["dark"])}}}\n'
+            f'.hero-band{{--wordmark-accent:{app["wordmark_accent"]}}}\n')
 
 
 def page_showcase(app: dict, lang: str, main: str, imgs: dict) -> str:
