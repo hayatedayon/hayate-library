@@ -230,6 +230,7 @@ export component BookDialog inherits Rectangle {
                     spacing: root.narrow ? 0 : 24px;
                     if !root.narrow: VerticalLayout {
                         alignment: start;
+                        horizontal-stretch: 0;
                         DetailCover {
                             cover-width: 180px;
                         }

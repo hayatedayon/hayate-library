@@ -22,6 +22,26 @@ use crate::reading_marks;
 /// 詳細の表紙の幅 (論理ピクセル)。ui/book-dialog.slint と同じ
 const DETAIL_COVER_WIDTH: f32 = 180.0;
 
+/// 詳細の表紙をキャッシュから用意した結果
+enum InitialCover {
+    /// キャッシュから最終画質の表紙を作れた (バックグラウンドでの読み込みは不要)
+    Ready(slint::Image),
+    /// キャッシュから元の縦横比の表紙を作れたが、HiDPI のため原寸から作り直す
+    /// (差し替え時の丸め誤差による 1px ずれを防ぐため、表示した寸法を控える)
+    NeedsFull {
+        image: slint::Image,
+        size: (u32, u32),
+    },
+    /// キャッシュに無かった (バックグラウンドで読む)
+    Missing,
+}
+
+/// 仮表示した画像の縦横比 `(width, height)` から、幅 `target_width` に合わせた高さを見積もる
+fn hint_height_for(size: (u32, u32), target_width: u32) -> u32 {
+    let source_width = u64::from(size.0.max(1));
+    ((u64::from(size.1) * u64::from(target_width) + source_width / 2) / source_width).max(1) as u32
+}
+
 #[derive(Default)]
 pub struct DetailState {
     /// 開いている (開こうとしている) 本
@@ -153,13 +173,21 @@ impl Controller {
         };
         detail.set_reader_available(loaded.reader_available);
         let mut info = book_info(book);
+        let mut cover_load = None;
         if already_shown {
             // 先に出した表紙 (くっきりしたものに差し替えてあることもある) をそのまま使う
             info.cover = detail.get_book().cover;
-        } else if let Some(image) = self.images.borrow().get(book.summary.id) {
-            // 一覧のカードに出ている表紙があれば、それをすぐに出す。くっきりしたものは後から
-            // 差し替える (load_detail_cover)
-            info.cover = image.clone();
+        } else if book.summary.has_cover {
+            match self.initial_detail_cover(book.summary.id) {
+                InitialCover::Ready(image) => info.cover = image,
+                InitialCover::NeedsFull { image, size } => {
+                    info.cover = image;
+                    cover_load = Some(Some(size));
+                }
+                InitialCover::Missing => {
+                    cover_load = Some(None);
+                }
+            }
         }
         detail.set_book(info);
         self.show_book_organization(&book.organization);
@@ -172,8 +200,8 @@ impl Controller {
         detail.set_opening(false);
         detail.set_generation(generation);
         detail.set_open(true);
-        if book.summary.has_cover && !already_shown {
-            self.load_detail_cover(book.summary.id);
+        if let Some(expected) = cover_load {
+            self.load_detail_cover(book.summary.id, expected);
         }
     }
 
@@ -188,8 +216,18 @@ impl Controller {
             (state.generation, state.reader_available)
         };
         let mut info = summary_info(summary);
-        if let Some(image) = self.images.borrow().get(summary.id) {
-            info.cover = image.clone();
+        let mut cover_load = None;
+        if summary.has_cover {
+            match self.initial_detail_cover(summary.id) {
+                InitialCover::Ready(image) => info.cover = image,
+                InitialCover::NeedsFull { image, size } => {
+                    info.cover = image;
+                    cover_load = Some(Some(size));
+                }
+                InitialCover::Missing => {
+                    cover_load = Some(None);
+                }
+            }
         }
         detail.set_reader_available(reader_available);
         detail.set_book(info);
@@ -202,8 +240,38 @@ impl Controller {
         detail.set_opening(false);
         detail.set_generation(generation);
         detail.set_open(true);
-        if summary.has_cover {
-            self.load_detail_cover(summary.id);
+        if let Some(expected) = cover_load {
+            self.load_detail_cover(summary.id, expected);
+        }
+    }
+
+    /// 詳細の表紙の幅 (物理ピクセル)
+    fn detail_cover_width(&self) -> u32 {
+        (DETAIL_COVER_WIDTH * self.scale()).round().max(1.0) as u32
+    }
+
+    /// メモリまたはローカルのディスクキャッシュにある、切り抜いていない表紙から詳細の表紙を作る。
+    ///
+    /// 一覧のカード用画像 (`self.images`) は 2:3 の枠に切り抜いてあるため流用しない (元の
+    /// 縦横比の画像へ差し替わる瞬間に表紙が縮んだり構図が変わって動いて見えるため)
+    fn initial_detail_cover(&self, id: i64) -> InitialCover {
+        let width = self.detail_cover_width();
+        let Some(cover) = cover_store::cached_grid_cover(&self.state.library(), id) else {
+            return InitialCover::Missing;
+        };
+        let Some(decoded) = crate::covers::decode_to_width(&cover.bytes, width) else {
+            return InitialCover::Missing;
+        };
+        let size = decoded.dimensions();
+        let image = super::images::to_image(super::images::to_buffer(&decoded));
+        // 縮めた表紙 (幅 400px) の半分以下の幅なら、原寸から作り直しても画質は変わらない。
+        // 元画像自体が 400px 未満のまま保存されている場合も、原寸と同じなので作り直さない
+        let sufficient = width.saturating_mul(2) <= crate::covers::COVER_WIDTH
+            || (size.0 < width && size.0 < crate::covers::COVER_WIDTH);
+        if sufficient {
+            InitialCover::Ready(image)
+        } else {
+            InitialCover::NeedsFull { image, size }
         }
     }
 
@@ -221,22 +289,25 @@ impl Controller {
     }
 
     /// 詳細の表紙を読む。切らずに元の縦横比のまま、幅 [`DETAIL_COVER_WIDTH`] (の画面の画素)
-    /// で展開する。ためておいた縮めた表紙 (幅 400px) で足りればそれから作り (ライブラリの
-    /// ファイルを読まないので速い)、足りなければ (拡大率 2 の画面など) 元の画像から縮める
-    fn load_detail_cover(self: &Rc<Self>, id: i64) {
-        let width = (DETAIL_COVER_WIDTH * self.scale()).round() as u32;
+    /// で展開する。`expected` が `Some` のときは、すでにキャッシュから同じ縦横比の仮表紙を
+    /// 出してあるため、原寸の画像だけから同じ高さにそろえて作り直す
+    fn load_detail_cover(self: &Rc<Self>, id: i64, expected: Option<(u32, u32)>) {
+        let width = self.detail_cover_width();
+        let hint_height = expected.map(|size| hint_height_for(size, width));
         background(
             &self.state,
             move |state| {
-                // 縮める割合が 2 倍に満たないと、画素がにじむ (covers::decode_size_for_fit)
-                let shrunk = (width.saturating_mul(2) <= crate::covers::COVER_WIDTH)
+                // 仮表示が無いときだけ、ためておいた縮めた表紙 (幅 400px) を試す
+                let shrunk = (expected.is_none()
+                    && width.saturating_mul(2) <= crate::covers::COVER_WIDTH)
                     .then(|| cover_store::grid_cover(&state.library(), id))
                     .flatten()
                     .and_then(|cover| crate::covers::decode_to_width(&cover.bytes, width));
                 shrunk
                     .or_else(|| {
-                        cover_store::full_cover(&state.library(), id)
-                            .and_then(|bytes| crate::covers::decode_to_width(&bytes, width))
+                        cover_store::full_cover(&state.library(), id).and_then(|bytes| {
+                            crate::covers::decode_to_width_aligned(&bytes, width, hint_height)
+                        })
                     })
                     .map(|image| super::images::to_buffer(&image))
             },
@@ -579,5 +650,11 @@ mod tests {
         assert_eq!(local_date("", &tokyo), None);
         assert_eq!(local_date("yesterday", &tokyo), None);
         assert_eq!(local_date("2026-13-01T00:00:00Z", &tokyo), None);
+    }
+
+    #[test]
+    fn hints_height_from_initial_cover_aspect_ratio() {
+        assert_eq!(hint_height_for((360, 512), 360), 512);
+        assert_eq!(hint_height_for((400, 569), 450), 640);
     }
 }

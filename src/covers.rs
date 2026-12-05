@@ -117,13 +117,23 @@ fn shrink_source(
 ///
 /// JPEG は展開の途中で縮める ([`decode_jpeg`])。`width` より小さい画像は広げない
 pub fn decode_to_width(bytes: &[u8], width: u32) -> Option<RgbImage> {
+    decode_to_width_aligned(bytes, width, None)
+}
+
+/// [`decode_to_width`] と同じだが、計算した高さが `hint_height` と 1 画素以内の差なら
+/// `hint_height` にそろえる (縮小キャッシュの仮表示から原寸版へ差し替えるときの 1px ずれを防ぐ)
+pub fn decode_to_width_aligned(
+    bytes: &[u8],
+    width: u32,
+    hint_height: Option<u32>,
+) -> Option<RgbImage> {
     let width = width.max(1);
     // 縮める割合が 2 倍より小さいと、面積平均で画素がにじむ ([`decode_size_for_fit`])
     let source = decode_for(bytes, width.saturating_mul(2), 0)?;
     if source.image.width() <= width {
         return Some(source.image);
     }
-    Some(resize_to_width(&source, width))
+    Some(resize_to_width_aligned(&source, width, hint_height))
 }
 
 /// 画像を、幅 `width`・高さ `height` の枠を埋めるのに足りる大きさで展開する (JPEG は、足りる
@@ -381,11 +391,25 @@ fn decode_image(bytes: &[u8]) -> Option<Source> {
 /// (面積平均。OpenCV の INTER_AREA と同じ考え方) ことにして、数 ms に収める。平均を
 /// とるので、間引いたときのようなちらつき (エイリアス) は出ない
 fn resize_to_width(source: &Source, width: u32) -> RgbImage {
+    resize_to_width_aligned(source, width, None)
+}
+
+fn resize_to_width_aligned(source: &Source, width: u32, hint_height: Option<u32>) -> RgbImage {
     // 縦は元の画像の縦横比で決める (縮めて展開した大きさは切り上げで端数がずれる)。
     // 丸めで幅が 1px 足りなくならないよう、縦をここで出す
     let source_width = u64::from(source.width.max(1));
-    let height = (u64::from(source.height) * u64::from(width) + source_width / 2) / source_width;
-    area_resize(&source.image, width, (height as u32).max(1))
+    let calculated = ((u64::from(source.height) * u64::from(width) + source_width / 2)
+        / source_width)
+        .max(1) as u32;
+    let height = match hint_height {
+        Some(hint)
+            if hint > 0 && hint.abs_diff(calculated) <= 1 && hint <= source.image.height() =>
+        {
+            hint
+        }
+        _ => calculated,
+    };
+    area_resize(&source.image, width, height)
 }
 
 /// `image` を `width` x `height` に、面積平均で縮める (大きくはしない前提)。
@@ -1413,5 +1437,35 @@ mod tests {
         assert!(cache.get(1).is_some());
         assert!(cache.get(2).is_some());
         assert!(cache.get(4).is_some());
+    }
+
+    #[test]
+    fn decode_to_width_aligned_absorbs_one_pixel_rounding_diff_only() {
+        let bytes = jpeg(1000, 1414);
+        // 1000x1414 を幅 360 にすると計算上の高さは 509
+        assert_eq!(
+            decode_to_width(&bytes, 360).unwrap().dimensions(),
+            (360, 509)
+        );
+        // 1 画素以内の差なら仮表示の高さにそろえる
+        assert_eq!(
+            decode_to_width_aligned(&bytes, 360, Some(508))
+                .unwrap()
+                .dimensions(),
+            (360, 508)
+        );
+        assert_eq!(
+            decode_to_width_aligned(&bytes, 360, Some(510))
+                .unwrap()
+                .dimensions(),
+            (360, 510)
+        );
+        // 2 画素以上離れていれば本来の縦横比を使う
+        assert_eq!(
+            decode_to_width_aligned(&bytes, 360, Some(540))
+                .unwrap()
+                .dimensions(),
+            (360, 509)
+        );
     }
 }

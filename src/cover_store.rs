@@ -196,18 +196,25 @@ impl Queue {
     }
 }
 
-/// 一覧の大きさまで縮めた表紙。メモリ → ディスク → ライブラリの順に探す
-pub fn grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
+/// メモリまたはローカルのディスクキャッシュに既にある、元の縦横比の縮めた表紙を返す。
+/// ライブラリのファイル (NAS や本のファイル) には触らない
+pub fn cached_grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
     if let Some(cover) = library.covers.get(id) {
         return Some(cover);
     }
     let source = source_of(library, id)?;
-    // 残してあれば、ライブラリには触らずに返す
-    if let Some(stored) = library.thumbnails.get(id, source.key) {
-        let stored = Arc::new(stored);
-        library.covers.insert(id, Arc::clone(&stored));
-        return Some(stored);
+    let stored = library.thumbnails.get(id, source.key)?;
+    let stored = Arc::new(stored);
+    library.covers.insert(id, Arc::clone(&stored));
+    Some(stored)
+}
+
+/// 一覧の大きさまで縮めた表紙。メモリ → ディスク → ライブラリの順に探す
+pub fn grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
+    if let Some(cover) = cached_grid_cover(library, id) {
+        return Some(cover);
     }
+    let source = source_of(library, id)?;
     let (bytes, content_type) = read_cover(library, &source)?;
     // 原寸のままためると、メモリもディスクも大きくなり、描くたびに展開するのも重い
     let cover = {
@@ -764,5 +771,26 @@ mod tests {
         finished
             .recv_timeout(Duration::from_secs(10))
             .expect("the cover threads stopped after a panic");
+    }
+
+    #[test]
+    fn cached_grid_cover_reads_only_memory_and_disk_caches() {
+        let env = Env::new();
+        let dir = env.opf_book("Alpha", Some(&image(1000, 1414, image::ImageFormat::Jpeg)));
+        let library = env.open();
+        let id = id_of(&library, "Alpha");
+
+        // まだキャッシュに無いときは、本のフォルダを読みに行かず None
+        assert!(cached_grid_cover(&library, id).is_none());
+
+        let cover = grid_cover(&library, id).unwrap();
+        // 元ファイルを消しても、メモリキャッシュとディスクキャッシュから元の縦横比で取れる
+        fs::remove_file(dir.join("cover.jpg")).unwrap();
+        assert_eq!(cached_grid_cover(&library, id).unwrap().bytes, cover.bytes);
+
+        let reopened = OpenLibrary::open(&env.data, "lib-1", env.root.clone(), None, true).unwrap();
+        let from_disk = cached_grid_cover(&reopened, id).unwrap();
+        assert_eq!(from_disk.bytes, cover.bytes);
+        assert_eq!(cover_size(&from_disk), (covers::COVER_WIDTH, 566));
     }
 }
