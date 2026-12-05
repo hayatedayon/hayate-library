@@ -130,11 +130,14 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<BookSummary> {
         publisher: row.get(4)?,
         series: row.get(5)?,
         series_index: row.get(6)?,
-        tags: tags
-            .split(", ")
-            .filter(|t| !t.is_empty())
-            .map(String::from)
-            .collect(),
+        tags: if tags.is_empty() {
+            Vec::new()
+        } else {
+            tags.split(", ")
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect()
+        },
         published_date: row.get(8)?,
         format: row.get(12)?,
         // 読んだことのない本は LEFT JOIN で NULL になる

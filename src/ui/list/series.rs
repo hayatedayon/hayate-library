@@ -98,6 +98,7 @@ impl Controller {
         library.set_content_y(parent.content_y);
         library.set_selected_index(parent.selected);
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
         self.maybe_load_more();
         // ListView は、覚えている位置 (シリーズの先頭) から 1 行より遠いスクロール位置を、

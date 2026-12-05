@@ -67,6 +67,12 @@ pub(crate) fn scan_library(state: &Arc<AppState>) -> CommandResult<ScanProgress>
         }
     }
     let _ = ingest_reading_state(state);
+    if let Ok(conn) = library.reader() {
+        db::shrink_memory(&conn);
+    }
+    if let Ok(conn) = library.ingest_db.lock() {
+        db::shrink_memory(&conn);
+    }
     // 走査に使ったメモリ (初めての走査では 2 万冊で 100MB 近い) を、使い終えたら返す
     memory::release_freed();
     result

@@ -27,10 +27,12 @@ mod covers;
 mod libraries;
 mod load;
 mod model;
+mod pages;
 mod series;
 
 pub use libraries::library_short_names;
 pub use model::{format_index, reading_of, tint_for, GridModel};
+use pages::ItemPages;
 
 /// 読書状態の絞り込みの値。Rust の library::query の Status と同じ
 const STATUSES: [Option<&str>; 4] = [None, Some("unread"), Some("reading"), Some("finished")];
@@ -91,14 +93,14 @@ struct Series {
 
 /// シリーズを開く前の一覧
 struct ParentView {
-    items: Vec<Item>,
+    items: ItemPages,
     total: usize,
     content_y: f32,
     selected: i32,
 }
 
 pub struct ListState {
-    items: Vec<Item>,
+    items: ItemPages,
     total: usize,
     query: String,
     sort: (&'static str, &'static str),
@@ -124,7 +126,7 @@ pub struct ListState {
     /// 見えている行 (最初と最後)
     visible: (usize, usize),
     /// 読み込み直したときに置き換わった前の一覧。読み込みの後の手続き (`then`) の間だけ持つ
-    replaced: Vec<Item>,
+    replaced: ItemPages,
     replaced_total: usize,
     /// 読み込み直した後に呼ぶ手続きと、その読み込みの seq
     then: Option<(u64, Then)>,
@@ -136,7 +138,7 @@ type Then = Box<dyn FnOnce(&Rc<Controller>)>;
 impl ListState {
     pub fn new(preferences: &Preferences) -> Self {
         ListState {
-            items: Vec::new(),
+            items: ItemPages::default(),
             total: 0,
             query: String::new(),
             sort: preferences.sort(),
@@ -154,7 +156,7 @@ impl ListState {
             columns: 1,
             deepest_row: 0,
             visible: (0, 0),
-            replaced: Vec::new(),
+            replaced: ItemPages::default(),
             replaced_total: 0,
             then: None,
         }
@@ -361,6 +363,7 @@ impl Controller {
                     changed
                 };
                 if changed {
+                    controller.ensure_visible_pages();
                     controller.update_covers();
                     controller.maybe_load_more();
                 }

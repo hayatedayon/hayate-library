@@ -121,9 +121,10 @@ impl OpenLibrary {
         }
         Ok(OpenLibrary {
             path,
-            // 表紙の接続は主キー (id) で 1 冊ずつ引くだけなので、小さいキャッシュ (2 MiB) に抑える
+            // 表紙の接続は主キー (id) で 1 冊ずつ引くだけ、取り込みの接続は取り込み時しか使わないので、
+            // どちらも小さいキャッシュ (2 MiB) に抑えて常駐メモリを減らす
             cover_db: Mutex::new(db::open_with_cache_kb(&db_path, 2048)?),
-            ingest_db: Mutex::new(db::open(&db_path)?),
+            ingest_db: Mutex::new(db::open_with_cache_kb(&db_path, 2048)?),
             reader: Mutex::new(reader),
             db_path,
             covers: CoverCache::default(),
@@ -253,10 +254,13 @@ impl AppState {
         )
         .map_err(internal)?;
         let opened = Arc::new(opened);
-        *self
-            .library
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&opened);
+        let previous = {
+            let mut slot = self
+                .library
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *slot, Arc::clone(&opened))
+        };
         // 開いている間に縮小した表紙を残すかを切り替えていたら、その設定にする
         // (set_cache_thumbnails が前のライブラリに当てたかもしれない)
         opened
@@ -264,6 +268,9 @@ impl AppState {
             .set_enabled(self.settings.cache_thumbnails());
         // 前のライブラリの表紙を、同じ ID の本の表紙としてためないように
         cover_store::invalidate();
+        // 前のライブラリのキャッシュ (最大 32 MiB の表紙・3 本の SQLite 接続) を手放して OS に返す
+        drop(previous);
+        memory::release_freed();
         Ok(())
     }
 

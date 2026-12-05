@@ -5,14 +5,44 @@ use std::rc::Rc;
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 
 use super::super::{background, CardRow, Controller, Library};
+use super::covers::KEEP_ROWS;
+use super::pages::{ItemPages, PAGE_SIZE};
 use super::*;
 use crate::error::UserError;
 use crate::library::QueryParams;
 
-/// 1 回に読み込む件数
-const PAGE_SIZE: i64 = 100;
 /// 読み込んだ分の終わりまで、あと何行になったら続きを読むか
 const LOAD_MORE_ROWS: usize = 4;
+
+fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
+    let filters = &list.filters;
+    let query = QueryParams {
+        q: (!list.query.is_empty()).then(|| list.query.clone()),
+        series_key: list.series.as_ref().map(|series| series.key.clone()),
+        tags: Some(filters.tags.clone()),
+        author: filters.author.clone(),
+        publisher: filters.publisher.clone(),
+        status: STATUSES[filters.status].map(str::to_string),
+        sort: Some(list.sort.0.to_string()),
+        order: Some(list.sort.1.to_string()),
+        limit: Some(PAGE_SIZE as i64),
+        offset: Some(offset),
+        favorite: filters.favorite,
+        min_rating: filters.min_rating,
+        collection: filters.collection.clone(),
+    };
+    (query, list.grouped(), list.seq)
+}
+
+fn keep_item_range(list: &ListState) -> std::ops::Range<usize> {
+    let columns = list.columns.max(1);
+    let (first, last) = list.visible;
+    let len = list.items.len();
+    first
+        .saturating_sub(KEEP_ROWS)
+        .saturating_mul(columns)
+        .min(len)..(last + KEEP_ROWS + 1).saturating_mul(columns).min(len)
+}
 
 impl Controller {
     /// 一覧を読み込み直す (`append` なら、表示中の一覧の続きを読んで末尾に加える)。
@@ -28,23 +58,8 @@ impl Controller {
             } else {
                 list.loading_more = true;
             }
-            let filters = &list.filters;
-            let query = QueryParams {
-                q: (!list.query.is_empty()).then(|| list.query.clone()),
-                series_key: list.series.as_ref().map(|series| series.key.clone()),
-                tags: Some(filters.tags.clone()),
-                author: filters.author.clone(),
-                publisher: filters.publisher.clone(),
-                status: STATUSES[filters.status].map(str::to_string),
-                sort: Some(list.sort.0.to_string()),
-                order: Some(list.sort.1.to_string()),
-                limit: Some(PAGE_SIZE),
-                offset: Some(if append { list.items.len() as i64 } else { 0 }),
-                favorite: filters.favorite,
-                min_rating: filters.min_rating,
-                collection: filters.collection.clone(),
-            };
-            (query, list.grouped(), list.seq)
+            let offset = if append { list.items.len() as i64 } else { 0 };
+            query_for(&list, offset)
         };
         background(
             &self.state,
@@ -61,6 +76,7 @@ impl Controller {
 
     fn books_loaded(self: &Rc<Self>, seq: u64, append: bool, result: Result<Loaded, UserError>) {
         let mut appended_from = 0;
+        let mut evicted = false;
         let then = {
             let mut list = self.list.borrow_mut();
             if append {
@@ -90,22 +106,35 @@ impl Controller {
                     list.groups.into_iter().map(Item::Group).collect(),
                 ),
             };
+            let then = list
+                .then
+                .take_if(|(then_seq, _)| *then_seq == seq)
+                .map(|(_, then)| then);
             // 件数は最初のページでだけ数えて返ってくる (続きのページでは None)
             if append {
-                appended_from = list.items.len();
-                list.items.extend(items);
+                appended_from = list.items.append_page(items);
+                let keep = keep_item_range(&list);
+                evicted = list.items.evict_outside(keep);
             } else {
-                list.replaced = std::mem::replace(&mut list.items, items);
-                list.replaced_total = list.total;
+                let next = ItemPages::from_first_page(items);
+                if then.is_some() {
+                    list.replaced = std::mem::replace(&mut list.items, next);
+                    list.replaced_total = list.total;
+                } else {
+                    list.items = next;
+                    list.replaced = ItemPages::default();
+                    list.replaced_total = 0;
+                }
                 list.loaded_seq = seq;
             }
             if let Some(total) = total {
                 list.total = usize::try_from(total).unwrap_or(0);
             }
-            list.then
-                .take_if(|(then_seq, _)| *then_seq == seq)
-                .map(|(_, then)| then)
+            then
         };
+        if evicted {
+            crate::memory::release_freed();
+        }
         if append {
             // 見えているカードは作り直さない
             let grid = Rc::clone(&self.grid.borrow());
@@ -125,10 +154,78 @@ impl Controller {
         }
         {
             let mut list = self.list.borrow_mut();
-            list.replaced = Vec::new();
+            list.replaced = ItemPages::default();
             list.replaced_total = 0;
         }
         self.maybe_load_more();
+    }
+
+    /// 見えている行とその前後に掛かるページが手元になければ DB から読み直し、離れた古いページは手放す
+    pub(super) fn ensure_visible_pages(self: &Rc<Self>) {
+        let (requests, evicted) = {
+            let mut list = self.list.borrow_mut();
+            if list.loaded_seq != list.seq || list.items.is_empty() {
+                return;
+            }
+            let keep = keep_item_range(&list);
+            list.items.touch_range(keep.clone());
+            let evicted = list.items.evict_outside(keep.clone());
+            let missing = list.items.missing_pages(keep);
+            let mut requests = Vec::with_capacity(missing.len());
+            for page in missing {
+                if list.items.mark_loading(page) {
+                    let (query, grouped, seq) = query_for(&list, (page * PAGE_SIZE) as i64);
+                    requests.push((page, query, grouped, seq));
+                }
+            }
+            (requests, evicted)
+        };
+        if evicted {
+            crate::memory::release_freed();
+        }
+        for (page, query, grouped, seq) in requests {
+            background(
+                &self.state,
+                move |state| {
+                    if grouped {
+                        crate::list_series_groups(state, query).map(Loaded::Groups)
+                    } else {
+                        crate::list_books(state, query).map(Loaded::Books)
+                    }
+                },
+                move |c, result| c.page_refetched(seq, page, result),
+            );
+        }
+    }
+
+    fn page_refetched(self: &Rc<Self>, seq: u64, page: usize, result: Result<Loaded, UserError>) {
+        let (restored, evicted) = {
+            let mut list = self.list.borrow_mut();
+            if seq != list.seq {
+                return;
+            }
+            let items: Vec<Item> = match result {
+                Ok(Loaded::Books(books)) => books.books.into_iter().map(Item::Book).collect(),
+                Ok(Loaded::Groups(groups)) => groups.groups.into_iter().map(Item::Group).collect(),
+                Err(err) => {
+                    eprintln!("hayate-library: 一覧のページを読み込めません: {err}");
+                    list.items.finish_loading(page);
+                    return;
+                }
+            };
+            let restored = list.items.insert_refetched(page, items);
+            let keep = keep_item_range(&list);
+            let evicted = list.items.evict_outside(keep);
+            (restored, evicted)
+        };
+        if evicted {
+            crate::memory::release_freed();
+        }
+        if let Some(range) = restored {
+            let grid = Rc::clone(&self.grid.borrow());
+            grid.refresh_range(range);
+            self.update_covers();
+        }
     }
 
     /// 見えている行が読み込んだ分の終わりに近ければ、続きを読む

@@ -169,6 +169,14 @@ pub(crate) fn ingest_reading_state(state: &AppState) -> CommandResult<bool> {
         (true, None) => stamp,
     };
     db::refresh_reading_state(&conn, &stamp, &snapshot).map_err(internal)?;
+    db::shrink_memory(&conn);
+    drop(conn);
+    drop(snapshot);
+    drop(history);
+    drop(marks);
+    drop(loaded);
+    // 大規模ライブラリの取り込みで使った一時メモリを OS に返す
+    crate::memory::release_freed();
     Ok(reading_changed || organization_changed)
 }
 

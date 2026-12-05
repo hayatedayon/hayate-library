@@ -105,6 +105,7 @@ impl Controller {
         let columns = self.list.borrow().columns.max(1);
         library.set_content_y(-((first / columns) as f32) * library.get_row_height());
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
         self.maybe_load_more();
     }

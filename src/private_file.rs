@@ -15,7 +15,7 @@
 //!   フォルダとファイルは本人だけが読み書きできるようにする
 
 use std::fs;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::{
@@ -517,9 +517,51 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for VersionSpyVisitor<'_, V> {
     }
 }
 
-/// ファイルを上限まで読み、シード `seed` で 1 パスでデシリアライズする。
+/// 読み取りバイト数を上限までに制限するラッパ。ファイル全体をメモリに載せずに上限を守る
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.exceeded {
+            return Err(io::Error::other("file size exceeded limit while reading"));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            // 上限ぴったりで EOF なら正常。1 バイトでも残っていれば上限超過
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? > 0 {
+                self.exceeded = true;
+                return Err(io::Error::other("file size exceeded limit while reading"));
+            }
+            return Ok(0);
+        }
+        let max = (buf.len() as u64).min(self.remaining) as usize;
+        let read = self.inner.read(&mut buf[..max])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+/// ファイルを上限までストリームで読み、シード `seed` で 1 パスでデシリアライズする。
+/// ファイル全体のバイト列をメモリに載せないため、大きな記録ファイルでもピークメモリを抑えられる。
 /// `known` が指定されているときは、最上位の `version` が `known` より新しければ `ReadError::Newer`。
-/// 正常なファイルでは JSON を 1 度しか解析せず、型が合わずに失敗したときだけ `newer_version` に回す
+/// 正常なファイルでは JSON を 1 度しか解析せず、型が合わずに失敗したときだけ `newer_version_in` に回す
 fn read_checked_with_seed<T, S>(
     file: &Path,
     max_bytes: u64,
@@ -540,32 +582,63 @@ where
     if meta.len() > max_bytes {
         return Err(ReadError::Unusable(format!("{} bytes", meta.len())));
     }
-    let data = fs::read(file).map_err(ReadError::Io)?;
+    let mut handle = fs::File::open(file).map_err(ReadError::Io)?;
+    let opened_meta = handle.metadata().map_err(ReadError::Io)?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ReadError::Unusable("not a regular file".into()));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(ReadError::Unusable(format!("{} bytes", opened_meta.len())));
+    }
+
+    const READ_BUF_BYTES: usize = 64 * 1024;
     let Some(known) = known else {
-        let mut de = serde_json::Deserializer::from_slice(&data);
-        return seed
+        let mut reader =
+            BufReader::with_capacity(READ_BUF_BYTES, LimitedReader::new(&handle, max_bytes));
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        return match seed
             .deserialize(&mut de)
             .and_then(|value| de.end().map(|()| Some(value)))
-            .map_err(|err| ReadError::Unusable(err.to_string()));
+        {
+            Ok(value) => Ok(value),
+            Err(_) if reader.get_ref().exceeded => {
+                Err(ReadError::Unusable(format!("over {max_bytes} bytes")))
+            }
+            Err(err) if err.is_io() => Err(ReadError::Io(err.into())),
+            Err(err) => Err(ReadError::Unusable(err.to_string())),
+        };
     };
+
     let mut seen = SeenVersion::None;
-    let mut de = serde_json::Deserializer::from_slice(&data);
+    let mut reader =
+        BufReader::with_capacity(READ_BUF_BYTES, LimitedReader::new(&handle, max_bytes));
+    let mut de = serde_json::Deserializer::from_reader(&mut reader);
     let result = seed
         .deserialize(VersionCheckingDeserializer {
             inner: &mut de,
             seen: &mut seen,
         })
         .and_then(|value| de.end().map(|()| value));
+    let exceeded = reader.get_ref().exceeded;
+    drop(reader);
     match result {
         Ok(value) => match seen {
             SeenVersion::Valid(found) if found > u64::from(known) => Err(ReadError::Newer(found)),
             _ => Ok(Some(value)),
         },
+        Err(_) if exceeded => Err(ReadError::Unusable(format!("over {max_bytes} bytes"))),
+        Err(err) if err.is_io() => Err(ReadError::Io(err.into())),
         Err(err) => {
             // 未知の形や型違いの欄が `version` より前にあった場合でも、正しい JSON で新しい版なら
             // `ReadError::Newer` として扱い、壊れたファイルと取り違えない
-            if let Some(found) = newer_version(&data, known) {
-                return Err(ReadError::Newer(found));
+            if handle.seek(SeekFrom::Start(0)).is_ok() {
+                let probe_reader = BufReader::with_capacity(
+                    READ_BUF_BYTES,
+                    LimitedReader::new(&handle, max_bytes),
+                );
+                if let Ok(Some(found)) = newer_version_in(probe_reader, known) {
+                    return Err(ReadError::Newer(found));
+                }
             }
             Err(ReadError::Unusable(err.to_string()))
         }
@@ -683,18 +756,14 @@ pub fn write_json_within<T: Serialize>(
     value: &T,
     max_bytes: u64,
 ) -> std::io::Result<()> {
-    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    if data.len() as u64 > max_bytes {
-        return Err(std::io::Error::other(format!(
-            "{} would be {} bytes, over its limit of {max_bytes}",
-            file.display(),
-            data.len()
-        )));
-    }
     if let Some(dir) = file.parent() {
         ensure_private_dir(dir)?;
     }
-    write_private_file_atomically(file, &data)
+    // 大きな記録を丸ごと Vec<u8> に載せず、一時ファイルへ直接ストリーミング書き出しする
+    replace_private_file(file, |temporary| {
+        write_json_to(temporary, value, max_bytes)?;
+        Ok(true)
+    })
 }
 
 /// 他の利用者に読まれないよう、本人だけが使えるディレクトリにする

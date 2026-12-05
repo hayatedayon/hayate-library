@@ -877,7 +877,9 @@ pub(crate) fn ingest_annotations(state: &AppState) -> CommandResult<bool> {
     let changed =
         ingest(&conn, library.path(), &state.shared_dir, sync.as_ref()).map_err(internal)?;
     if changed {
-        // 読み込んだ分のメモリ (初めての取り込みでは数十 MB) を、使い終えたら返す
+        // 読み込んだ分のページキャッシュとヒープ (初めての取り込みでは数十 MB) を、使い終えたら返す
+        crate::db::shrink_memory(&conn);
+        drop(conn);
         crate::memory::release_freed();
     }
     Ok(changed)

@@ -331,6 +331,12 @@ pub fn open_with_cache_kb(path: &Path, cache_kb: u32) -> rusqlite::Result<Connec
     Ok(conn)
 }
 
+/// 接続が使っていない SQLite のページキャッシュを解放する。取り込みやスキャンの後など、
+/// 大きな読み書きを終えた接続がキャッシュを握り続けないように呼ぶ
+pub fn shrink_memory(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+}
+
 /// 数字の並びを数値として比べるための並べ替えキー。キーを文字列として (BINARY で) 比べると
 /// 「1, 2, 11, 12」の順になる。
 ///

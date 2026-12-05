@@ -48,6 +48,9 @@ impl Wanted {
     }
 }
 
+/// 読めなかった表紙の記録の上限。壊れた表紙が多い大規模ライブラリでもメモリが際限なく増えないようにする
+const MAX_FAILED_COVERS: usize = 4096;
+
 #[derive(Default)]
 pub struct CoverImages {
     /// 今の枠の大きさ
@@ -101,6 +104,16 @@ impl CoverImages {
     pub fn keep_only(&mut self, keep: HashSet<i64>, want: &[i64]) -> Vec<i64> {
         self.images.retain(|id, _| keep.contains(id));
         self.pending.retain(|id, _| keep.contains(id));
+        if self.images.capacity() > 256
+            && self.images.capacity() > self.images.len().saturating_mul(4)
+        {
+            self.images.shrink_to_fit();
+        }
+        if self.pending.capacity() > 256
+            && self.pending.capacity() > self.pending.len().saturating_mul(4)
+        {
+            self.pending.shrink_to_fit();
+        }
         let size = self.size;
         let missing: Vec<i64> = want
             .iter()
@@ -131,6 +144,9 @@ impl CoverImages {
             }
             Some(_) => false,
             None => {
+                if self.failed.len() >= MAX_FAILED_COVERS {
+                    self.failed.clear();
+                }
                 self.failed.insert(id);
                 false
             }

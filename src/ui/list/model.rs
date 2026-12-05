@@ -91,7 +91,46 @@ impl GridModel {
 
     /// `rows` の範囲の外の行のカードを手放す (表紙を手放す範囲と同じにする)
     pub(super) fn keep_rows(&self, rows: std::ops::RangeInclusive<usize>) {
-        self.rows.borrow_mut().retain(|row, _| rows.contains(row));
+        let mut map = self.rows.borrow_mut();
+        map.retain(|row, _| rows.contains(row));
+        if map.capacity() > 64 && map.capacity() > map.len().saturating_mul(4) {
+            map.shrink_to_fit();
+        }
+    }
+
+    /// 追い出されていたページを再取得したとき、その範囲に掛かる実体化済みの行だけ差し替える
+    pub(super) fn refresh_range(&self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let columns = self.list.borrow().columns.max(1);
+        let first_row = range.start / columns;
+        let last_row = (range.end - 1) / columns;
+        let rows: Vec<(usize, Rc<VecModel<Card>>)> = self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|(&row, _)| row >= first_row && row <= last_row)
+            .map(|(&row, cards)| (row, Rc::clone(cards)))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let list = self.list.borrow();
+        let images = self.images.borrow();
+        for (row, cards) in rows {
+            let start = row * columns;
+            let end = (start + columns).min(list.items.len());
+            for (column, index) in (start..end).enumerate() {
+                if index < range.start || index >= range.end || column >= cards.row_count() {
+                    continue;
+                }
+                if let Some(item) = list.items.get(index) {
+                    let image = item.cover_id().and_then(|id| images.get(id));
+                    cards.set_row_data(column, card(index, item, image));
+                }
+            }
+        }
     }
 
     /// いま画面用に作って持っている行のカードだけを作り直す (表示言語を変えたとき。
@@ -111,9 +150,14 @@ impl GridModel {
             let end = (start + columns).min(list.items.len());
             for (column, index) in (start..end).enumerate() {
                 if column < cards.row_count() {
-                    let item = &list.items[index];
-                    let image = item.cover_id().and_then(|id| images.get(id));
-                    cards.set_row_data(column, card(index, item, image));
+                    let next = match list.items.get(index) {
+                        Some(item) => {
+                            let image = item.cover_id().and_then(|id| images.get(id));
+                            card(index, item, image)
+                        }
+                        None => placeholder_card(index),
+                    };
+                    cards.set_row_data(column, next);
                 }
             }
         }
@@ -121,10 +165,17 @@ impl GridModel {
 
     fn make_card(&self, index: usize) -> Option<Card> {
         let list = self.list.borrow();
+        if index >= list.items.len() {
+            return None;
+        }
         let images = self.images.borrow();
-        let item = list.items.get(index)?;
-        let image = item.cover_id().and_then(|id| images.get(id));
-        Some(card(index, item, image))
+        Some(match list.items.get(index) {
+            Some(item) => {
+                let image = item.cover_id().and_then(|id| images.get(id));
+                card(index, item, image)
+            }
+            None => placeholder_card(index),
+        })
     }
 }
 
@@ -151,10 +202,12 @@ impl Model for GridModel {
             }
             let end = (start + columns).min(list.items.len());
             (start..end)
-                .map(|index| {
-                    let item = &list.items[index];
-                    let image = item.cover_id().and_then(|id| images.get(id));
-                    card(index, item, image)
+                .map(|index| match list.items.get(index) {
+                    Some(item) => {
+                        let image = item.cover_id().and_then(|id| images.get(id));
+                        card(index, item, image)
+                    }
+                    None => placeholder_card(index),
                 })
                 .collect()
         };
@@ -167,6 +220,14 @@ impl Model for GridModel {
 
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.notify
+    }
+}
+
+/// 追い出されたページを DB から読み直している一瞬だけ出す空のカード
+fn placeholder_card(index: usize) -> Card {
+    Card {
+        index: index as i32,
+        ..Card::default()
     }
 }
 

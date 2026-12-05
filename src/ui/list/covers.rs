@@ -8,13 +8,12 @@ use slint::ComponentHandle;
 
 use super::super::images;
 use super::super::{Controller, Library};
-use super::*;
 use crate::cover_store;
 
 /// 見えている行の前後で、表紙を読んでおく行の数
 const PRELOAD_ROWS: usize = 2;
 /// 見えている行の前後で、表紙を手放さずに持っておく行の数
-const KEEP_ROWS: usize = 6;
+pub(super) const KEEP_ROWS: usize = 6;
 
 impl Controller {
     /// 並べ方 (1 行の枚数・カードの幅) を状態と表紙キャッシュに映す。列数が変わったら true
@@ -49,6 +48,7 @@ impl Controller {
             self.reset_rows();
         }
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
         self.maybe_load_more();
     }
@@ -77,7 +77,11 @@ impl Controller {
                 from.saturating_mul(columns).min(len)..(to + 1).saturating_mul(columns).min(len)
             };
             let push_ids = |range: std::ops::Range<usize>, out: &mut Vec<i64>| {
-                out.extend(list.items[range].iter().filter_map(Item::cover_id));
+                out.extend(
+                    list.items
+                        .range_loaded(range)
+                        .filter_map(|(_, item)| item.cover_id()),
+                );
             };
             // 見えている行を先に、次に下 (スクロールしていく先)、最後に上の先読みの行
             let want_rows = (last - first + 1) + PRELOAD_ROWS * 2;
@@ -91,9 +95,10 @@ impl Controller {
                 );
             }
             let keep_range = first.saturating_sub(KEEP_ROWS)..=last + KEEP_ROWS;
-            let keep: HashSet<i64> = list.items[rows(*keep_range.start(), *keep_range.end())]
-                .iter()
-                .filter_map(Item::cover_id)
+            let keep: HashSet<i64> = list
+                .items
+                .range_loaded(rows(*keep_range.start(), *keep_range.end()))
+                .filter_map(|(_, item)| item.cover_id())
                 .collect();
             (want, keep, keep_range)
         };
@@ -150,11 +155,10 @@ impl Controller {
                 .saturating_mul(columns)
                 .min(len);
             let end = (last + KEEP_ROWS + 1).saturating_mul(columns).min(len);
-            list.items[start..end]
-                .iter()
-                .enumerate()
+            list.items
+                .range_loaded(start..end)
                 .filter(|(_, item)| item.cover_id() == Some(id))
-                .map(|(offset, _)| start + offset)
+                .map(|(index, _)| index)
                 .collect()
         };
         let grid = Rc::clone(&self.grid.borrow());
