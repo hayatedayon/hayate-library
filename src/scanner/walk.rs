@@ -118,11 +118,19 @@ fn visit(dir: &Path, depth: usize) -> Listing {
             listing.items.push(Item::File(path));
         }
     }
+    if subdirs.is_empty() {
+        return listing;
+    }
     // NAS のように 1 回ごとの遅延が大きい環境のため、フォルダは並べて読む
     let nested: Vec<Listing> = subdirs
         .into_par_iter()
         .map(|subdir| visit(&subdir, depth + 1))
         .collect();
+    // 必要な容量を先に確保し、再確保による一時的な倍増と余剰容量を抑える
+    let extra_items: usize = nested.iter().map(|child| child.items.len()).sum();
+    let extra_unreadable: usize = nested.iter().map(|child| child.unreadable.len()).sum();
+    listing.items.reserve_exact(extra_items);
+    listing.unreadable.reserve_exact(extra_unreadable);
     for child in nested {
         listing.items.extend(child.items);
         listing.unreadable.extend(child.unreadable);

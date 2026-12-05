@@ -27,8 +27,6 @@ pub mod opf;
 pub mod walk;
 pub mod zipbook;
 
-use std::borrow::Cow;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -227,34 +225,42 @@ pub fn scan_with_connection(
     // 別のライブラリのキャッシュが残っていれば消す
     db::ensure_cache_matches_library(conn, root)?;
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(SCAN_THREADS)
-        .build()
-        .map_err(|err| ScanError::ThreadPool(err.to_string()))?;
+    let mut pool = Some(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(SCAN_THREADS)
+            .build()
+            .map_err(|err| ScanError::ThreadPool(err.to_string()))?,
+    );
 
     let listing = pool
+        .as_ref()
+        .unwrap()
         .install(|| walk::list_books(root))
         .ok_or(ScanError::LibraryUnavailable)?;
-    let items = listing.items;
+    let mut items = Some(listing.items);
+    let unreadable = listing.unreadable;
+    let total = items.as_ref().unwrap().len();
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
-    if items.is_empty() && existing > 0 {
+    if total == 0 && existing > 0 {
         return Err(ScanError::LibraryLooksEmpty);
     }
 
     let mut progress = ScanProgress {
-        total: items.len(),
+        total,
         ..ScanProgress::default()
     };
 
     let mut walk = || -> Result<(), ScanError> {
-        for chunk in items.chunks(CHUNK_SIZE) {
+        let pool_ref = pool.as_ref().unwrap();
+        let items_ref = items.as_deref().unwrap();
+        for chunk in items_ref.chunks(CHUNK_SIZE) {
             // 初回スキャン (キャッシュが空) では既存の行を引く問い合わせを省く
             let cached = if existing == 0 {
                 (0..chunk.len()).map(|_| None).collect()
             } else {
                 load_cached(conn, chunk)?
             };
-            let results: Vec<Result<Option<BookRow>, String>> = pool.install(|| {
+            let results: Vec<Result<Option<BookRow>, String>> = pool_ref.install(|| {
                 chunk
                     .par_iter()
                     .zip(cached.into_par_iter())
@@ -323,6 +329,11 @@ pub fn scan_with_connection(
             tx.commit()?;
             on_progress(&progress);
         }
+        // FTS5 の一括再構築やシリーズ集計と重ならないよう、走査スレッドと不要な一覧を先に手放す
+        pool.take();
+        if existing == 0 {
+            items.take();
+        }
         Ok(())
     };
 
@@ -332,15 +343,17 @@ pub fn scan_with_connection(
     } else {
         walk()?;
     }
+    pool.take();
 
     // 今回の走査で見なかった行 = ライブラリから消えた本。
-    // 削除とまとめ直しを1つのトランザクションにして、一覧に途中の状態を見せない
-    let seen: HashSet<Cow<'_, str>> = items
-        .iter()
-        .map(|item| item.path().to_string_lossy())
-        .collect();
+    // 削除とまとめ直しを1つのトランザクションにして、一覧に途中の状態を見せない。
+    // 走査一覧はソート済みなので HashSet を別途作らず二分探索で照合し、シリーズ集計の前に解放する
     let tx = conn.unchecked_transaction()?;
-    progress.removed = remove_unseen(&tx, &seen, &listing.unreadable)?;
+    if let Some(items) = items.take() {
+        progress.removed = remove_unseen(&tx, &items, &unreadable)?;
+        drop(items);
+    }
+    drop(unreadable);
     if progress.removed > 0 {
         db::drop_orphan_tags(&tx)?;
     }
@@ -380,19 +393,31 @@ fn load_cached(conn: &Connection, items: &[Item]) -> rusqlite::Result<Vec<Option
 }
 
 /// 今回の走査で見なかった本 (ライブラリから消えた本) を消し、消した数を返す。
-/// 中を読めなかったフォルダの下にある本は、消えたとみなさずに残す
+/// 中を読めなかったフォルダの下にある本は、消えたとみなさずに残す。
+/// `items` は `walk::list_books` が `Path` 順に並べてある前提で二分探索する
 fn remove_unseen(
     conn: &Connection,
-    seen: &HashSet<Cow<'_, str>>,
+    items: &[Item],
     unreadable: &[PathBuf],
 ) -> rusqlite::Result<usize> {
+    // 非 UTF-8 パスは DB に置換文字 (to_string_lossy) で入っているため、稀な該当項目だけ別に持つ
+    let non_utf8: Vec<String> = items
+        .iter()
+        .filter(|item| item.path().to_str().is_none())
+        .map(|item| item.path().to_string_lossy().into_owned())
+        .collect();
+
     let mut gone = Vec::new();
     {
         let mut stmt = conn.prepare("SELECT id, path FROM books")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let path = row.get_ref(1)?.as_str()?;
-            if seen.contains(path) {
+            if items
+                .binary_search_by(|item| item.path().cmp(Path::new(path)))
+                .is_ok()
+                || (!non_utf8.is_empty() && non_utf8.iter().any(|p| p == path))
+            {
                 continue;
             }
             if unreadable
