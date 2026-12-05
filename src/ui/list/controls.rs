@@ -246,6 +246,43 @@ impl Controller {
         }
     }
 
+    /// 読書状態の取り込みで並びや絞り込み結果が変わりうる一覧なら、取得世代を進めて先頭から
+    /// 読み直す (読み直したら true)。選択中のカードがあれば本・シリーズの識別子で位置を復元する
+    pub(in crate::ui) fn reload_for_reading_change(self: &Rc<Self>) -> bool {
+        let selected = self.window.global::<Library>().get_selected_index();
+        let (needs_reload, selected_key) = {
+            let list = self.list.borrow();
+            let key = usize::try_from(selected)
+                .ok()
+                .and_then(|index| list.items.get(index))
+                .map(Item::key);
+            (list.needs_reload_on_reading_change(), key)
+        };
+        if !needs_reload {
+            return false;
+        }
+        self.load_books(
+            false,
+            Some(Box::new(move |c: &Rc<Controller>| {
+                let restored = selected_key
+                    .as_ref()
+                    .and_then(|key| c.list.borrow().items.find_index_by_key(key));
+                if let Some(index) = restored {
+                    c.window
+                        .global::<Library>()
+                        .set_selected_index(index as i32);
+                    c.scroll_into_view(index);
+                } else {
+                    c.scroll_to_top();
+                }
+                c.sync_visible_rows();
+                c.ensure_visible_pages();
+                c.update_covers();
+            })),
+        );
+        true
+    }
+
     /// 選択肢の番号 (先頭は「すべて」) を名前にする
     pub(super) fn choice_name(
         &self,

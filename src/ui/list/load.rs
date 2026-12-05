@@ -44,6 +44,45 @@ fn keep_item_range(list: &ListState) -> std::ops::Range<usize> {
         .min(len)..(last + KEEP_ROWS + 1).saturating_mul(columns).min(len)
 }
 
+impl ListState {
+    /// 現在の表示範囲に掛かる欠損ページの再取得計画を作り、離れた古いページを上限内に追い出す
+    pub(super) fn plan_visible_page_refetches(
+        &mut self,
+    ) -> (Vec<(usize, QueryParams, bool, u64)>, bool) {
+        if self.loaded_seq != self.seq || self.items.is_empty() {
+            return (Vec::new(), false);
+        }
+        let keep = keep_item_range(self);
+        self.items.touch_range(keep.clone());
+        let evicted = self.items.evict_outside(keep.clone());
+        let missing = self.items.missing_pages(keep);
+        let mut requests = Vec::with_capacity(missing.len());
+        for page in missing {
+            if self.items.mark_loading(page) {
+                let (query, grouped, seq) = query_for(self, (page * PAGE_SIZE) as i64);
+                requests.push((page, query, grouped, seq));
+            }
+        }
+        (requests, evicted)
+    }
+
+    /// ページ再取得の結果を世代確認のうえ反映する。世代が古ければ破棄する
+    pub(super) fn apply_refetched_page(
+        &mut self,
+        seq: u64,
+        page: usize,
+        items: Vec<Item>,
+    ) -> (Option<std::ops::Range<usize>>, bool) {
+        if seq != self.seq {
+            return (None, false);
+        }
+        let restored = self.items.insert_refetched(page, items);
+        let keep = keep_item_range(self);
+        let evicted = self.items.evict_outside(keep);
+        (restored, evicted)
+    }
+}
+
 impl Controller {
     /// 一覧を読み込み直す (`append` なら、表示中の一覧の続きを読んで末尾に加える)。
     /// 読み込み直したら `then` を呼ぶ
@@ -162,24 +201,7 @@ impl Controller {
 
     /// 見えている行とその前後に掛かるページが手元になければ DB から読み直し、離れた古いページは手放す
     pub(super) fn ensure_visible_pages(self: &Rc<Self>) {
-        let (requests, evicted) = {
-            let mut list = self.list.borrow_mut();
-            if list.loaded_seq != list.seq || list.items.is_empty() {
-                return;
-            }
-            let keep = keep_item_range(&list);
-            list.items.touch_range(keep.clone());
-            let evicted = list.items.evict_outside(keep.clone());
-            let missing = list.items.missing_pages(keep);
-            let mut requests = Vec::with_capacity(missing.len());
-            for page in missing {
-                if list.items.mark_loading(page) {
-                    let (query, grouped, seq) = query_for(&list, (page * PAGE_SIZE) as i64);
-                    requests.push((page, query, grouped, seq));
-                }
-            }
-            (requests, evicted)
-        };
+        let (requests, evicted) = self.list.borrow_mut().plan_visible_page_refetches();
         if evicted {
             crate::memory::release_freed();
         }
@@ -213,10 +235,7 @@ impl Controller {
                     return;
                 }
             };
-            let restored = list.items.insert_refetched(page, items);
-            let keep = keep_item_range(&list);
-            let evicted = list.items.evict_outside(keep);
-            (restored, evicted)
+            list.apply_refetched_page(seq, page, items)
         };
         if evicted {
             crate::memory::release_freed();
@@ -390,5 +409,305 @@ impl Controller {
                 list.continue_volume = volume;
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use rusqlite::params;
+
+    use super::super::pages::MAX_CACHED_PAGES;
+    use super::*;
+    use crate::library::{list_books, ListQuery};
+    use crate::ui::preferences::Preferences;
+
+    fn test_list() -> ListState {
+        let dir = tempfile::tempdir().unwrap();
+        ListState::new(&Preferences::load(dir.path()))
+    }
+
+    fn setup_books_db(count: usize) -> rusqlite::Connection {
+        let mut conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..count {
+            let path = format!("Author/Book {i:04}");
+            let epub = format!("Author/Book {i:04}/book.epub");
+            let title = format!("Book {i:04}");
+            tx.execute(
+                "INSERT INTO books (path, epub_path, title, authors, group_key, group_series)
+                 VALUES (?1, ?2, ?3, 'Author', '', '')",
+                params![path, epub, title],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        conn
+    }
+
+    fn fetch_page(conn: &rusqlite::Connection, query: QueryParams) -> (usize, Vec<Item>) {
+        let parsed = ListQuery::new(query);
+        let result = list_books(conn, &parsed).unwrap();
+        let total = usize::try_from(result.total.unwrap_or(0)).unwrap_or(0);
+        let items = result.books.into_iter().map(Item::Book).collect();
+        (total, items)
+    }
+
+    fn reload_first_page(list: &mut ListState, conn: &rusqlite::Connection) {
+        list.seq += 1;
+        list.parent = None;
+        let (query, _, seq) = query_for(list, 0);
+        let (total, items) = fetch_page(conn, query);
+        list.items = ItemPages::from_first_page(items);
+        list.total = total;
+        list.loaded_seq = seq;
+        list.visible = (0, 0);
+    }
+
+    fn scroll_and_load_all(list: &mut ListState, conn: &rusqlite::Connection) {
+        list.columns = 5;
+        while list.items.len() < list.total {
+            let last_row = list.items.len().saturating_sub(1) / list.columns;
+            list.visible = (last_row, last_row);
+            let offset = list.items.len() as i64;
+            let (query, _, seq) = query_for(list, offset);
+            let (_, items) = fetch_page(conn, query);
+            assert_eq!(seq, list.seq);
+            list.items.append_page(items);
+            let keep = keep_item_range(list);
+            list.items.evict_outside(keep);
+            assert!(list.items.cached_page_count() <= MAX_CACHED_PAGES);
+        }
+    }
+
+    /// 末尾から先頭へ、先頭から末尾へ往復スクロールしながら全件の ID を集める
+    fn collect_all_ids_by_scrolling(list: &mut ListState, conn: &rusqlite::Connection) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(list.total);
+        let total_pages = list.total.div_ceil(PAGE_SIZE);
+        for page in 0..total_pages {
+            let row = (page * PAGE_SIZE) / list.columns;
+            list.visible = (row, row + 1);
+            let (requests, _) = list.plan_visible_page_refetches();
+            for (missing_page, query, _, seq) in requests {
+                let (_, items) = fetch_page(conn, query);
+                let _ = list.apply_refetched_page(seq, missing_page, items);
+                assert!(list.items.cached_page_count() <= MAX_CACHED_PAGES);
+            }
+            let start = page * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(list.total);
+            for index in start..end {
+                let item = list
+                    .items
+                    .get(index)
+                    .unwrap_or_else(|| panic!("index {index} must be loaded"));
+                ids.push(item.book().id);
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn reloads_without_duplicates_or_gaps_after_reading_in_last_read_order() {
+        let count = (MAX_CACHED_PAGES + 1) * PAGE_SIZE; // 1,700 冊
+        let conn = setup_books_db(count);
+        // 初期状態: 0 番が最も新しく、1699 番が最も古い
+        for i in 0..count {
+            let epub = format!("Author/Book {i:04}/book.epub");
+            let minute = (count - i) as u32;
+            let ts = format!(
+                "2026-01-{:02}T{:02}:{:02}:00Z",
+                1 + minute / 1440,
+                (minute / 60) % 24,
+                minute % 60
+            );
+            conn.execute(
+                "INSERT INTO reading_state (epub_path, progress, finished, last_read_at)
+                 VALUES (?1, 0.5, 0, ?2)",
+                params![epub, ts],
+            )
+            .unwrap();
+        }
+
+        let mut list = test_list();
+        list.group_series = false;
+        list.sort = ("last_read_at", "desc");
+        reload_first_page(&mut list, &conn);
+        scroll_and_load_all(&mut list, &conn);
+        // 末尾までスクロールしたので先頭ページはキャッシュから外れている
+        assert!(list.items.get(0).is_none());
+
+        // 末尾側の本を Reader で読んだ状態を反映
+        let tail_epub = format!("Author/Book {:04}/book.epub", count - 1);
+        let tail_id: i64 = conn
+            .query_row(
+                "SELECT id FROM books WHERE epub_path = ?1",
+                params![tail_epub],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE reading_state SET last_read_at = '2026-12-01T00:00:00Z' WHERE epub_path = ?1",
+            params![tail_epub],
+        )
+        .unwrap();
+
+        assert!(list.needs_reload_on_reading_change());
+        let old_seq = list.seq;
+        // 読書状態取り込み時は世代を進めて一覧を読み直す
+        reload_first_page(&mut list, &conn);
+        assert!(list.seq > old_seq);
+        // 古い世代のページ再取得結果が届いても無視される
+        assert!(list
+            .apply_refetched_page(old_seq, 0, Vec::new())
+            .0
+            .is_none());
+
+        // 末尾まで読んでから先頭へ往復しても重複・欠落が起きない
+        scroll_and_load_all(&mut list, &conn);
+        let ids = collect_all_ids_by_scrolling(&mut list, &conn);
+        assert_eq!(ids.len(), count);
+        assert_eq!(ids[0], tail_id);
+        let unique: HashSet<i64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), count);
+    }
+
+    #[test]
+    fn reloads_without_duplicates_or_gaps_under_reading_status_filter() {
+        let count = (MAX_CACHED_PAGES + 1) * PAGE_SIZE; // 1,700 冊 (すべて未読)
+        let conn = setup_books_db(count);
+
+        let mut list = test_list();
+        list.group_series = false;
+        list.sort = ("title", "asc");
+        list.filters.status = 1; // unread
+        reload_first_page(&mut list, &conn);
+        scroll_and_load_all(&mut list, &conn);
+        assert!(list.items.get(0).is_none());
+
+        // 末尾側の 1 冊を読了にする
+        let finished_epub = format!("Author/Book {:04}/book.epub", count - 1);
+        let finished_id: i64 = conn
+            .query_row(
+                "SELECT id FROM books WHERE epub_path = ?1",
+                params![finished_epub],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO reading_state (epub_path, progress, finished, last_read_at)
+             VALUES (?1, 1.0, 1, '2026-12-01T00:00:00Z')",
+            params![finished_epub],
+        )
+        .unwrap();
+
+        assert!(list.needs_reload_on_reading_change());
+        reload_first_page(&mut list, &conn);
+        assert_eq!(list.total, count - 1);
+
+        scroll_and_load_all(&mut list, &conn);
+        let ids = collect_all_ids_by_scrolling(&mut list, &conn);
+        assert_eq!(ids.len(), count - 1);
+        assert!(!ids.contains(&finished_id));
+        let unique: HashSet<i64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), count - 1);
+    }
+
+    #[test]
+    fn keeps_card_updates_when_order_and_filter_do_not_depend_on_reading_state() {
+        let mut list = test_list();
+        list.sort = ("title", "asc");
+        list.filters = Filters::default();
+        assert!(!list.needs_reload_on_reading_change());
+    }
+
+    #[test]
+    fn refetches_missing_parent_page_after_returning_from_series() {
+        let count = (MAX_CACHED_PAGES + 1) * PAGE_SIZE; // 1,700 冊
+        let conn = setup_books_db(count);
+
+        let mut list = test_list();
+        list.group_series = false;
+        list.sort = ("title", "asc");
+        reload_first_page(&mut list, &conn);
+        scroll_and_load_all(&mut list, &conn);
+        // ページ 0 がキャッシュから外れている
+        assert!(list.items.get(0).is_none());
+
+        // 先頭付近に戻ってページ 0 の再取得を開始したまま保留する
+        list.visible = (0, 1);
+        let (pending_requests, _) = list.plan_visible_page_refetches();
+        assert_eq!(pending_requests.len(), 1);
+        let (pending_page, pending_query, _, old_seq) =
+            pending_requests.into_iter().next().unwrap();
+        assert_eq!(pending_page, 0);
+
+        // 再取得の完了を待たずにシリーズを開き、親一覧を退避する
+        list.seq += 1;
+        list.replaced = std::mem::take(&mut list.items);
+        list.replaced_total = list.total;
+        list.loaded_seq = list.seq;
+        list.save_parent(0.0, 0);
+
+        // 古い世代のページ 0 の取得結果が届いても、世代不一致で破棄される
+        let (_, stale_items) = fetch_page(&conn, pending_query);
+        assert!(list
+            .apply_refetched_page(old_seq, pending_page, stale_items)
+            .0
+            .is_none());
+
+        // シリーズから親一覧へ戻る
+        let parent = list.parent.take().unwrap();
+        list.restore_parent(parent);
+        assert!(list.items.get(0).is_none());
+
+        // 前の世代の取得中フラグが消えているので、欠けていたページ 0 が現世代で再要求される
+        let (retry_requests, _) = list.plan_visible_page_refetches();
+        assert_eq!(retry_requests.len(), 1);
+        let (retry_page, retry_query, _, current_seq) = retry_requests.into_iter().next().unwrap();
+        assert_eq!(retry_page, 0);
+        assert_eq!(current_seq, list.seq);
+
+        let (_, fresh_items) = fetch_page(&conn, retry_query);
+        let restored = list
+            .apply_refetched_page(current_seq, retry_page, fresh_items)
+            .0;
+        assert_eq!(restored, Some(0..PAGE_SIZE));
+        assert!(list.items.get(0).is_some());
+    }
+
+    #[test]
+    fn finds_book_and_series_index_by_key_after_reload() {
+        let mut pages = ItemPages::default();
+        let make_book = |id: i64| crate::library::BookSummary {
+            id,
+            title: format!("Book {id}"),
+            authors: String::new(),
+            creators: Vec::new(),
+            publisher: String::new(),
+            series: String::new(),
+            series_index: None,
+            tags: Vec::new(),
+            published_date: String::new(),
+            has_cover: false,
+            format: "epub".into(),
+            reading: None,
+        };
+        pages.append_page(vec![
+            Item::Book(make_book(10)),
+            Item::Group(crate::library::SeriesGroup {
+                series: Some("Series A".into()),
+                series_key: Some("series-a".into()),
+                book_count: 3,
+                book: make_book(20),
+            }),
+        ]);
+        assert_eq!(pages.find_index_by_key(&ItemKey::Book(10)), Some(0));
+        assert_eq!(
+            pages.find_index_by_key(&ItemKey::Series("series-a".into())),
+            Some(1)
+        );
+        assert_eq!(pages.find_index_by_key(&ItemKey::Book(999)), None);
     }
 }

@@ -40,7 +40,7 @@ impl Controller {
     }
 
     /// `index` 番目のカードが見えるようにスクロールする
-    fn scroll_into_view(&self, index: usize) {
+    pub(super) fn scroll_into_view(&self, index: usize) {
         let library = self.window.global::<Library>();
         let columns = self.list.borrow().columns.max(1);
         let row_height = library.get_row_height();

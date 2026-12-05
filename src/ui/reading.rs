@@ -85,11 +85,13 @@ impl Controller {
             });
     }
 
-    /// 取り込んで読書状態が変わったので、表示を直す
+    /// 取り込んで読書状態が変わったので、表示を直す。並びや絞り込みの結果が変わりうる一覧は
+    /// 取得世代を進めて読み直し、変わらない一覧はカード単位で差し替える
     pub(super) fn reading_states_changed(self: &Rc<Self>) {
-        self.refresh_readings();
+        if !self.reload_for_reading_change() {
+            self.refresh_readings();
+        }
         self.load_collections();
-        self.reload_organization_filter();
         self.load_shelf();
         self.reload_detail();
     }

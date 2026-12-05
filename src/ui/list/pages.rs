@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::Item;
+use super::{Item, ItemKey};
 
 /// 1 ページあたりの件数 (SQL の LIMIT / OFFSET と揃える)
 pub(super) const PAGE_SIZE: usize = 100;
@@ -129,6 +129,23 @@ impl ItemPages {
     /// 再読み込みに失敗した・打ち切った印を外す
     pub(super) fn finish_loading(&mut self, page: usize) {
         self.loading.remove(&page);
+    }
+
+    /// 前の世代で残っていた再読み込み中の印をすべて消す
+    pub(super) fn clear_loading(&mut self) {
+        self.loading.clear();
+    }
+
+    /// 保持中のページから、本またはシリーズの識別子が一致する項目の位置を探す
+    pub(super) fn find_index_by_key(&self, key: &ItemKey) -> Option<usize> {
+        self.iter_loaded()
+            .filter_map(|(index, item)| (item.key() == *key).then_some(index))
+            .min()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_page_count(&self) -> usize {
+        self.pages.len()
     }
 
     /// `range` に掛かるキャッシュ済みページの最終使用時刻を進める
