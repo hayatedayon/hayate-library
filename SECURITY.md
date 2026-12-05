@@ -48,7 +48,7 @@ Release files come with signed build provenance from GitHub Actions and a `SHA25
 sha256sum --check --ignore-missing SHA256SUMS.txt
 
 # GitHub Actions でビルドされたことを確認する / Confirm the file was built by GitHub Actions
-gh attestation verify hayate-library_0.1.0_amd64.deb --repo hayatedayon/hayate-library
+gh attestation verify hayate-library-0.1.1-linux-x64.deb --repo hayatedayon/hayate-library
 ```
 
 Windows では `Get-FileHash <ファイル名>` で表示される値を `SHA256SUMS.txt` と比べてください。
@@ -61,8 +61,8 @@ The SBOM can be checked with the same kind of attestation. The release's `hayate
 
 ```sh
 # このファイルの SBOM を GitHub Actions が証明していることを確認する / Confirm GitHub Actions attested an SBOM for this file
-gh attestation verify hayate-library_0.1.0_amd64.deb --repo hayatedayon/hayate-library --predicate-type https://cyclonedx.org/bom
+gh attestation verify hayate-library-0.1.1-linux-x64.deb --repo hayatedayon/hayate-library --predicate-type https://cyclonedx.org/bom
 
 # 添付の SBOM がビルドの成果物であることを確認する / Confirm the attached SBOM is a build output
-gh attestation verify hayate-library-0.1.0-linux-x64.cdx.json --repo hayatedayon/hayate-library
+gh attestation verify hayate-library-0.1.1-linux-x64.cdx.json --repo hayatedayon/hayate-library
 ```

@@ -19,6 +19,7 @@ APP = {
     # 「製品の画面で語る」骨組み (build.py)。差し色は本棚の布の緑 (文字とのコントラスト比は明暗とも 4.5:1 以上)
     "layout": "showcase",
     "key": "library",
+    "wordmark_accent": "#ff5b3a",
     "accent": {"light": {"accent": "#bd3017", "btn_bg": "#bd3017", "btn_ink": "#ffffff"},  # アイコンの暗い面の朱赤 #d8391c を少し濃く。和紙の地・帯・カードの上で 4.65:1 以上、白い文字は 5.8:1
                "dark": {"accent": "#ff7a5e", "btn_bg": "#ff7a5e", "btn_ink": "#1a0a06"}},  # アイコンの明るい面 #ff5b3a を少し明るく。墨の地・帯・カードの上で 6.1:1 以上
     "series": [
@@ -221,7 +222,7 @@ def main_showcase(lang: str, imgs: dict) -> str:
     detail = DETAIL_LABELS[lang]
 
     hero_image = {**imgs["library"], "alt": imgs["library-mobile"]["alt"]}
-    hero = (f'<section class="band hero-band"><div class="wrap"><p class="eyebrow"><img src="{{base}}assets/series-library.svg" width="112" height="112" alt="">{t["name"]}</p>'
+    hero = (f'<section class="band hero-band"><div class="wrap"><p class="eyebrow"><img src="{{base}}assets/series-library.svg" width="112" height="112" alt=""><span>Hayate <span class="wordmark-accent">Library</span></span></p>'
             f'<h1>{ph_html(t["headline"])}</h1><p class="sub kind">{ph(t["kind"])}</p>{download_buttons(lang)}'
             f'{figure(hero_image, "", "hero-shot", lazy=False, narrow=imgs["library-mobile"])}</div></section>')
     # 要点の「ネットワーク通信をしない」に、ローカルで完結する特長の説明を付ける

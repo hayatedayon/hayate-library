@@ -1,7 +1,7 @@
 {
   "name": "hayate-library",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lightweight cross-platform bookshelf for e-book library folders that opens books in your own reader",
   "license": "MIT",
   "type": "module",

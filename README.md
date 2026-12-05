@@ -27,6 +27,8 @@ Windows・macOS・Linux に対応した軽量なアプリです。
 
 [リリースページ](https://github.com/hayatedayon/hayate-library/releases/latest)から、お使いの OS に合うファイルをダウンロードしてください。
 
+0.1.1 以降の配布ファイル名には、アプリ名、バージョン、OS、CPU の順に情報が並びます。Windows のインストーラには `-setup`、ポータブル版には `-portable` が付きます。Mac は Apple シリコン向けが `macos-arm64`、Intel 向けが `macos-x64` です。ポータブル版は Windows なら `-portable.zip`、Linux なら `-portable.tar.gz` を選びます。
+
 | OS | ファイル | 必要環境 |
 | --- | --- | --- |
 | Windows（x64） | `.msi` または `.exe`（NSIS インストーラ） | Windows 10 以降 |
