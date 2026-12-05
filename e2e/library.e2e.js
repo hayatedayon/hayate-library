@@ -964,8 +964,23 @@ describe("controls", () => {
     // 表紙が届くたびに行のカードを作り直すと、押そうとしたカードが消え、マウスを乗せた強調も消える
     await app.pick("表示", "表紙 (小)");
     await app.pick("表示", "表紙 (中)");
-    const cards = await app.findAll({ type: "BookCard" });
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await waitForValue(async () => (await app.find({ type: "AppSelect", label: "表示" })).value, "表紙 (中)");
+    const { cards, covers } = await app.waitFor(async () => {
+      const cards = await app.findAll({ type: "BookCard" });
+      const covers = cards.flatMap((card) => {
+        const book = FIXTURE_BOOKS.find(({ title, color }) => color && card.label.startsWith(`${title} の詳細`));
+        return book ? [{ card, color: book.color }] : [];
+      });
+      return covers.length ? { cards, covers } : false;
+    });
+    const { scaleFactor: scale } = await app.windowProperties();
+    // 既知の色の表紙が画面に描かれてから、先に取得したカードを引けるか確かめる。
+    await app.waitFor(async () => {
+      const image = decodePng(await app.screenshot());
+      return covers.some(({ card, color }) => countColor(image, {
+        x: card.x + 8, y: card.y + 8, width: card.width - 16, height: card.height / 2 - 8,
+      }, [color], { scale, tolerance: 12 }) >= 64 * scale * scale);
+    });
     for (const card of cards) {
       await app.toolJson("get_element_properties", { elementHandle: card.handle });
     }
