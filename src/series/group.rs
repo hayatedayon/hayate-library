@@ -96,17 +96,19 @@ pub fn assign_groups(books: &[BookInput]) -> Vec<Assignment> {
             }
         })
         .collect();
-    // 巻数の無い本も数に入れる (「はやてない」と「はやてない II」で2冊)
-    let mut counts = series_counts.clone();
+    // 巻数の無い本も数に入れる (「はやてない」と「はやてない II」で2冊)。
+    // `chosen` のキーはすべて `series_counts` にすでにあるので、複製せずそのまま足す
     for (key, _) in chosen.iter().flatten() {
-        *counts.entry(*key).or_default() += 1;
+        if let Some(count) = series_counts.get_mut(*key) {
+            *count += 1;
+        }
     }
     for (clue, choice) in clues.iter().zip(chosen.iter_mut()) {
         let Some(series) = &clue.series else {
             continue;
         };
         let own = series.key.as_str();
-        *choice = if series.explicit || counts[own] >= 2 {
+        *choice = if series.explicit || series_counts[own] >= 2 {
             Some((own, true))
         } else {
             clue.fallbacks
@@ -157,11 +159,7 @@ pub fn assign_groups(books: &[BookInput]) -> Vec<Assignment> {
             continue;
         }
 
-        let name = display_name(
-            &members.iter().map(|m| m.book).collect::<Vec<_>>(),
-            &clues,
-            key,
-        );
+        let name = display_name(members.iter().map(|m| m.book), &clues, key);
         let group_key = format!("{}:{key}", format.tag());
         let index_of = |m: &Member| {
             clues[m.book]
@@ -260,9 +258,9 @@ fn without_trailing_subtitle(name: &str) -> Option<&str> {
 
 /// まとまりの表示名。metadata.opf のシリーズがあればそれを、無ければ
 /// 同じキーのタイトルから推測した名前のうち、いちばん多い書き方を使う
-fn display_name(members: &[usize], clues: &[Clue], key: &str) -> String {
+fn display_name(members: impl IntoIterator<Item = usize>, clues: &[Clue], key: &str) -> String {
     let mut counts: HashMap<(bool, &str), usize> = HashMap::new();
-    for &i in members {
+    for i in members {
         if let Some(series) = clues[i].series.as_ref().filter(|s| s.key == key) {
             *counts
                 .entry((series.explicit, series.name.as_str()))

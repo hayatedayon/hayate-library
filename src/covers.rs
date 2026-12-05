@@ -18,10 +18,13 @@
 //! 通してライブラリの内側だと確かめたファイルから作ったものだけ。スキャンの後とライブラリを
 //! 変えたときは、本の ID と中身の対応が変わっているので [`CoverCache::clear`] で空にする。
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use image::{ImageReader, Limits, RgbImage};
@@ -134,6 +137,7 @@ pub fn decode_for(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
 ///
 /// 画面は、これを拡大も縮小もせずに 1 画素ずつそのまま描く。描くときに GPU で拡大縮小すると
 /// (枠が 173.3px のように端数を持つとき)、画素がにじんで表紙がぼやける
+#[cfg(test)]
 pub fn decode_to_fit(bytes: &[u8], width: u32, height: u32) -> Option<RgbImage> {
     let (decode_width, decode_height) = decode_size_for_fit(width, height);
     Some(fit(
@@ -153,8 +157,17 @@ pub fn decode_size_for_fit(width: u32, height: u32) -> (u32, u32) {
     (width.saturating_mul(2), height.saturating_mul(2))
 }
 
-/// 展開した画像を、枠 (`width`×`height`) を埋める大きさにして、はみ出した分を切る
-pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
+/// 枠 (`width`×`height`) を埋めるように縮める・広げるときの寸法と切り抜き位置
+struct FitPlan {
+    width: u32,
+    height: u32,
+    target_width: u32,
+    target_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+}
+
+fn fit_plan(source: &Source, width: u32, height: u32) -> FitPlan {
     let (width, height) = (width.max(1), height.max(1));
     let (full_width, full_height) = (
         f64::from(source.width.max(1)),
@@ -163,28 +176,132 @@ pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
     let scale = (f64::from(width) / full_width).max(f64::from(height) / full_height);
     let target_width = ((full_width * scale).round() as u32).max(width);
     let target_height = ((full_height * scale).round() as u32).max(height);
-    let image = &source.image;
-    let resized = if image.dimensions() == (target_width, target_height) {
-        image.clone()
-    } else if image.width() >= target_width && image.height() >= target_height {
-        area_resize(image, target_width, target_height)
-    } else {
-        // 枠より小さい画像は広げる (面積平均は縮めるためのもの)
-        image::imageops::resize(
-            image,
-            target_width,
-            target_height,
-            image::imageops::FilterType::CatmullRom,
-        )
-    };
-    image::imageops::crop_imm(
-        &resized,
-        (target_width - width) / 2,
-        (target_height - height) / 2,
+    FitPlan {
         width,
         height,
-    )
-    .to_image()
+        target_width,
+        target_height,
+        crop_x: (target_width - width) / 2,
+        crop_y: (target_height - height) / 2,
+    }
+}
+
+/// 展開した画像を、枠 (`width`×`height`) を埋める大きさにして、はみ出した分を切る
+#[cfg(test)]
+pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
+    let plan = fit_plan(source, width, height);
+    let image = &source.image;
+    if image.dimensions() == (plan.target_width, plan.target_height) {
+        if plan.width == plan.target_width && plan.height == plan.target_height {
+            return image.clone();
+        }
+        return image::imageops::crop_imm(image, plan.crop_x, plan.crop_y, plan.width, plan.height)
+            .to_image();
+    }
+    if image.width() >= plan.target_width && image.height() >= plan.target_height {
+        return area_resize_cropped(
+            image,
+            plan.target_width,
+            plan.target_height,
+            plan.crop_x,
+            plan.crop_y,
+            plan.width,
+            plan.height,
+        );
+    }
+    // 枠より小さい画像は広げる (面積平均は縮めるためのもの)
+    let resized = image::imageops::resize(
+        image,
+        plan.target_width,
+        plan.target_height,
+        image::imageops::FilterType::CatmullRom,
+    );
+    if plan.width == plan.target_width && plan.height == plan.target_height {
+        return resized;
+    }
+    image::imageops::crop_imm(&resized, plan.crop_x, plan.crop_y, plan.width, plan.height)
+        .to_image()
+}
+
+/// 展開した画像を、枠 (`width`×`height`) に合わせて直接 RGBA (不透明) で `dst` に書き出す。
+/// 画面へ渡す `SharedPixelBuffer<Rgba8Pixel>` へ直接書き込めるので、途中の `RgbImage` を作らない
+pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
+    let plan = fit_plan(source, width, height);
+    let expected = plan.width as usize * plan.height as usize * 4;
+    assert_eq!(dst.len(), expected);
+    let image = &source.image;
+    if image.dimensions() == (plan.target_width, plan.target_height) {
+        copy_cropped_rgb_to_rgba(
+            image,
+            plan.crop_x,
+            plan.crop_y,
+            plan.width,
+            plan.height,
+            dst,
+        );
+        return;
+    }
+    if image.width() >= plan.target_width && image.height() >= plan.target_height {
+        let mut cursor = 0;
+        area_resize_cropped_with(
+            image,
+            plan.target_width,
+            plan.target_height,
+            plan.crop_x,
+            plan.crop_y,
+            plan.width,
+            plan.height,
+            |r, g, b| {
+                dst[cursor] = r;
+                dst[cursor + 1] = g;
+                dst[cursor + 2] = b;
+                dst[cursor + 3] = 255;
+                cursor += 4;
+            },
+        );
+        return;
+    }
+    let resized = image::imageops::resize(
+        image,
+        plan.target_width,
+        plan.target_height,
+        image::imageops::FilterType::CatmullRom,
+    );
+    copy_cropped_rgb_to_rgba(
+        &resized,
+        plan.crop_x,
+        plan.crop_y,
+        plan.width,
+        plan.height,
+        dst,
+    );
+}
+
+/// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す
+fn copy_cropped_rgb_to_rgba(
+    image: &RgbImage,
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) {
+    let src_width = image.width() as usize;
+    let raw = image.as_raw();
+    let row_stride = src_width * 3;
+    let x_start = crop_x as usize * 3;
+    let x_len = width as usize * 3;
+    let mut dst_pos = 0;
+    for y in crop_y as usize..(crop_y + height) as usize {
+        let src_row = &raw[y * row_stride + x_start..y * row_stride + x_start + x_len];
+        for rgb in src_row.as_chunks::<3>().0 {
+            dst[dst_pos] = rgb[0];
+            dst[dst_pos + 1] = rgb[1];
+            dst[dst_pos + 2] = rgb[2];
+            dst[dst_pos + 3] = 255;
+            dst_pos += 4;
+        }
+    }
 }
 
 /// 展開した表紙。JPEG は縮めながら展開するので、`image` は元の画像より小さいことがある
@@ -277,56 +394,139 @@ fn resize_to_width(source: &Source, width: u32) -> RgbImage {
 /// 計算する命令 (SIMD) にでき、画素の多いうちに済ませると速い。横は縮めた後の少ない行で
 /// 行う。途中は小数で持つ
 fn area_resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+    area_resize_cropped(image, width, height, 0, 0, width, height)
+}
+
+/// `image` を `target_width` x `target_height` に面積平均で縮めたうち、
+/// `(crop_x, crop_y)` から `width` x `height` の範囲だけを直接作る。
+/// 切り落とす端の画素を計算せず、切り抜き用の 2 つ目の画像も確保しない
+fn area_resize_cropped(
+    image: &RgbImage,
+    target_width: u32,
+    target_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+) -> RgbImage {
+    let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+    area_resize_cropped_with(
+        image,
+        target_width,
+        target_height,
+        crop_x,
+        crop_y,
+        width,
+        height,
+        |r, g, b| {
+            out.push(r);
+            out.push(g);
+            out.push(b);
+        },
+    );
+    RgbImage::from_raw(width, height, out).unwrap_or_else(|| RgbImage::new(width, height))
+}
+
+/// [`area_resize_cropped`] の本体。計算した RGB 画素を 1 画素ずつ `emit` へ渡す
+#[allow(clippy::too_many_arguments)]
+fn area_resize_cropped_with(
+    image: &RgbImage,
+    target_width: u32,
+    target_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+    mut emit: impl FnMut(u8, u8, u8),
+) {
     let (source_width, source_height) = (image.width() as usize, image.height() as usize);
+    let (target_width, target_height) = (target_width as usize, target_height as usize);
+    let (crop_x, crop_y) = (crop_x as usize, crop_y as usize);
     let (width, height) = (width as usize, height as usize);
-    let down = area_taps(source_height, height);
-    let across = area_taps(source_width, width);
+    let down = area_taps_range(source_height, target_height, crop_y..crop_y + height);
+    let across = area_taps_range(source_width, target_width, crop_x..crop_x + width);
     let raw = image.as_raw();
     let row_len = source_width * 3;
+    // 横方向で実際に参照する入力列の範囲だけを縦に足す
+    let (min_x, max_x) = match (across.taps.first(), across.taps.last()) {
+        (Some(&(first, _)), Some(&(last, _))) => (first, last + 1),
+        _ => (0, 0),
+    };
+    let byte_start = min_x * 3;
+    let byte_end = max_x * 3;
+    let mut shortened = vec![0f32; byte_end - byte_start];
 
-    let mut out = Vec::with_capacity(width * height * 3);
-    let mut shortened = vec![0f32; row_len];
-    for taps in &down {
+    for row_idx in 0..down.len() {
         shortened.fill(0.0);
-        for &(y, weight) in taps {
-            let row = &raw[y * row_len..(y + 1) * row_len];
+        for &(y, weight) in down.get(row_idx) {
+            let row = &raw[y * row_len + byte_start..y * row_len + byte_end];
             for (sum, &value) in shortened.iter_mut().zip(row) {
                 *sum += weight * f32::from(value);
             }
         }
-        for taps in &across {
+        for col_idx in 0..across.len() {
             let mut pixel = [0f32; 3];
-            for &(x, weight) in taps {
-                let from = &shortened[x * 3..x * 3 + 3];
+            for &(x, weight) in across.get(col_idx) {
+                let offset = (x - min_x) * 3;
+                let from = &shortened[offset..offset + 3];
                 pixel[0] += weight * from[0];
                 pixel[1] += weight * from[1];
                 pixel[2] += weight * from[2];
             }
             // 値は 0 以上なので、0.5 を足して切り捨てれば四捨五入になる (浮動小数から整数への `as` は
             // 0〜255 に収める)。round() は x86-64 の既定の命令では関数呼び出しになり、画素ごとには重い
-            out.extend(pixel.map(|value| (value + 0.5) as u8));
+            emit(
+                (pixel[0] + 0.5) as u8,
+                (pixel[1] + 0.5) as u8,
+                (pixel[2] + 0.5) as u8,
+            );
         }
     }
-    RgbImage::from_raw(width as u32, height as u32, out)
-        .unwrap_or_else(|| RgbImage::new(width as u32, height as u32))
 }
 
-/// 長さ `from` の並びを `to` に縮めるとき、出力の 1 つずつが覆う入力の位置と、
+/// 面積平均の重みの表を平坦な配列 2 つで持つ (出力の 1 画素ごとに `Vec` を確保しない)
+struct AreaTaps {
+    taps: Vec<(usize, f32)>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl AreaTaps {
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn get(&self, index: usize) -> &[(usize, f32)] {
+        let (start, end) = self.ranges[index];
+        &self.taps[start..end]
+    }
+}
+
+/// 長さ `from` の並びを `to` に縮めるとき、出力の `out_range` の 1 つずつが覆う入力の位置と、
 /// その覆う割合 (出力 1 つにつき合計 1)
-fn area_taps(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+fn area_taps_range(from: usize, to: usize, out_range: Range<usize>) -> AreaTaps {
     let scale = from as f64 / to.max(1) as f64;
-    (0..to)
-        .map(|out| {
-            let start = out as f64 * scale;
-            let end = (start + scale).min(from as f64);
-            (start.floor() as usize..(end.ceil() as usize).min(from))
-                .filter_map(|at| {
-                    let covered = end.min(at as f64 + 1.0) - start.max(at as f64);
-                    (covered > 0.0).then(|| (at, (covered / scale) as f32))
-                })
-                .collect()
-        })
-        .collect()
+    let count = out_range.end.saturating_sub(out_range.start);
+    let mut taps = Vec::with_capacity(count * (from / to.max(1) + 2));
+    let mut ranges = Vec::with_capacity(count);
+    for out in out_range {
+        let tap_start = taps.len();
+        let start = out as f64 * scale;
+        let end = (start + scale).min(from as f64);
+        for at in start.floor() as usize..(end.ceil() as usize).min(from) {
+            let covered = end.min(at as f64 + 1.0) - start.max(at as f64);
+            if covered > 0.0 {
+                taps.push((at, (covered / scale) as f32));
+            }
+        }
+        ranges.push((tap_start, taps.len()));
+    }
+    AreaTaps { taps, ranges }
+}
+
+/// 長さ `from` の並びを `to` に縮めるときの重み (全出力分)
+#[cfg(test)]
+fn area_taps(from: usize, to: usize) -> AreaTaps {
+    area_taps_range(from, to, 0..to)
 }
 
 /// 同時に行う数を決めた数までに抑える。
@@ -395,6 +595,9 @@ pub struct CoverCache {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<i64, Entry>,
+    /// 長く使われていないものから取り出す最小ヒープ ((used_at, id))。
+    /// 使い直して古くなった項目はそのまま残し、追い出し時に `entries[id].used_at` と照らして捨てる
+    lru: BinaryHeap<Reverse<(u64, i64)>>,
     bytes: usize,
     /// 使った順番を付けるための番号
     clock: u64,
@@ -419,9 +622,14 @@ impl CoverCache {
         let mut inner = self.inner.lock().ok()?;
         inner.clock += 1;
         let clock = inner.clock;
-        let entry = inner.entries.get_mut(&id)?;
-        entry.used_at = clock;
-        Some(Arc::clone(&entry.cover))
+        let cover = {
+            let entry = inner.entries.get_mut(&id)?;
+            entry.used_at = clock;
+            Arc::clone(&entry.cover)
+        };
+        inner.lru.push(Reverse((clock, id)));
+        inner.compact_lru_if_needed();
+        Some(cover)
     }
 
     /// 読んだ表紙をためる。上限を超えるぶんは古いものから捨てる
@@ -440,13 +648,16 @@ impl CoverCache {
             inner.bytes -= old.cover.bytes.len();
         }
         inner.bytes += size;
+        inner.lru.push(Reverse((used_at, id)));
         inner.evict_until(self.max_bytes);
+        inner.compact_lru_if_needed();
     }
 
     /// 中身を空にする。ライブラリを変えたときとスキャンの後に呼ぶ
     pub fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.entries.clear();
+            inner.lru.clear();
             inner.bytes = 0;
         }
     }
@@ -455,22 +666,32 @@ impl CoverCache {
 impl Inner {
     /// 合計が上限に収まるまで、長く使われていないものから捨てる
     fn evict_until(&mut self, max_bytes: usize) {
-        if self.bytes <= max_bytes {
-            return;
-        }
-        let mut order: Vec<(u64, i64)> = self
-            .entries
-            .iter()
-            .map(|(id, entry)| (entry.used_at, *id))
-            .collect();
-        order.sort_unstable();
-        for (_, id) in order {
-            if self.bytes <= max_bytes {
+        while self.bytes > max_bytes {
+            let Some(Reverse((used_at, id))) = self.lru.pop() else {
                 break;
+            };
+            let is_current = self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.used_at == used_at);
+            if !is_current {
+                continue;
             }
             if let Some(entry) = self.entries.remove(&id) {
                 self.bytes -= entry.cover.bytes.len();
             }
+        }
+    }
+
+    /// 古い項目がたまってヒープが膨らみすぎたら、いま残っている分だけで作り直す
+    fn compact_lru_if_needed(&mut self) {
+        let limit = self.entries.len().saturating_mul(4).max(64);
+        if self.lru.len() > limit {
+            self.lru = self
+                .entries
+                .iter()
+                .map(|(&id, entry)| Reverse((entry.used_at, id)))
+                .collect();
         }
     }
 }
@@ -513,37 +734,31 @@ fn stored_type(tag: u8) -> Option<&'static str> {
 /// 戻ってきたときに縮小し直さずに済む
 pub struct DiskCache {
     dir: PathBuf,
-    enabled: Mutex<bool>,
+    enabled: AtomicBool,
 }
 
 impl DiskCache {
     pub fn new(dir: PathBuf, enabled: bool) -> Self {
         Self {
             dir,
-            enabled: Mutex::new(enabled),
+            enabled: AtomicBool::new(enabled),
         }
     }
 
-    fn dir(&self) -> PathBuf {
-        self.dir.clone()
-    }
-
     fn enabled(&self) -> bool {
-        self.enabled.lock().map(|on| *on).unwrap_or(false)
+        self.enabled.load(Ordering::Relaxed)
     }
 
     /// 設定を変える。オフにしたときは、残してあるものを消す
     pub fn set_enabled(&self, enabled: bool) {
-        if let Ok(mut guard) = self.enabled.lock() {
-            *guard = enabled;
-        }
+        self.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
             self.clear();
         }
     }
 
     fn file(&self, id: i64) -> PathBuf {
-        self.dir().join(format!("{id}.thumb"))
+        self.dir.join(format!("{id}.thumb"))
     }
 
     /// 残してあるものを返す。鍵が合わない (本が更新された) ときは None
@@ -553,22 +768,30 @@ impl DiskCache {
         }
         let file = self.file(id);
         let meta = fs::symlink_metadata(&file).ok()?;
-        if !meta.file_type().is_file() || meta.len() > MAX_STORED_BYTES {
+        let len = meta.len();
+        if !meta.file_type().is_file() || len > MAX_STORED_BYTES || len < STORED_HEADER_BYTES as u64
+        {
             return None;
         }
-        let mut data = fs::read(&file).ok()?;
-        if data.len() < STORED_HEADER_BYTES {
+        let mut handle = fs::File::open(&file).ok()?;
+        // 先頭の印だけを先に読んで照合する。鍵が合わなければ画像本体は読まず、
+        // 合ったときも drain で画像全体を前に詰め直さずに済む
+        let mut header = [0u8; STORED_HEADER_BYTES];
+        handle.read_exact(&mut header).ok()?;
+        if i64::from_le_bytes(header[..8].try_into().ok()?) != key {
             return None;
         }
-        if i64::from_le_bytes(data[..8].try_into().ok()?) != key {
+        let content_type = stored_type(header[8])?;
+        let limit = MAX_STORED_BYTES - STORED_HEADER_BYTES as u64;
+        let expected = usize::try_from(len - STORED_HEADER_BYTES as u64).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(expected);
+        handle.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > limit {
             return None;
         }
-        let content_type = stored_type(data[8])?;
-        // 頭の印だけを外す。画像をもう 1 枚分コピーしない
-        data.drain(..STORED_HEADER_BYTES);
         Some(Cover {
             content_type,
-            bytes: data,
+            bytes,
         })
     }
 
@@ -580,18 +803,21 @@ impl DiskCache {
         let Some(tag) = stored_tag(cover.content_type) else {
             return;
         };
-        let mut data = Vec::with_capacity(STORED_HEADER_BYTES + cover.bytes.len());
-        data.extend_from_slice(&key.to_le_bytes());
-        data.push(tag);
-        data.extend_from_slice(&cover.bytes);
-        let _ = self.write_atomically(id, &data);
+        let mut header = [0u8; STORED_HEADER_BYTES];
+        header[..8].copy_from_slice(&key.to_le_bytes());
+        header[8] = tag;
+        let _ = self.write_atomically(id, &header, &cover.bytes);
     }
 
     /// 書きかけのファイルを読まないよう、一時ファイルに書いてから置き換える
-    fn write_atomically(&self, id: i64, data: &[u8]) -> std::io::Result<()> {
-        let dir = self.dir();
-        crate::private_file::ensure_private_dir(&dir)?;
-        let tmp = dir.join(format!(".{id}.{}.tmp", std::process::id()));
+    fn write_atomically(
+        &self,
+        id: i64,
+        header: &[u8; STORED_HEADER_BYTES],
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        crate::private_file::ensure_private_dir(&self.dir)?;
+        let tmp = self.dir.join(format!(".{id}.{}.tmp", std::process::id()));
         let result = (|| {
             let mut options = fs::OpenOptions::new();
             // create_new: 既存のファイルやシンボリックリンクを経由して書き込まない
@@ -602,7 +828,8 @@ impl DiskCache {
                 options.mode(0o600);
             }
             let mut handle = options.open(&tmp)?;
-            handle.write_all(data)?;
+            handle.write_all(header)?;
+            handle.write_all(body)?;
             fs::rename(&tmp, self.file(id))
         })();
         if result.is_err() {
@@ -616,7 +843,7 @@ impl DiskCache {
         if !self.enabled() {
             return;
         }
-        let Ok(entries) = fs::read_dir(self.dir()) else {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
         for entry in entries.flatten() {
@@ -638,7 +865,7 @@ impl DiskCache {
 
     /// 残してあるものをすべて消す。ライブラリを変えたときと、設定をオフにしたときに呼ぶ
     pub fn clear(&self) {
-        let Ok(entries) = fs::read_dir(self.dir()) else {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
         for entry in entries.flatten() {
@@ -844,18 +1071,83 @@ mod tests {
         for (from, to) in [(1350, 400), (1920, 569), (10, 3), (7, 7)] {
             let taps = area_taps(from, to);
             assert_eq!(taps.len(), to);
-            for out in &taps {
-                let total: f32 = out.iter().map(|(_, weight)| weight).sum();
+            for i in 0..taps.len() {
+                let total: f32 = taps.get(i).iter().map(|(_, weight)| weight).sum();
                 assert!((total - 1.0).abs() < 1e-4, "{from}->{to}: {total}");
             }
             let mut coverage = vec![0f64; from];
-            for (at, weight) in taps.iter().flatten() {
+            for (at, weight) in &taps.taps {
                 coverage[*at] += f64::from(*weight) * from as f64 / to as f64;
             }
             assert!(
                 coverage.iter().all(|c| (c - 1.0).abs() < 1e-3),
                 "{from}->{to}"
             );
+        }
+    }
+
+    #[test]
+    fn area_resize_cropped_matches_full_resize_then_crop_pixel_for_pixel() {
+        let mut image = RgbImage::new(257, 389);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb([
+                ((x * 13 + y * 7) % 256) as u8,
+                ((x * 5 + y * 19) % 256) as u8,
+                ((x * 23 + y * 3) % 256) as u8,
+            ]);
+        }
+        for (tw, th, cx, cy, w, h) in [
+            (180, 272, 10, 20, 160, 232),
+            (120, 181, 0, 15, 120, 151),
+            (200, 150, 25, 0, 150, 150),
+            (257, 389, 30, 40, 100, 120),
+        ] {
+            let full = area_resize(&image, tw, th);
+            let expected = image::imageops::crop_imm(&full, cx, cy, w, h).to_image();
+            let cropped = area_resize_cropped(&image, tw, th, cx, cy, w, h);
+            assert_eq!(
+                cropped.as_raw(),
+                expected.as_raw(),
+                "{tw}x{th} crop ({cx},{cy}) {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_rgba_into_matches_fit_pixel_for_pixel() {
+        // 縮小・等倍・拡大・縦長・横長の各経路を確かめる
+        let mut image = RgbImage::new(160, 220);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb([
+                ((x * 17 + y * 3) % 256) as u8,
+                ((x * 11 + y * 29) % 256) as u8,
+                ((x * 7 + y * 13) % 256) as u8,
+            ]);
+        }
+        let source = Source {
+            width: 160,
+            height: 220,
+            image,
+        };
+        for (w, h) in [
+            (80, 110),  // 縮小 (同じ縦横比)
+            (80, 120),  // 縮小 + 左右切り抜き
+            (100, 100), // 縮小 + 上下切り抜き
+            (160, 220), // 等倍 (切り抜きなし)
+            (120, 220), // 等倍 + 左右切り抜き
+            (200, 260), // 拡大 + 上下切り抜き
+        ] {
+            let rgb = fit(&source, w, h);
+            let mut rgba = vec![0u8; w as usize * h as usize * 4];
+            fit_rgba_into(&source, w, h, &mut rgba);
+            let expected: Vec<u8> = rgb
+                .as_raw()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect();
+            assert_eq!(rgba, expected, "{w}x{h}");
         }
     }
 
@@ -1101,5 +1393,25 @@ mod tests {
         // 空にした後も、ためられる大きさは元のまま
         cache.insert(2, cover(20));
         assert!(cache.get(2).is_some());
+    }
+
+    #[test]
+    fn lru_heap_compacts_stale_entries_and_evicts_in_exact_order() {
+        let cache = CoverCache::with_capacity(30);
+        cache.insert(1, cover(10));
+        cache.insert(2, cover(10));
+        cache.insert(3, cover(10));
+        // 1 と 2 を何度も読み直して古いヒープ項目を積ませ、圧縮を走らせる
+        for _ in 0..100 {
+            assert!(cache.get(1).is_some());
+            assert!(cache.get(2).is_some());
+        }
+        assert!(cache.inner.lock().unwrap().lru.len() <= 64);
+        // いちばん古い 3 が追い出される
+        cache.insert(4, cover(10));
+        assert!(cache.get(3).is_none());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(4).is_some());
     }
 }

@@ -131,14 +131,20 @@ pub fn set(
             fingerprint,
         },
     );
-    save(file, books)
+    save(file, &books)
+}
+
+#[derive(Serialize)]
+struct StoredMarksRef<'a> {
+    version: u32,
+    books: &'a Marks,
 }
 
 /// 手で付けた状態を書き出す
-pub fn save(file: &Path, books: Marks) -> std::io::Result<()> {
+pub fn save(file: &Path, books: &Marks) -> std::io::Result<()> {
     private_file::write_json_within(
         file,
-        &StoredMarks {
+        &StoredMarksRef {
             version: FORMAT_VERSION,
             books,
         },
@@ -379,9 +385,53 @@ pub fn stamp_after(now: &str, previous: &str) -> String {
     }
 }
 
-/// 保存する日時の形 (`YYYY-MM-DDTHH:MM:SS.sssZ`) で、暦にある日時か
+/// 保存する日時の形 (`YYYY-MM-DDTHH:MM:SS.sssZ`) で、暦にある日時か。
+/// 文字列の書き戻し (`format_iso`) をせずに各桁と暦の日数を直接確かめる
 pub fn is_canonical_stamp(value: &str) -> bool {
-    value.len() == 24 && parse_iso(value).is_some_and(|millis| format_iso(millis) == value)
+    let b = value.as_bytes();
+    if b.len() != 24
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'.'
+        || b[23] != b'Z'
+    {
+        return false;
+    }
+    let digits = |from: usize, len: usize| -> Option<u32> {
+        let mut acc = 0u32;
+        for &byte in &b[from..from + len] {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            acc = acc * 10 + u32::from(byte - b'0');
+        }
+        Some(acc)
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second), Some(_millis)) = (
+        digits(0, 4),
+        digits(5, 2),
+        digits(8, 2),
+        digits(11, 2),
+        digits(14, 2),
+        digits(17, 2),
+        digits(20, 3),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= max_day
 }
 
 /// `YYYY-MM-DDTHH:MM:SS(.sss)Z` を UNIX 時刻 (ミリ秒) にする。形が違えば None
@@ -798,7 +848,7 @@ mod tests {
                 )
             })
             .collect();
-        save(&file, books.clone()).unwrap();
+        save(&file, &books).unwrap();
         assert_eq!(load(&file), books);
 
         let mut snapshot = Snapshot::default();
@@ -811,6 +861,37 @@ mod tests {
         assert_eq!(format_iso(0), "1970-01-01T00:00:00.000Z");
         // new Date(Date.UTC(2024, 1, 29, 23, 59, 58, 7)).toISOString()
         assert_eq!(format_iso(1_709_251_198_007), "2024-02-29T23:59:58.007Z");
+    }
+
+    #[test]
+    fn canonical_stamp_matches_round_trip_validation() {
+        let cases = [
+            "0000-01-01T00:00:00.000Z",
+            "1970-01-01T00:00:00.000Z",
+            "2024-02-29T23:59:59.999Z",
+            "2000-02-29T12:34:56.789Z",
+            "9999-12-31T23:59:59.999Z",
+            "2023-02-29T00:00:00.000Z",
+            "1900-02-29T00:00:00.000Z",
+            "2026-04-31T00:00:00.000Z",
+            "2026-00-01T00:00:00.000Z",
+            "2026-13-01T00:00:00.000Z",
+            "2026-01-00T00:00:00.000Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-01T00:60:00.000Z",
+            "2026-01-01T00:00:60.000Z",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01 00:00:00.000Z",
+            "2026-01-01T00-00-00.000Z",
+            "2026/01/01T00:00:00.000Z",
+            "2026-01-01T00:00:00.000+00:00",
+            "",
+        ];
+        for case in cases {
+            let expected = case.len() == 24
+                && parse_iso(case).is_some_and(|millis| format_iso(millis) == case);
+            assert_eq!(is_canonical_stamp(case), expected, "{case}");
+        }
     }
 }
 

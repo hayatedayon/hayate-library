@@ -58,12 +58,15 @@ pub fn list_books(root: &Path) -> Option<Listing> {
 /// フォルダに置いただけの本の候補として扱うファイルの形式。拡張子で決める。
 /// .txt は青空文庫形式のものだけが本になる ([`is_loose_book`])
 pub fn loose_format(path: &Path) -> Option<Format> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "epub" => Some(Format::Epub),
-        "cbz" => Some(Format::Comic),
-        "txt" => Some(Format::Text),
-        _ => None,
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("epub") {
+        Some(Format::Epub)
+    } else if extension.eq_ignore_ascii_case("cbz") {
+        Some(Format::Comic)
+    } else if extension.eq_ignore_ascii_case("txt") {
+        Some(Format::Text)
+    } else {
+        None
     }
 }
 

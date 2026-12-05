@@ -195,7 +195,11 @@ fn first_page(archive: &Archive) -> Option<String> {
 /// ComicInfo.xml を書誌にする。題名が無ければ「シリーズ 巻数」にする (シリーズの推測に
 /// 乗るように)。どちらも無ければ空のまま (呼び出し側がファイル名を使う)
 fn parse_comic_info(xml: &str) -> OpfMetadata {
-    if xml.to_ascii_lowercase().contains("<!entity") {
+    if xml
+        .as_bytes()
+        .windows(b"<!entity".len())
+        .any(|w| w.eq_ignore_ascii_case(b"<!entity"))
+    {
         return OpfMetadata::default();
     }
     let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();

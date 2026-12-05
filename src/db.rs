@@ -290,8 +290,17 @@ pub(crate) const ANNOTATION_TRIGGERS: &str = "
     END;
 ";
 
+/// 既定のページキャッシュの大きさ (KiB)
+const DEFAULT_CACHE_KB: u32 = 8192;
+
 /// データベースを開き、設定とスキーマを整える
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    open_with_cache_kb(path, DEFAULT_CACHE_KB)
+}
+
+/// ページキャッシュの大きさ (KiB) を指定してデータベースを開く。
+/// 主キーで 1 件ずつ引くだけの接続 (`OpenLibrary::cover_db`) は小さいキャッシュで足りる
+pub fn open_with_cache_kb(path: &Path, cache_kb: u32) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     restrict_permissions(path);
     // 生成列 (title_key など) の式で使うので、スキーマに触れる前に登録する
@@ -301,17 +310,23 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| Ok(natural_key(&ctx.get::<String>(0)?)),
+        |ctx| {
+            let text = ctx
+                .get_raw(0)
+                .as_str()
+                .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+            Ok(natural_key(text))
+        },
     )?;
     crate::annotation_index::register(&conn)?;
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -8192;
+         PRAGMA cache_size = -{cache_kb};
          PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = 5000;",
-    )?;
+         PRAGMA busy_timeout = 5000;"
+    ))?;
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -328,23 +343,42 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 /// 元の文字列を次の条件にする (ORDER BY title_key, title)
 pub fn natural_key(text: &str) -> String {
     let mut key = String::with_capacity(text.len() + 4);
-    let mut chars = text.chars().map(half_width_digit).peekable();
-    while let Some(ch) = chars.next() {
+    let mut iter = text.char_indices().peekable();
+    while let Some((start, raw_ch)) = iter.next() {
+        let ch = half_width_digit(raw_ch);
         if !ch.is_ascii_digit() {
             key.push(ch);
             continue;
         }
-        let mut digits = String::new();
-        let mut next = Some(ch);
-        while let Some(digit) = next {
-            if !(digits.is_empty() && digit == '0') {
-                digits.push(digit);
+        // 数字の並びごとにヒープ確保せず、入力のスライスを 2 度たどって書き出す
+        let mut sig_start = if ch == '0' { None } else { Some(start) };
+        let mut sig_count: usize = usize::from(ch != '0');
+        let mut run_end = start + raw_ch.len_utf8();
+        while let Some(&(pos, next_raw)) = iter.peek() {
+            let digit = half_width_digit(next_raw);
+            if !digit.is_ascii_digit() {
+                break;
             }
-            next = chars.next_if(char::is_ascii_digit);
+            iter.next();
+            run_end = pos + next_raw.len_utf8();
+            if sig_start.is_none() {
+                if digit != '0' {
+                    sig_start = Some(pos);
+                    sig_count = 1;
+                }
+            } else {
+                sig_count += 1;
+            }
         }
-        key.push_str(&"9".repeat(digits.len() / 9));
-        key.push(char::from(b'0' + (digits.len() % 9) as u8));
-        key.push_str(&digits);
+        for _ in 0..(sig_count / 9) {
+            key.push('9');
+        }
+        key.push(char::from(b'0' + (sig_count % 9) as u8));
+        if let Some(from) = sig_start {
+            for digit in text[from..run_end].chars() {
+                key.push(half_width_digit(digit));
+            }
+        }
     }
     key
 }
@@ -371,32 +405,36 @@ fn restrict_permissions(path: &Path) {
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current != SCHEMA_VERSION {
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS annotations_fts;
-             DROP TABLE IF EXISTS annotations;
-             DROP TABLE IF EXISTS annotation_books;
-             DROP TABLE IF EXISTS annotation_links;
-             DROP TABLE IF EXISTS annotation_sources;
-             DROP TABLE IF EXISTS books_fts;
-             DROP TABLE IF EXISTS book_groups;
-             DROP TABLE IF EXISTS book_descriptions;
-             DROP TABLE IF EXISTS books;
-             DROP TABLE IF EXISTS book_tags;
-             DROP TABLE IF EXISTS reading_state;
-             DROP TABLE IF EXISTS sync_reading;
-             DROP TABLE IF EXISTS book_organization;
-             DROP TABLE IF EXISTS collections;
-             DROP TABLE IF EXISTS collection_books;
-             DROP TABLE IF EXISTS meta;",
-        )?;
+    // スキーマの構築と user_version の更新を 1 つのトランザクションにまとめてあるので、
+    // 版が合っていれば表とトリガーがすべて揃っている
+    if current == SCHEMA_VERSION {
+        return Ok(());
     }
-    conn.execute_batch(SCHEMA)?;
-    conn.execute_batch(DESCRIPTION_TRIGGER)?;
-    conn.execute_batch(FTS_TRIGGERS)?;
-    conn.execute_batch(ANNOTATION_TRIGGERS)?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
-    Ok(())
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS annotations_fts;
+         DROP TABLE IF EXISTS annotations;
+         DROP TABLE IF EXISTS annotation_books;
+         DROP TABLE IF EXISTS annotation_links;
+         DROP TABLE IF EXISTS annotation_sources;
+         DROP TABLE IF EXISTS books_fts;
+         DROP TABLE IF EXISTS book_groups;
+         DROP TABLE IF EXISTS book_descriptions;
+         DROP TABLE IF EXISTS books;
+         DROP TABLE IF EXISTS book_tags;
+         DROP TABLE IF EXISTS reading_state;
+         DROP TABLE IF EXISTS sync_reading;
+         DROP TABLE IF EXISTS book_organization;
+         DROP TABLE IF EXISTS collections;
+         DROP TABLE IF EXISTS collection_books;
+         DROP TABLE IF EXISTS meta;",
+    )?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(DESCRIPTION_TRIGGER)?;
+    tx.execute_batch(FTS_TRIGGERS)?;
+    tx.execute_batch(ANNOTATION_TRIGGERS)?;
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    tx.commit()
 }
 
 /// キャッシュが指定したライブラリのものか確かめ、違えば中身を消す。

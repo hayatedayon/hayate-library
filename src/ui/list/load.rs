@@ -203,10 +203,10 @@ impl Controller {
             .set_rows(ModelRc::from(grid as Rc<dyn Model<Data = CardRow>>));
     }
 
-    /// 一覧をすべて読み込み直す (言語を変えたとき・読書状態を取り込み直すとき)
+    /// 一覧を先頭から読み込み直す。読みかけの本 (shelf) は検索・並べ替え・絞り込みでは
+    /// 変わらないので、ここでは読み直さない (統計・読書状態・言語が変わった側が呼ぶ)
     pub(in crate::ui) fn reload(self: &Rc<Self>) {
         self.load_books(false, None);
-        self.load_shelf();
     }
 
     pub(super) fn update_list_bar(&self) {

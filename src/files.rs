@@ -32,22 +32,28 @@ pub fn resolve_library_file(library_path: &Path, file: &Path) -> Option<PathBuf>
 }
 
 pub fn image_content_type(path: &Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "png" => Some("image/png"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else {
+        None
     }
 }
 
 /// 上限を超えるファイルは読まない
 pub fn read_limited(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let file = fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > max_bytes {
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
         return None;
     }
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(max_bytes + 1).read_to_end(&mut buffer).ok()?;
     (buffer.len() as u64 <= max_bytes).then_some(buffer)
 }

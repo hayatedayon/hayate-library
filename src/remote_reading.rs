@@ -150,8 +150,11 @@ pub(crate) fn states(
             params![META_ROOT, key],
         )?;
     }
-    for source in gone.keys() {
-        tx.execute("DELETE FROM sync_reading WHERE source = ?1", [source])?;
+    if !gone.is_empty() {
+        let mut delete = tx.prepare("DELETE FROM sync_reading WHERE source = ?1")?;
+        for source in gone.keys() {
+            delete.execute([source])?;
+        }
     }
     {
         let mut put = tx.prepare(

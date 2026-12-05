@@ -113,13 +113,19 @@ pub fn record(history: &mut History, snapshot: &Snapshot) -> bool {
     changed
 }
 
+#[derive(Serialize)]
+struct StoredHistoryRef<'a> {
+    version: u32,
+    books: &'a History,
+}
+
 /// 控えを書き出す
 pub fn save(file: &Path, history: &History) -> std::io::Result<()> {
     private_file::write_json_within(
         file,
-        &StoredHistory {
+        &StoredHistoryRef {
             version: FORMAT_VERSION,
-            books: history.clone(),
+            books: history,
         },
         MAX_FILE_BYTES,
     )
@@ -129,15 +135,18 @@ pub fn save(file: &Path, history: &History) -> std::io::Result<()> {
 /// 共有ファイルに記録が残っている本には触らない (読み直している途中かもしれないので)
 pub fn apply(snapshot: &mut Snapshot, history: &History) {
     // 本が何万冊あっても、控えごとに記録を端から探さずに済むように
-    let recorded: HashSet<String> = snapshot
+    let recorded: HashSet<&str> = snapshot
         .entries
         .iter()
-        .flat_map(|entry| entry.paths.iter().cloned())
+        .flat_map(|entry| entry.paths.iter().map(String::as_str))
         .collect();
-    for (path, finished) in history {
-        if recorded.contains(path) {
-            continue;
-        }
+    let missing: Vec<(&String, &Finished)> = history
+        .iter()
+        .filter(|(path, _)| !recorded.contains(path.as_str()))
+        .collect();
+    drop(recorded);
+    snapshot.entries.reserve(missing.len());
+    for (path, finished) in missing {
         snapshot.entries.push(Entry {
             paths: vec![path.clone()],
             fingerprint: finished.fingerprint.clone(),

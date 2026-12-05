@@ -57,6 +57,8 @@ impl Controller {
                     });
                 }
                 c.scroll_to_top();
+                c.sync_visible_rows();
+                c.update_covers();
             })),
         );
     }

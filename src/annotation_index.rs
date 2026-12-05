@@ -211,29 +211,31 @@ pub(crate) fn ingest(
     }
 
     let shelf = Shelf::new(conn, library_root);
-    let before = load_sources(conn)?;
+    let mut now = load_sources(conn)?;
     let listing = list_sources(shared_dir, sync);
-    let mut now = before.clone();
     // 入れ替える本。ファイルが変わった・消えた・結び付きが変わった本
     let mut affected: BTreeSet<String> = BTreeSet::new();
     let mut touched: BTreeSet<String> = BTreeSet::new();
 
-    for (id, source) in &before {
-        if !listing.contains_key(id) {
+    // 消えたファイルを先に取り除く (全体を clone せずに in-place で更新する)
+    now.retain(|id, source| {
+        if listing.contains_key(id) {
+            true
+        } else {
             affected.extend(source.links.keys().cloned());
-            now.remove(id);
             touched.insert(id.clone());
+            false
         }
-    }
+    });
     for (id, stamp) in &listing {
-        if before.get(id).is_some_and(|source| &source.stamp == stamp) {
+        if now.get(id).is_some_and(|source| &source.stamp == stamp) {
             continue;
         }
         let (owner, name) = split_id(id);
         let (record_path, fingerprint) =
             read_header(shared_dir, sync, owner, name).unwrap_or_default();
         let links = resolve(&shelf, owner == "local", &record_path, &fingerprint);
-        if let Some(source) = before.get(id) {
+        if let Some(source) = now.get(id) {
             affected.extend(source.links.keys().cloned());
         }
         affected.extend(links.keys().cloned());
@@ -303,22 +305,32 @@ pub(crate) fn ingest(
 
     // どのファイルを取り込んだかは、本の分を入れ替えた後に残す。途中で止まれば、次にやり直す
     let tx = conn.unchecked_transaction()?;
-    for id in &touched {
-        tx.execute("DELETE FROM annotation_links WHERE source = ?1", [id])?;
-        let Some(source) = now.get(id) else {
-            tx.execute("DELETE FROM annotation_sources WHERE source = ?1", [id])?;
-            continue;
-        };
-        tx.execute(
+    {
+        let mut del_links = tx.prepare_cached("DELETE FROM annotation_links WHERE source = ?1")?;
+        let mut del_source =
+            tx.prepare_cached("DELETE FROM annotation_sources WHERE source = ?1")?;
+        let mut put_source = tx.prepare_cached(
             "INSERT OR REPLACE INTO annotation_sources (source, stamp, record_path, fingerprint)
              VALUES (?1, ?2, ?3, ?4)",
-            params![id, source.stamp, source.record_path, source.fingerprint],
         )?;
-        for (path, by_path) in &source.links {
-            tx.execute(
-                "INSERT INTO annotation_links (source, epub_path, by_path) VALUES (?1, ?2, ?3)",
-                params![id, path, by_path],
-            )?;
+        let mut put_link = tx.prepare_cached(
+            "INSERT INTO annotation_links (source, epub_path, by_path) VALUES (?1, ?2, ?3)",
+        )?;
+        for id in &touched {
+            del_links.execute([id])?;
+            let Some(source) = now.get(id) else {
+                del_source.execute([id])?;
+                continue;
+            };
+            put_source.execute(params![
+                id,
+                source.stamp,
+                source.record_path,
+                source.fingerprint
+            ])?;
+            for (path, by_path) in &source.links {
+                put_link.execute(params![id, path, by_path])?;
+            }
         }
     }
     set_meta(&tx, META_DIRS, &dirs)?;
@@ -776,11 +788,22 @@ fn fold_unicode(ch: char) -> char {
 
 /// 空白の並びを 1 つの空白にして、1 行にした文字
 fn flatten(text: &str) -> Vec<char> {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .collect()
+    let mut out = Vec::with_capacity(text.len());
+    let mut need_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                need_space = true;
+            }
+        } else {
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// 結果に出す文字列と、その中で一致したところ

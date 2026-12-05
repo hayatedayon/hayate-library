@@ -97,7 +97,8 @@ impl Controller {
         };
         library.set_view_index(index as i32);
         library.set_view(view_mode(index));
-        self.layout_changed();
+        // 行の高さが変わるので、スクロール位置を新しい行の境目に移してから表紙を 1 度だけ頼む
+        self.apply_layout();
         // 行の高さが変わった。ListView が覚えている位置は前の高さで数えたものなので、捨てさせる
         // (replace_rows)。この後のスクロール位置は行の境目なので、並べ直してもずれない
         self.replace_rows();
@@ -105,6 +106,7 @@ impl Controller {
         library.set_content_y(-((first / columns) as f32) * library.get_row_height());
         self.sync_visible_rows();
         self.update_covers();
+        self.maybe_load_more();
     }
 
     pub(super) fn toggle_group_series(self: &Rc<Self>) {

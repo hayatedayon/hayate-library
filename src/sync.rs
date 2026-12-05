@@ -573,13 +573,25 @@ impl Sync {
     /// `add` へ渡す (端末の名前と記録。渡したものは持たない)。新しい版・壊れたものは空として
     /// 読む (crate::reading_log)。読む大きさの合計には上限がある (`MAX_LIBRARY_TOTAL_BYTES`。
     /// 超えたら、残りの端末は今回は読まない)
+    #[cfg(test)]
     pub fn for_each_reading_log(&self, add: impl FnMut(&str, crate::reading_log::LogFile)) {
-        self.for_each_reading_log_within(MAX_LIBRARY_TOTAL_BYTES, add);
+        self.for_each_reading_log_for(None, add);
+    }
+
+    /// [`Sync::for_each_reading_log`] の、1 冊 (`only`) だけに絞って読める版。
+    /// `only` が指定されているときは、ほかの本の項目を読み飛ばしてメモリを抑える
+    pub fn for_each_reading_log_for(
+        &self,
+        only: Option<&str>,
+        add: impl FnMut(&str, crate::reading_log::LogFile),
+    ) {
+        self.for_each_reading_log_within(MAX_LIBRARY_TOTAL_BYTES, only, add);
     }
 
     fn for_each_reading_log_within(
         &self,
         total: u64,
+        only: Option<&str>,
         mut add: impl FnMut(&str, crate::reading_log::LogFile),
     ) {
         let mut budget = Budget::new(total);
@@ -591,7 +603,11 @@ impl Sync {
             if !budget.take(&file, crate::reading_log::MAX_FILE_BYTES) {
                 break;
             }
-            add(&device, crate::reading_log::load(&file));
+            let log = match only {
+                Some(target) => crate::reading_log::load_book(&file, target),
+                None => crate::reading_log::load(&file),
+            };
+            add(&device, log);
         }
     }
 
@@ -775,11 +791,11 @@ impl LatestStates {
         if limit.is_future(&state.last_read_at) {
             return;
         }
-        let better = self
-            .latest
-            .get(&state.fingerprint)
-            .is_none_or(|known| rank_of(&state) > rank_of(known));
-        if better {
+        if let Some(known) = self.latest.get_mut(&state.fingerprint) {
+            if rank_of(&state) > rank_of(known) {
+                *known = state;
+            }
+        } else {
             self.latest.insert(state.fingerprint.clone(), state);
         }
     }
@@ -1979,7 +1995,7 @@ mod tests {
             let mut marks = Vec::new();
             observer.for_each_reader_marks_within(FP, total, |found| marks.push(found));
             let mut logs = 0;
-            observer.for_each_reading_log_within(total, |_, log| {
+            observer.for_each_reading_log_within(total, None, |_, log| {
                 logs += usize::from(!log.books.is_empty())
             });
             (records, marks.len(), logs)

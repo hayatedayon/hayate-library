@@ -18,9 +18,11 @@
 //! Reader の記録は、そのまま読み込む。大きさに上限を設け、日付と日時の形、数の範囲を確かめ、
 //! 本を指していない鍵は捨てる。新しい版のファイルは使わない。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::fingerprint;
@@ -170,6 +172,100 @@ pub fn load(file: &Path) -> LogFile {
     private_file::read_versioned::<LogFile>(file, MAX_FILE_BYTES, READER_FORMAT_VERSION)
         .map(clean)
         .unwrap_or_default()
+}
+
+/// 1 端末の記録から `only` (本の指紋) の 1 冊ぶんだけを読む。
+/// ほかの本の項目は `IgnoredAny` で読み飛ばし、図書館全体の `BookLog` をメモリに作らない
+pub fn load_book(file: &Path, only: &str) -> LogFile {
+    if !fingerprint::is_valid(only) {
+        return LogFile::default();
+    }
+    private_file::read_versioned_seed(
+        file,
+        MAX_FILE_BYTES,
+        READER_FORMAT_VERSION,
+        OnlyBookFileSeed { only },
+    )
+    .map(clean)
+    .unwrap_or_default()
+}
+
+struct OnlyBookFileSeed<'a> {
+    only: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OnlyBookFileSeed<'_> {
+    type Value = LogFile;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(OnlyBookFileVisitor { only: self.only })
+    }
+}
+
+struct OnlyBookFileVisitor<'a> {
+    only: &'a str,
+}
+
+impl<'de> Visitor<'de> for OnlyBookFileVisitor<'_> {
+    type Value = LogFile;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a reading log object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut version = 0u32;
+        let mut books = BTreeMap::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "version" => version = map.next_value()?,
+                "books" => {
+                    books = map.next_value_seed(OnlyBookMapSeed { only: self.only })?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(LogFile { version, books })
+    }
+}
+
+struct OnlyBookMapSeed<'a> {
+    only: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OnlyBookMapSeed<'_> {
+    type Value = BTreeMap<String, BookLog>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(OnlyBookMapVisitor { only: self.only })
+    }
+}
+
+struct OnlyBookMapVisitor<'a> {
+    only: &'a str,
+}
+
+impl<'de> Visitor<'de> for OnlyBookMapVisitor<'_> {
+    type Value = BTreeMap<String, BookLog>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a map of book reading logs")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = BTreeMap::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == self.only {
+                let book: BookLog = map.next_value()?;
+                found.insert(key.into_owned(), book);
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// ある日時を、ローカルの日付にする。読めなければ None。手で付けた『読了』の日付に使う
@@ -575,6 +671,44 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             r#"{"version":99,"books":{}}"#
         );
+    }
+
+    #[test]
+    fn load_book_reads_only_the_requested_book_and_respects_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        fs::write(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "books": {
+                    FP1: {
+                        "title": "猫",
+                        "finishes": [{ "at": "2026-02-01T00:00:00.000Z", "day": "2026-02-01" }],
+                        "days": { "2026-02-01": { "seconds": 120, "chars": 500 } }
+                    },
+                    FP2: {
+                        "title": "犬",
+                        "days": { "2026-02-02": { "seconds": 300, "chars": 900 } }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let one = load_book(&file, FP2);
+        assert_eq!(one.books.len(), 1);
+        assert_eq!(one.books[FP2].title, "犬");
+        assert_eq!(one.books[FP2].days["2026-02-02"].seconds, 300);
+        assert!(load_book(&file, "not a fingerprint").books.is_empty());
+        assert!(load_book(&file, "v1:9:0000000000000000").books.is_empty());
+
+        // 新しい版のファイルは 1 冊だけ読む経路でも使わない
+        fs::write(&file, r#"{"version":99,"books":"a new shape"}"#).unwrap();
+        assert!(load_book(&file, FP1).books.is_empty());
+        // 壊れたファイルも空
+        fs::write(&file, "{ broken").unwrap();
+        assert!(load_book(&file, FP1).books.is_empty());
     }
 
     #[test]

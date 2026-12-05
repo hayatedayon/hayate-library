@@ -27,6 +27,7 @@ pub mod opf;
 pub mod walk;
 pub mod zipbook;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -247,7 +248,12 @@ pub fn scan_with_connection(
 
     let mut walk = || -> Result<(), ScanError> {
         for chunk in items.chunks(CHUNK_SIZE) {
-            let cached = load_cached(conn, chunk)?;
+            // 初回スキャン (キャッシュが空) では既存の行を引く問い合わせを省く
+            let cached = if existing == 0 {
+                (0..chunk.len()).map(|_| None).collect()
+            } else {
+                load_cached(conn, chunk)?
+            };
             let results: Vec<Result<Option<BookRow>, String>> = pool.install(|| {
                 chunk
                     .par_iter()
@@ -329,7 +335,10 @@ pub fn scan_with_connection(
 
     // 今回の走査で見なかった行 = ライブラリから消えた本。
     // 削除とまとめ直しを1つのトランザクションにして、一覧に途中の状態を見せない
-    let seen: HashSet<String> = items.iter().map(|item| path_string(item.path())).collect();
+    let seen: HashSet<Cow<'_, str>> = items
+        .iter()
+        .map(|item| item.path().to_string_lossy())
+        .collect();
     let tx = conn.unchecked_transaction()?;
     progress.removed = remove_unseen(&tx, &seen, &listing.unreadable)?;
     if progress.removed > 0 {
@@ -353,7 +362,8 @@ fn load_cached(conn: &Connection, items: &[Item]) -> rusqlite::Result<Vec<Option
     items
         .iter()
         .map(|item| {
-            stmt.query_row([path_string(item.path())], |row| {
+            let path = item.path().to_string_lossy();
+            stmt.query_row([path.as_ref()], |row| {
                 Ok(Cached {
                     epub_path: row.get(0)?,
                     file_size: row.get(1)?,
@@ -373,7 +383,7 @@ fn load_cached(conn: &Connection, items: &[Item]) -> rusqlite::Result<Vec<Option
 /// 中を読めなかったフォルダの下にある本は、消えたとみなさずに残す
 fn remove_unseen(
     conn: &Connection,
-    seen: &HashSet<String>,
+    seen: &HashSet<Cow<'_, str>>,
     unreadable: &[PathBuf],
 ) -> rusqlite::Result<usize> {
     let mut gone = Vec::new();
@@ -381,13 +391,13 @@ fn remove_unseen(
         let mut stmt = conn.prepare("SELECT id, path FROM books")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let path: String = row.get(1)?;
-            if seen.contains(&path) {
+            let path = row.get_ref(1)?.as_str()?;
+            if seen.contains(path) {
                 continue;
             }
             if unreadable
                 .iter()
-                .any(|dir| Path::new(&path).starts_with(dir))
+                .any(|dir| Path::new(path).starts_with(dir))
             {
                 eprintln!("hayate-library: kept {path}: its folder could not be read");
                 continue;

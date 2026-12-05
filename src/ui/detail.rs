@@ -14,7 +14,7 @@ use super::list::{format_index, reading_of};
 use super::{
     background, error_status, no_status, status, BookInfo, Controller, Detail, Mark, StatusKind,
 };
-use crate::annotations::{self, MarkKind};
+use crate::annotations::MarkKind;
 use crate::cover_store;
 use crate::library::{BookDetail, BookSummary};
 use crate::reading_marks;
@@ -32,15 +32,6 @@ pub struct DetailState {
     /// 次の巻
     next: Option<i64>,
     generation: i32,
-}
-
-/// 読み込んだ詳細
-struct Loaded {
-    book: BookDetail,
-    reader_available: bool,
-    marks: Vec<annotations::Mark>,
-    /// 読んだ時間の合計と読み終えた日 (Hayate Reader の記録)
-    reading: crate::BookReading,
 }
 
 impl Controller {
@@ -126,16 +117,8 @@ impl Controller {
         }
         background(
             &self.state,
-            move |state| {
-                let book = crate::get_book(state, id)?;
-                Ok(Loaded {
-                    book,
-                    reader_available: crate::reader_app_available(state),
-                    marks: crate::get_marks(state, id).unwrap_or_default(),
-                    reading: crate::get_book_reading(state, id).unwrap_or_default(),
-                })
-            },
-            move |c, loaded: Result<Loaded, crate::error::UserError>| {
+            move |state| crate::get_book_view(state, id),
+            move |c, loaded: Result<crate::BookDetailView, crate::error::UserError>| {
                 // 読み込んでいる間に別の本を開いたときは、後から届いたこちらを出さない
                 if c.detail.borrow().id != Some(id) {
                     return;
@@ -154,7 +137,7 @@ impl Controller {
         );
     }
 
-    fn show_detail(self: &Rc<Self>, loaded: Loaded) {
+    fn show_detail(self: &Rc<Self>, loaded: crate::BookDetailView) {
         let detail = self.window.global::<Detail>();
         let book = &loaded.book;
         let (generation, already_shown) = {
@@ -288,14 +271,7 @@ impl Controller {
         };
         background(
             &self.state,
-            move |state| {
-                Ok::<_, crate::error::UserError>(Loaded {
-                    book: crate::get_book(state, id)?,
-                    reader_available: crate::reader_app_available(state),
-                    marks: crate::get_marks(state, id).unwrap_or_default(),
-                    reading: crate::get_book_reading(state, id).unwrap_or_default(),
-                })
-            },
+            move |state| crate::get_book_view(state, id),
             move |c, loaded| {
                 // 読み直している間に閉じた・別の本にした・まだ最初の読み込みが届いていない
                 let current = {
@@ -519,7 +495,7 @@ fn book_info(book: &BookDetail) -> BookInfo {
 /// マーカーの色 (Reader の HIGHLIGHT_COLORS)。ほかの値は色にしない
 const HIGHLIGHT_COLORS: [&str; 4] = ["yellow", "green", "blue", "pink"];
 
-fn mark_row(mark: &annotations::Mark) -> Mark {
+fn mark_row(mark: &crate::annotations::Mark) -> Mark {
     // 付けた日を、手元のタイムゾーンで表示言語の書き方にする
     let date = local_date(&mark.created_at, &chrono::Local)
         .map(|(year, month, day)| super::i18n::format_date(year, month, day))

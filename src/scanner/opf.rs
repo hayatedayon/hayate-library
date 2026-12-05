@@ -74,8 +74,11 @@ struct Collected {
     collections: Vec<(String, String)>,
     /// refines 先の id → (property → 値)
     refinements: HashMap<String, HashMap<String, String>>,
-    /// マニフェストの id → (href, properties)
-    manifest: HashMap<String, (String, String)>,
+    /// マニフェストの id → href (`<metadata>` より前に `<manifest>` が現れたときと、
+    /// `cover_id` に一致した項目だけを覚える)
+    manifest: HashMap<String, String>,
+    /// EPUB 3 の `properties="cover-image"` を持つ項目の href
+    cover_image_href: Option<String>,
     /// EPUB 2 の `<meta name="cover" content="id">`
     cover_id: Option<String>,
     /// `meta.creators` と同じ並びの `dc:creator` の id (EPUB 3 の `refines` が役割を足す宛先)
@@ -101,6 +104,7 @@ pub fn parse_opf(content: &str) -> Result<OpfMetadata, String> {
     let mut meta = OpfMetadata::default();
     let mut collected = Collected::default();
     let mut in_metadata = false;
+    let mut metadata_done = false;
     let mut in_manifest = false;
     let mut current: Option<Field> = None;
     let mut property = PropertyMeta::default();
@@ -140,7 +144,7 @@ pub fn parse_opf(content: &str) -> Result<OpfMetadata, String> {
                 if in_metadata && current.is_none() && e.local_name().as_ref() == "meta" {
                     read_meta(&e, &mut meta, &mut collected);
                 } else if in_manifest && e.local_name().as_ref() == "item" {
-                    read_item(&e, &mut collected);
+                    read_item(&e, &mut collected, metadata_done);
                 }
             }
             Ok(Event::Text(t)) => {
@@ -195,6 +199,7 @@ pub fn parse_opf(content: &str) -> Result<OpfMetadata, String> {
                     }
                 } else if e.local_name().as_ref() == "metadata" {
                     in_metadata = false;
+                    metadata_done = true;
                 } else if e.local_name().as_ref() == "manifest" {
                     in_manifest = false;
                 }
@@ -323,11 +328,57 @@ fn collect_property(meta: &PropertyMeta, value: &str, collected: &mut Collected)
     }
 }
 
-/// マニフェストの `<item id="…" href="…" properties="…"/>` を覚える
-fn read_item(e: &BytesStart<'_>, collected: &mut Collected) {
-    if let (Some(id), Some(href)) = (attribute(e, "id"), attribute(e, "href")) {
-        let properties = attribute(e, "properties").unwrap_or_default();
-        collected.manifest.insert(id, (href, properties));
+/// マニフェストの `<item id="…" href="…" properties="…"/>` を 1 パスで読む。
+/// `<metadata>` を読み終えた後は `cover_id` が確定しているので、表紙に関係しない項目は覚えない
+fn read_item(e: &BytesStart<'_>, collected: &mut Collected, metadata_done: bool) {
+    let mut raw_id = None;
+    let mut raw_href = None;
+    let mut raw_properties = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.local_name().as_ref() {
+            "id" if raw_id.is_none() => raw_id = Some(attr.value),
+            "href" if raw_href.is_none() => raw_href = Some(attr.value),
+            "properties" if raw_properties.is_none() => raw_properties = Some(attr.value),
+            _ => {}
+        }
+    }
+    let (Some(raw_id), Some(raw_href)) = (raw_id, raw_href) else {
+        return;
+    };
+    let is_cover_image = raw_properties.as_ref().is_some_and(|props| {
+        unescape_with(props, resolve_html5_entity)
+            .is_ok_and(|props| props.split_whitespace().any(|p| p == "cover-image"))
+    });
+    if is_cover_image {
+        if collected.cover_image_href.is_none() {
+            if let Ok(href) = unescape_with(&raw_href, resolve_html5_entity) {
+                collected.cover_image_href = Some(href.into_owned());
+            }
+        }
+        return;
+    }
+    if metadata_done {
+        let Some(cover_id) = collected.cover_id.as_deref() else {
+            return;
+        };
+        let Ok(id) = unescape_with(&raw_id, resolve_html5_entity) else {
+            return;
+        };
+        if id != cover_id {
+            return;
+        }
+        if let Ok(href) = unescape_with(&raw_href, resolve_html5_entity) {
+            collected
+                .manifest
+                .insert(id.into_owned(), href.into_owned());
+        }
+    } else if let (Ok(id), Ok(href)) = (
+        unescape_with(&raw_id, resolve_html5_entity),
+        unescape_with(&raw_href, resolve_html5_entity),
+    ) {
+        collected
+            .manifest
+            .insert(id.into_owned(), href.into_owned());
     }
 }
 
@@ -357,15 +408,10 @@ fn apply_collections(meta: &mut OpfMetadata, collected: &Collected) {
 
 /// 表紙の画像。EPUB 3 の cover-image、無ければ EPUB 2 の meta で指した項目
 fn cover_href(collected: &Collected) -> Option<String> {
-    collected
-        .manifest
-        .values()
-        .find(|(_, properties)| properties.split_whitespace().any(|p| p == "cover-image"))
-        .map(|(href, _)| href.clone())
-        .or_else(|| {
-            let id = collected.cover_id.as_ref()?;
-            collected.manifest.get(id).map(|(href, _)| href.clone())
-        })
+    collected.cover_image_href.clone().or_else(|| {
+        let id = collected.cover_id.as_ref()?;
+        collected.manifest.get(id).cloned()
+    })
 }
 
 #[cfg(test)]
@@ -475,6 +521,23 @@ mod tests {
         .unwrap();
         assert_eq!(meta.cover_href.as_deref(), Some("c%20over.png"));
         assert_eq!(meta.series, "Meta Series");
+    }
+
+    #[test]
+    fn reads_an_epub2_cover_even_when_manifest_precedes_metadata() {
+        let meta = parse_opf(
+            r#"<package>
+ <manifest>
+  <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  <item id="cover-img" href="cover.jpg" media-type="image/jpeg"/>
+ </manifest>
+ <metadata>
+  <meta name="cover" content="cover-img"/>
+ </metadata>
+</package>"#,
+        )
+        .unwrap();
+        assert_eq!(meta.cover_href.as_deref(), Some("cover.jpg"));
     }
 
     #[test]

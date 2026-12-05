@@ -104,7 +104,7 @@ pub(crate) fn ingest_reading_state(state: &AppState) -> CommandResult<bool> {
             let relinked = moved_books::relink_keys(&shelf, &mut marks);
             let merged = sync::merge_marks(&mut marks, &elsewhere, find, &limit);
             if relinked || merged {
-                if let Err(err) = reading_marks::save(marks_file, marks.clone()) {
+                if let Err(err) = reading_marks::save(marks_file, &marks) {
                     eprintln!("hayate-library: 読書状態を保存できません: {err}");
                 }
             }

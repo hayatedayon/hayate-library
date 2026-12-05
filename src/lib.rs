@@ -121,7 +121,8 @@ impl OpenLibrary {
         }
         Ok(OpenLibrary {
             path,
-            cover_db: Mutex::new(db::open(&db_path)?),
+            // 表紙の接続は主キー (id) で 1 冊ずつ引くだけなので、小さいキャッシュ (2 MiB) に抑える
+            cover_db: Mutex::new(db::open_with_cache_kb(&db_path, 2048)?),
             ingest_db: Mutex::new(db::open(&db_path)?),
             reader: Mutex::new(reader),
             db_path,
@@ -298,9 +299,11 @@ pub(crate) use app_settings::{
 };
 pub(crate) use ingest::{ingest_reading_state, set_reading_mark};
 pub(crate) use opening::{open_book, reader_app_available, reveal_book};
+#[cfg(test)]
+pub(crate) use queries::get_marks;
 pub(crate) use queries::{
-    continue_series, find_book, get_book, get_book_reading, get_marks, get_reading_stats,
-    get_stats, list_books, list_filters, list_series_groups, readings, BookReading,
+    continue_series, find_book, get_book, get_book_view, get_reading_stats, get_stats, list_books,
+    list_filters, list_series_groups, readings, BookDetailView, BookReading,
 };
 pub(crate) use scanning::scan_library;
 

@@ -94,6 +94,31 @@ impl GridModel {
         self.rows.borrow_mut().retain(|row, _| rows.contains(row));
     }
 
+    /// いま画面用に作って持っている行のカードだけを作り直す (表示言語を変えたとき。
+    /// 作っていない行は、次に渡すときに今の言語で作られる)
+    pub(super) fn refresh_materialized_rows(&self) {
+        let rows: Vec<(usize, Rc<VecModel<Card>>)> = self
+            .rows
+            .borrow()
+            .iter()
+            .map(|(&row, cards)| (row, Rc::clone(cards)))
+            .collect();
+        let list = self.list.borrow();
+        let images = self.images.borrow();
+        let columns = list.columns.max(1);
+        for (row, cards) in rows {
+            let start = row * columns;
+            let end = (start + columns).min(list.items.len());
+            for (column, index) in (start..end).enumerate() {
+                if column < cards.row_count() {
+                    let item = &list.items[index];
+                    let image = item.cover_id().and_then(|id| images.get(id));
+                    cards.set_row_data(column, card(index, item, image));
+                }
+            }
+        }
+    }
+
     fn make_card(&self, index: usize) -> Option<Card> {
         let list = self.list.borrow();
         let images = self.images.borrow();

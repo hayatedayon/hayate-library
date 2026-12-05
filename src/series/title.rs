@@ -123,12 +123,11 @@ fn volume_at_end(title: &str) -> Option<TitleSeries> {
 /// 副題の前の巻数は、括弧や「第」などの印があるときか、副題が「～」などで始まるとき、
 /// 副題がシリーズ名の繰り返しのときだけ認める (「Windows 10 実践ガイド」を巻数にしない)
 fn volume_before_subtitle(title: &str) -> Option<TitleSeries> {
-    let splits = title
+    for (split, _) in title
         .char_indices()
+        .rev()
         .filter(|(_, ch)| ch.is_whitespace())
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
-    for split in splits.into_iter().rev() {
+    {
         let head = title[..split].trim_end();
         let tail = title[split..].trim_start();
         if head.is_empty() || tail.is_empty() {
@@ -266,15 +265,17 @@ fn trailing_number(text: &str) -> Option<(usize, f64, NumberKind)> {
         .last()
         .map(|(i, _)| i)
     {
-        let digits: String = text[start..].chars().map(db::half_width_digit).collect();
-        if digits.len() > MAX_VOLUME_DIGITS {
-            return None;
+        let mut value: u64 = 0;
+        let mut count: usize = 0;
+        for ch in text[start..].chars() {
+            count += 1;
+            if count > MAX_VOLUME_DIGITS {
+                return None;
+            }
+            let digit = u64::from(db::half_width_digit(ch) as u32 - '0' as u32);
+            value = value * 10 + digit;
         }
-        return Some((
-            start,
-            digits.parse().ok()?,
-            NumberKind::Digits(digits.len()),
-        ));
+        return Some((start, value as f64, NumberKind::Digits(count)));
     }
     if let Some((word, number)) = VOLUME_WORDS.iter().find(|(word, _)| text.ends_with(word)) {
         return Some((text.len() - word.len(), *number, NumberKind::Word));
@@ -299,36 +300,48 @@ fn trailing_roman(text: &str) -> Option<(usize, f64)> {
     if start > 0 && !text[..start].ends_with(char::is_whitespace) {
         return None;
     }
-    let value = |ch| match ch {
-        'I' => 1,
-        'V' => 5,
+    let value = |byte: u8| match byte {
+        b'I' => 1i64,
+        b'V' => 5,
         _ => 10,
     };
-    let chars: Vec<u32> = text[start..].chars().map(value).collect();
-    let total = chars.iter().enumerate().fold(0i64, |sum, (i, &n)| {
-        if chars.get(i + 1).is_some_and(|&next| next > n) {
-            sum - i64::from(n)
+    let slice = &text[start..];
+    let mut total = 0i64;
+    let mut prev = 0i64;
+    for &byte in slice.as_bytes().iter().rev() {
+        let n = value(byte);
+        if n < prev {
+            total -= n;
         } else {
-            sum + i64::from(n)
+            total += n;
         }
-    });
-    // 正しい書き方 (「IIII」や「IIV」でない) のものだけ
-    (1..=39)
-        .contains(&total)
-        .then(|| roman(total))
-        .filter(|canonical| canonical == &text[start..])
-        .map(|_| (start, total as f64))
+        prev = n;
+    }
+    // 正しい書き方 (「IIII」や「IIV」でない) のものだけ (1..=39 の最長は "XXXVIII" の 7 バイト)
+    if !(1..=39).contains(&total) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    let len = write_roman(total, &mut buf);
+    (slice.as_bytes() == &buf[..len]).then_some((start, total as f64))
 }
 
-fn roman(mut n: i64) -> String {
-    let mut out = String::new();
-    for (value, symbol) in [(10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+fn write_roman(mut n: i64, buf: &mut [u8; 8]) -> usize {
+    let mut len = 0;
+    for (value, symbol) in [
+        (10, b"X".as_slice()),
+        (9, b"IX"),
+        (5, b"V"),
+        (4, b"IV"),
+        (1, b"I"),
+    ] {
         while n >= value {
-            out.push_str(symbol);
+            buf[len..len + symbol.len()].copy_from_slice(symbol);
+            len += symbol.len();
             n -= value;
         }
     }
-    out
+    len
 }
 
 fn strip_suffix_ignore_ascii_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {

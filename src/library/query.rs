@@ -265,8 +265,18 @@ impl ListQuery {
         } else {
             from.clone()
         };
+        // 外側の問い合わせがページ分の読書位置を結ぶので、内側の並べ替えでは
+        // 読書状態の絞り込みか、シリーズ外の最近読んだ順のときだけ結ぶ。
+        // 結ばないときは、並べ替え用の索引だけで ID を引ける (COVERING INDEX)
+        let page_from = if self.status.is_some()
+            || (self.sort == "last_read_at" && self.series_key.is_none())
+        {
+            format!("{from} {READING_JOIN}")
+        } else {
+            from
+        };
         Filter {
-            from: format!("{from} {READING_JOIN}"),
+            from: page_from,
             count_from,
             where_clause,
             values,

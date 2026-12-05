@@ -52,20 +52,29 @@ pub(crate) fn collections(conn: &Connection) -> rusqlite::Result<Vec<Collection>
 }
 
 pub(crate) fn for_book(conn: &Connection, id: i64) -> rusqlite::Result<BookOrganization> {
-    let Some(path) = library::epub_path(conn, id)? else {
+    let path = library::epub_path(conn, id)?;
+    for_book_path(conn, path.as_deref())
+}
+
+/// すでに引いてある `epub_path` で本の整理を読む (詳細読み込みで `epub_path` を二重に引かないため)
+pub(crate) fn for_book_path(
+    conn: &Connection,
+    path: Option<&str>,
+) -> rusqlite::Result<BookOrganization> {
+    let Some(path) = path else {
         return Ok(BookOrganization::default());
     };
     let (favorite, rating) = conn
         .query_row(
             "SELECT favorite, rating FROM book_organization WHERE epub_path = ?1",
-            [&path],
+            [path],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .unwrap_or_default();
     let memberships = conn
-        .prepare("SELECT collection_id FROM collection_books WHERE epub_path = ?1")?
-        .query_map([&path], |row| row.get(0))?
+        .prepare_cached("SELECT collection_id FROM collection_books WHERE epub_path = ?1")?
+        .query_map([path], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(BookOrganization {
         favorite,
@@ -105,11 +114,16 @@ pub(crate) fn relink(
     shelf: &moved_books::Shelf<'_>,
     records: &mut Records,
 ) -> bool {
-    let libraries = state.settings.libraries();
+    // 登録済みのライブラリの場所を先に実体パスへ解決しておき、本ごとに canonicalize し直さない
+    let roots: Vec<std::path::PathBuf> = state
+        .settings
+        .libraries()
+        .into_iter()
+        .map(|entry| std::fs::canonicalize(&entry.path).unwrap_or(entry.path))
+        .collect();
     records.relink(shelf, |path| {
-        libraries.iter().any(|entry| {
-            let root = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
-            path.starts_with(&root) && crate::files::resolve_library_file(&root, path).is_some()
+        roots.iter().any(|root| {
+            path.starts_with(root) && crate::files::resolve_library_file(root, path).is_some()
         })
     })
 }

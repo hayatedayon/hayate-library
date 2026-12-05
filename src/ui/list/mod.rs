@@ -353,13 +353,17 @@ impl Controller {
             if let Some(controller) = c() {
                 let first = usize::try_from(first).unwrap_or(0);
                 let last = usize::try_from(last).unwrap_or(0).max(first);
-                {
+                let changed = {
                     let mut list = controller.list.borrow_mut();
+                    let changed = list.visible != (first, last);
                     list.visible = (first, last);
                     list.deepest_row = list.deepest_row.max(first);
+                    changed
+                };
+                if changed {
+                    controller.update_covers();
+                    controller.maybe_load_more();
                 }
-                controller.update_covers();
-                controller.maybe_load_more();
             }
         });
         let c = this.clone();

@@ -140,7 +140,7 @@ fn fill_fingerprints(state: &AppState, library: &OpenLibrary) {
     match reading_marks::load_for_update(&state.reading_marks_file) {
         Ok(mut marks) => {
             if moved_books::fill_fingerprints(&mut marks, &found) {
-                if let Err(err) = reading_marks::save(&state.reading_marks_file, marks) {
+                if let Err(err) = reading_marks::save(&state.reading_marks_file, &marks) {
                     eprintln!("hayate-library: 読書状態を保存できません: {err}");
                 }
             }

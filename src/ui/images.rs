@@ -152,6 +152,21 @@ pub fn to_buffer(image: &image::RgbImage) -> Pixels {
     pixels
 }
 
+/// 展開済みの表紙を、枠 (`width`×`height`) に合わせて直接 RGBA の `Pixels` に書き出す
+pub fn fit_pixels(source: &crate::covers::Source, width: u32, height: u32) -> Pixels {
+    let (width, height) = (width.max(1), height.max(1));
+    let mut pixels = Pixels::new(width, height);
+    crate::covers::fit_rgba_into(source, width, height, pixels.make_mut_bytes());
+    pixels
+}
+
+/// 表紙のバイト列を、枠 (`width`×`height`) に合わせて直接 RGBA の `Pixels` へ展開する
+pub fn decode_to_fit_pixels(bytes: &[u8], width: u32, height: u32) -> Option<Pixels> {
+    let (decode_width, decode_height) = crate::covers::decode_size_for_fit(width, height);
+    let source = crate::covers::decode_for(bytes, decode_width, decode_height)?;
+    Some(fit_pixels(&source, width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

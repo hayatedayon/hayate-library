@@ -130,11 +130,8 @@ impl Controller {
     /// 表示言語を替えたとき、並んでいるカードを今の言語で作り直す (著者の欄の役割の言葉)。一覧を
     /// 読み込み直さないので、スクロール位置と並びはそのまま
     pub(in crate::ui) fn relabel_cards(&self) {
-        let count = self.list.borrow().items.len();
         let grid = Rc::clone(&self.grid.borrow());
-        for index in 0..count {
-            grid.card_changed(index);
-        }
+        grid.refresh_materialized_rows();
     }
 
     /// 1 冊の読書状態が変わったとき、その本のカードだけを差し替える。一覧を読み込み直すと
