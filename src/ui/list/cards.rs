@@ -137,8 +137,8 @@ impl Controller {
         grid.refresh_materialized_rows();
     }
 
-    /// 1 冊の読書状態が変わったとき、その本のカードだけを差し替える。一覧を読み込み直すと
-    /// スクロール位置が失われるので、並びや絞り込みは次に読み込み直すまでそのままにする
+    /// 1 冊の読書状態が変わったとき、その本のカードだけを差し替える (並びや絞り込みが
+    /// 読書状態に依存しない一覧で、スクロール位置を保ったまま更新するときに使う)
     pub(in crate::ui) fn refresh_book(&self, book: BookSummary) {
         let index = {
             let mut list = self.list.borrow_mut();

@@ -1193,6 +1193,24 @@ describe("sorting and filtering", () => {
     await app.click({ type: "AppButton", label: "絞り込み" });
   });
 
+  test("reloads a status-filtered list when a book's reading mark is changed by hand", async () => {
+    await app.click({ type: "AppButton", label: "絞り込み" });
+    await app.click({ label: "未読", role: "Button" });
+    await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
+    await openDetails("春と修羅");
+    try {
+      await app.pick("読書状態", "読了");
+      await app.waitFor(async () => !(await cardTitles()).includes("春と修羅"));
+      await app.pick("読書状態", "自動 (Hayate Reader の記録)");
+      await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
+    } finally {
+      await closeDetails().catch(() => {});
+      await app.click({ type: "AppButton", label: "条件をすべて解除" }).catch(() => {});
+      await waitForCards(FIXTURE_BOOKS.length).catch(() => {});
+      await app.click({ type: "AppButton", label: "絞り込み" }).catch(() => {});
+    }
+  });
+
   test("filters by a tag", async () => {
     const tagged = FIXTURE_BOOKS.filter((book) => book.tags.includes("童話")).map((book) => book.title);
     await app.click({ type: "AppButton", label: "絞り込み" });

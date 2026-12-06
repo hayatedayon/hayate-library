@@ -487,7 +487,10 @@ impl Controller {
                             info.cover = cover;
                             detail.set_book(info);
                         }
-                        c.refresh_book(book.summary);
+                        if !c.reload_for_reading_change() {
+                            c.refresh_book(book.summary);
+                        }
+                        c.load_shelf();
                     }
                     Err(err) => {
                         // 選択を、保存されている状態に戻す
