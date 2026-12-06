@@ -121,12 +121,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev build-essential file
 
-      # インストーラを作る道具は、ビルドごとに固定した版をインストールする。
-      - name: Install packaging tools
+      - name: Select release package formats
+        id: packages
         shell: bash
         run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          rpm=false
+          case "$RUNNER_OS" in
+            Linux) formats=appimage ;;
+            Windows) formats= ;;
+            macOS) formats=dmg ;;
+          esac
+          # 試しのビルドでも、アプリの版にプレリリースの印があればインストーラを省く。
+          if [[ "$version" != *-* ]]; then
+            case "$RUNNER_OS" in
+              Linux) formats=deb,appimage; rpm=true ;;
+              Windows) formats=nsis,wix ;;
+            esac
+          fi
+          echo "formats=$formats" >> "$GITHUB_OUTPUT"
+          echo "rpm=$rpm" >> "$GITHUB_OUTPUT"
+
+      # インストーラを作る道具は、ビルドごとに固定した版をインストールする。
+      - name: Install packaging tools
+        if: steps.packages.outputs.formats != ''
+        shell: bash
+        env:
+          PACKAGE_RPM: ${{ steps.packages.outputs.rpm }}
+        run: |
           cargo install --locked cargo-packager@0.11.8
-          if [ "$RUNNER_OS" = Linux ]; then cargo install --locked cargo-generate-rpm@0.21.0; fi
+          if [ "$PACKAGE_RPM" = true ]; then cargo install --locked cargo-generate-rpm@0.21.0; fi
 
       - name: Build the app
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -145,20 +170,17 @@ jobs:
             sha256sum --check
           install -D -m 0755 "$apprun" "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
 
-      # Linux は deb と AppImage、Windows は NSIS (.exe) と WiX (.msi)、macOS は dmg。
       - name: Package the app
+        if: steps.packages.outputs.formats != ''
         shell: bash
+        env:
+          FORMATS: ${{ steps.packages.outputs.formats }}
         run: |
           set -euo pipefail
-          case "$RUNNER_OS" in
-            Linux) formats=deb,appimage ;;
-            Windows) formats=nsis,wix ;;
-            macOS) formats=dmg ;;
-          esac
-          cargo packager --release --target ${{ matrix.target }} --formats "$formats"
+          cargo packager --release --target ${{ matrix.target }} --formats "$FORMATS"
 
       - name: Package the rpm (Linux)
-        if: runner.os == 'Linux'
+        if: steps.packages.outputs.rpm == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -271,16 +293,20 @@ jobs:
           }
           case "$RUNNER_OS" in
             Linux)
-              add "$PACKAGES/*.deb" "$stem.deb"
-              add "$PACKAGES/*.rpm" "$stem.rpm"
+              if [[ "$version" != *-* ]]; then
+                add "$PACKAGES/*.deb" "$stem.deb"
+                add "$PACKAGES/*.rpm" "$stem.rpm"
+              fi
               add "$PACKAGES/*.AppImage" "$stem.AppImage"
               add "$PACKAGES/*-portable.tar.gz" "$stem-portable.tar.gz"
               add "$PACKAGES/licenses/BUNDLED_LIBRARIES.txt" "BUNDLED_LIBRARIES.txt"
               add "$PACKAGES/licenses/*-appimage-sources.tar" "$stem-appimage-sources.tar"
               ;;
             Windows)
-              add "$PACKAGES/*.msi" "$stem-setup.msi"
-              add "$PACKAGES/*.exe" "$stem-setup.exe"
+              if [[ "$version" != *-* ]]; then
+                add "$PACKAGES/*.msi" "$stem-setup.msi"
+                add "$PACKAGES/*.exe" "$stem-setup.exe"
+              fi
               add "$PACKAGES/*-portable.zip" "$stem-portable.zip"
               ;;
             macOS)
