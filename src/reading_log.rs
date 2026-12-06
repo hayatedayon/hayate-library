@@ -7,11 +7,10 @@
 //!
 //! - **時間**: 端末をまたいで、本ごと・日ごとに足す。端末は自分の分だけを書き、ほかの端末の分を
 //!   取り込んで書き直すことはしないので、同じ時間が二重に足されることはない
-//! - **読み終えた日**: 同じ本・同じ日付 (`day`) の記録は日時の最も古い 1 件だけを残す
-//!   (1 冊につき 1 日 1 回まで)。加えて、別々の端末が同じ読み通しを二重に数えないよう、
-//!   日時の古い方から順に見て `WINDOW_MS` (24 時間) より近くに別の出どころの残した日時が
-//!   あれば落とす。同じ端末で別の日なら 24 時間以内でも残す。日付 (`day`) は書かれたまま
-//!   (その端末のローカルの日付) で、日時から計算し直さない
+//! - **読み終えた日**: まず端末ごとの記録で同じ本・同じ日付 (`day`) の重複を最も古い 1 件へ
+//!   整理し (Reader の保存時と同じ順)、そのうえで端末をまたいで 1 冊 1 日 1 回まで・別々の端末で
+//!   `WINDOW_MS` (24 時間) より近い記録は古い方だけを残す。同じ端末で別の日なら 24 時間以内でも
+//!   残す。日付 (`day`) は書かれたまま (その端末のローカルの日付) で、日時から計算し直さない
 //! - **本棚で手で付けた『読了』**: 付けた日時 (`set_at`) の、この端末のローカルの日付を、読み終えた
 //!   日として足す。Reader の記録と 24 時間以内に重なれば、Reader の記録だけを数える (本棚で付けた
 //!   だけなので)。手で付けた状態は 1 冊に 1 つ (付け直すと日時が変わる) なので、1 冊につき 1 回まで
@@ -20,7 +19,7 @@
 //! 本を指していない鍵は捨てる。新しい版のファイルは使わない。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -347,20 +346,28 @@ impl<'a> Merger<'a> {
                 entry.seconds += log.seconds;
                 entry.chars += log.chars;
             }
-            for finish in book.finishes {
-                if self.limit.is_future(&finish.at) {
+            let mut per_device: Vec<(i64, Finish)> = book
+                .finishes
+                .into_iter()
+                .filter(|finish| is_day(&finish.day) && !self.limit.is_future(&finish.at))
+                .filter_map(|finish| parse_iso(&finish.at).map(|ms| (ms, finish)))
+                .collect();
+            // 端末ごとの同日重複は Reader の整理と同じく最も古い 1 件だけを残してから
+            // 端末間の 24 時間ルールを当てる
+            per_device.sort_by(|(a_ms, a), (b_ms, b)| (a_ms, &a.at).cmp(&(b_ms, &b.at)));
+            let mut seen_days = HashSet::new();
+            for (ms, finish) in per_device {
+                if !seen_days.insert(finish.day.clone()) {
                     continue;
                 }
-                if let Some(ms) = parse_iso(&finish.at) {
-                    self.candidates
-                        .entry(fingerprint.clone())
-                        .or_default()
-                        .push(Candidate {
-                            ms,
-                            origin: Origin::Device(index),
-                            finish,
-                        });
-                }
+                self.candidates
+                    .entry(fingerprint.clone())
+                    .or_default()
+                    .push(Candidate {
+                        ms,
+                        origin: Origin::Device(index),
+                        finish,
+                    });
             }
         }
     }
