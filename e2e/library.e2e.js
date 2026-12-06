@@ -1424,9 +1424,13 @@ describe("unshelved, duplicates filters and batch operations", () => {
       await waitForCards(FIXTURE_BOOKS.length);
       await app.click(filters);
 
-      // 複数選択モードで 2 冊を選び、本棚へ一括追加・一括読了・自動へ戻す・本棚から外す
+      // 複数選択モードで「すべて選択」「選択解除」と 2 冊選択からの一括操作を確かめる
       await app.click({ type: "AppButton", label: "選択" });
       await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 1);
+      await app.click({ type: "AppButton", label: "すべて選択" });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes(`${FIXTURE_BOOKS.length} 件を選択中`));
+      await app.click({ type: "AppButton", label: "選択解除" });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes("0 件を選択中"));
       await app.click({ type: "BookCard", label: /^The Quiet Harbor の詳細/ });
       await app.click({ type: "BookCard", label: /^はやて図書室 1 の詳細/ });
       await app.waitFor(async () => (await app.texts("SelectionBar")).includes("2 件を選択中"));

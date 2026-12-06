@@ -58,17 +58,6 @@ impl ItemPages {
             .and_then(|cached| cached.items.get(index % PAGE_SIZE))
     }
 
-    /// 現在キャッシュに読み込まれている全項目の鍵を返す
-    pub(super) fn loaded_keys(&self) -> Vec<ItemKey> {
-        let mut keys = Vec::new();
-        for cached in self.pages.values() {
-            for item in &cached.items {
-                keys.push(item.key());
-            }
-        }
-        keys
-    }
-
     /// 末尾に次のページの項目を加え、加え始めた位置を返す
     pub(super) fn append_page(&mut self, items: Vec<Item>) -> usize {
         let from = self.len;

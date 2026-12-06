@@ -1,11 +1,14 @@
 //! 複数選択モードとシリーズ単位の一括操作 (本棚への追加・解除、読書状態の一括変更)。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model};
 
-use super::super::{background, background_long, Controller, Library, Organization};
+use super::super::shelf::NOTICE_LINGER;
+use super::super::{background, background_long, error_status, Controller, Library, Organization};
 use super::{ItemKey, ListState};
+use crate::library::ListQuery;
 use crate::organization::{BatchTarget, Edit};
 use crate::reading_marks::Status as MarkStatus;
 
@@ -17,6 +20,13 @@ fn to_batch_targets(list: &ListState) -> Vec<BatchTarget> {
             ItemKey::Series(series) => BatchTarget::Series(series.clone()),
         })
         .collect()
+}
+
+fn from_batch_target(target: BatchTarget) -> ItemKey {
+    match target {
+        BatchTarget::Book(id) => ItemKey::Book(id),
+        BatchTarget::Series(series) => ItemKey::Series(series),
+    }
 }
 
 fn parse_batch_status(index: i32) -> Option<MarkStatus> {
@@ -50,6 +60,7 @@ impl Controller {
             let had = list.selection_mode || !list.selected_keys.is_empty();
             list.selection_mode = false;
             list.selected_keys.clear();
+            list.select_all_seq += 1;
             list.batch_busy = false;
             had
         };
@@ -63,6 +74,7 @@ impl Controller {
         let active = {
             let mut list = self.list.borrow_mut();
             list.selection_mode = !list.selection_mode;
+            list.select_all_seq += 1;
             if !list.selection_mode {
                 list.selected_keys.clear();
             }
@@ -84,6 +96,7 @@ impl Controller {
             let Some(key) = list.items.get(index).map(super::Item::key) else {
                 return;
             };
+            list.select_all_seq += 1;
             if !list.selected_keys.remove(&key) {
                 list.selected_keys.insert(key);
             }
@@ -95,29 +108,60 @@ impl Controller {
         }
     }
 
+    /// 現在の検索・絞り込み条件 (シリーズ内ならそのシリーズ内) に一致する全項目を
+    /// ページキャッシュの上限に関わらず DB から取得して選択する
     pub(super) fn select_all_items(self: &Rc<Self>) {
-        let series_key = {
-            let list = self.list.borrow();
-            list.series.as_ref().map(|series| series.key.clone())
-        };
-        if let Some(series_key) = series_key {
-            self.select_series_books(series_key);
-            return;
-        }
-        {
+        let library = self.state.library();
+        let expected = Arc::clone(&library);
+        let (query, grouped, list_seq, select_seq) = {
             let mut list = self.list.borrow_mut();
-            let keys = list.items.loaded_keys();
+            let (query, grouped, list_seq) = super::load::query_for(&list, 0);
             list.selection_mode = true;
-            list.selected_keys.extend(keys);
-        }
+            list.select_all_seq += 1;
+            (query, grouped, list_seq, list.select_all_seq)
+        };
         self.load_collections();
-        self.sync_selection_ui();
-        self.grid.borrow().refresh_materialized_rows();
+        background(
+            &self.state,
+            move |_| -> crate::CommandResult<Vec<BatchTarget>> {
+                let conn = library.reader()?;
+                let list_query = ListQuery::new(query);
+                crate::library::list_item_keys(&conn, &list_query, grouped).map_err(crate::internal)
+            },
+            move |c, result| {
+                if !Arc::ptr_eq(&c.state.library(), &expected) {
+                    return;
+                }
+                let Ok(targets) = result else {
+                    if let Err(err) = result {
+                        eprintln!("hayate-library: 全件選択の対象を取得できません: {err}");
+                    }
+                    return;
+                };
+                {
+                    let mut list = c.list.borrow_mut();
+                    if list.select_all_seq != select_seq
+                        || list.seq != list_seq
+                        || !list.selection_mode
+                    {
+                        return;
+                    }
+                    list.selected_keys.clear();
+                    for target in targets {
+                        list.selected_keys.insert(from_batch_target(target));
+                    }
+                }
+                c.sync_selection_ui();
+                c.grid.borrow().refresh_materialized_rows();
+            },
+        );
     }
 
     pub(super) fn deselect_all_items(self: &Rc<Self>) {
         {
-            self.list.borrow_mut().selected_keys.clear();
+            let mut list = self.list.borrow_mut();
+            list.select_all_seq += 1;
+            list.selected_keys.clear();
         }
         self.sync_selection_ui();
         self.grid.borrow().refresh_materialized_rows();
@@ -125,53 +169,10 @@ impl Controller {
 
     /// 開いているシリーズの全巻を選択状態にして一括操作バーを開く
     pub(super) fn select_series_all(self: &Rc<Self>) {
-        let series_key = {
-            let list = self.list.borrow();
-            list.series.as_ref().map(|series| series.key.clone())
-        };
-        let Some(series_key) = series_key else {
+        if self.list.borrow().series.is_none() {
             return;
-        };
-        self.load_collections();
-        self.select_series_books(series_key);
-    }
-
-    fn select_series_books(self: &Rc<Self>, series_key: String) {
-        let expected = series_key.clone();
-        background(
-            &self.state,
-            move |state| -> crate::CommandResult<Vec<i64>> {
-                let library = state.library();
-                let conn = library.reader()?;
-                let mut stmt = conn
-                    .prepare("SELECT id FROM books WHERE group_key = ?1 ORDER BY id")
-                    .map_err(crate::internal)?;
-                let ids: Vec<i64> = stmt
-                    .query_map([&series_key], |row| row.get(0))
-                    .map_err(crate::internal)?
-                    .collect::<Result<_, _>>()
-                    .map_err(crate::internal)?;
-                Ok(ids)
-            },
-            move |c, result| {
-                let Ok(ids) = result else {
-                    return;
-                };
-                {
-                    let mut list = c.list.borrow_mut();
-                    if list.series.as_ref().map(|s| s.key.as_str()) != Some(expected.as_str()) {
-                        return;
-                    }
-                    list.selection_mode = true;
-                    list.selected_keys.clear();
-                    for id in ids {
-                        list.selected_keys.insert(ItemKey::Book(id));
-                    }
-                }
-                c.sync_selection_ui();
-                c.grid.borrow().refresh_materialized_rows();
-            },
-        );
+        }
+        self.select_all_items();
     }
 
     pub(super) fn batch_collection(self: &Rc<Self>, collection_index: i32, add: bool) {
@@ -197,6 +198,8 @@ impl Controller {
     }
 
     pub(super) fn batch_reading_status(self: &Rc<Self>, status_index: i32) {
+        let library = self.state.library();
+        let expected = Arc::clone(&library);
         let targets = {
             let mut list = self.list.borrow_mut();
             if list.batch_busy || list.selected_keys.is_empty() {
@@ -209,7 +212,7 @@ impl Controller {
         let status = parse_batch_status(status_index);
         background_long(
             &self.state,
-            move |state| crate::ingest::set_reading_marks(state, &targets, status),
+            move |state| crate::ingest::set_reading_marks(state, &library, &targets, status),
             move |c, result| {
                 {
                     c.list.borrow_mut().batch_busy = false;
@@ -217,6 +220,12 @@ impl Controller {
                 c.sync_selection_ui();
                 if let Err(err) = result {
                     eprintln!("hayate-library: 読書状態を一括保存できません: {err}");
+                    if Arc::ptr_eq(&c.state.library(), &expected) {
+                        c.show_open_status(error_status(&err), Some(NOTICE_LINGER));
+                    }
+                    return;
+                }
+                if !Arc::ptr_eq(&c.state.library(), &expected) {
                     return;
                 }
                 if !c.reload_for_reading_change() {

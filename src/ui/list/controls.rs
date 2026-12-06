@@ -1,11 +1,15 @@
 //! ヘッダーの操作 (検索・並べ替え・見せ方・シリーズでまとめる・絞り込み)。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::super::preferences::{self};
-use super::super::{background, background_long, Choice, Controller, Library, Messages, Theme};
+use super::super::shelf::NOTICE_LINGER;
+use super::super::{
+    background, background_long, error_status, Choice, Controller, Library, Messages, Theme,
+};
 use super::*;
 use crate::library::Facets;
 
@@ -182,6 +186,9 @@ impl Controller {
             let mut list = self.list.borrow_mut();
             list.filters.duplicates = !list.filters.duplicates;
             list.series = None;
+            if !list.filters.duplicates {
+                list.drop_incomplete_duplicates();
+            }
             (list.filters.duplicates, list.duplicate_ids.is_some())
         };
         self.render_filters();
@@ -194,32 +201,35 @@ impl Controller {
     }
 
     fn load_duplicate_ids(self: &Rc<Self>) {
+        let library = self.state.library();
+        let expected = Arc::clone(&library);
         let seq = {
             let mut list = self.list.borrow_mut();
             list.duplicate_seq += 1;
             list.duplicate_seq
         };
+        self.clear_open_status();
         background_long(
             &self.state,
-            |state| crate::duplicates::duplicate_book_ids(state),
+            move |_| crate::duplicates::duplicate_book_ids_for(&library),
             move |c, result| {
-                let ids = match result {
-                    Ok(ids) => ids,
-                    Err(err) => {
-                        eprintln!("hayate-library: 重複候補を探せません: {err}");
-                        Vec::new()
+                if !Arc::ptr_eq(&c.state.library(), &expected) {
+                    return;
+                }
+                let outcome = c.list.borrow_mut().apply_duplicate_ids_result(seq, result);
+                match outcome {
+                    DuplicateLoadOutcome::Ignored => {}
+                    DuplicateLoadOutcome::Loaded { reload } => {
+                        if reload {
+                            c.reload();
+                        }
                     }
-                };
-                let reload = {
-                    let mut list = c.list.borrow_mut();
-                    if list.duplicate_seq != seq {
-                        return;
+                    DuplicateLoadOutcome::Failed { error } => {
+                        eprintln!("hayate-library: 重複候補を探せません: {error}");
+                        c.render_filters();
+                        c.show_open_status(error_status(&error), Some(NOTICE_LINGER));
+                        c.reload();
                     }
-                    list.duplicate_ids = Some(ids);
-                    list.filters.duplicates
-                };
-                if reload {
-                    c.reload();
                 }
             },
         );
@@ -360,6 +370,9 @@ impl Controller {
         {
             let mut list = self.list.borrow_mut();
             change(&mut list.filters);
+            if !list.filters.duplicates {
+                list.drop_incomplete_duplicates();
+            }
             // シリーズの中を見ているときは、絞り込みは一覧全体に掛ける
             list.series = None;
         }

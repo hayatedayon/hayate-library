@@ -126,6 +126,19 @@ struct ParentView {
     selected: i32,
 }
 
+/// 重複候補のキャッシュ。読めなかったファイルがあった場合は絞り込みを外したときに捨てて再試行する
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DuplicateCache {
+    ids: Vec<i64>,
+    incomplete: bool,
+}
+
+pub(super) enum DuplicateLoadOutcome {
+    Ignored,
+    Loaded { reload: bool },
+    Failed { error: crate::error::UserError },
+}
+
 pub struct ListState {
     items: ItemPages,
     total: usize,
@@ -147,11 +160,12 @@ pub struct ListState {
     filter_choices: Option<Facets>,
     filters_open: bool,
     /// 重複候補の本の ID。絞り込みで初めて必要になったときに求め、スキャン・ライブラリ切替で捨てる
-    duplicate_ids: Option<Vec<i64>>,
+    duplicate_ids: Option<DuplicateCache>,
     duplicate_seq: u64,
     /// 複数選択モードと選択中の項目
     selection_mode: bool,
     selected_keys: HashSet<ItemKey>,
+    select_all_seq: u64,
     batch_busy: bool,
     columns: usize,
     /// 行のモデルを作ってから ListView が並べ始めた行 (見えている先頭の行) のうち、いちばん下の
@@ -191,6 +205,7 @@ impl ListState {
             duplicate_seq: 0,
             selection_mode: false,
             selected_keys: HashSet::new(),
+            select_all_seq: 0,
             batch_busy: false,
             columns: 1,
             deepest_row: 0,
@@ -223,9 +238,12 @@ impl ListState {
             min_rating: filters.min_rating,
             collection: filters.collection.clone(),
             unorganized: filters.unorganized,
-            book_ids: filters
-                .duplicates
-                .then(|| self.duplicate_ids.clone().unwrap_or_default()),
+            book_ids: filters.duplicates.then(|| {
+                self.duplicate_ids
+                    .as_ref()
+                    .map(|cache| cache.ids.clone())
+                    .unwrap_or_default()
+            }),
             sort: Some(self.sort.0.to_string()),
             order: Some(self.sort.1.to_string()),
             ..Default::default()
@@ -239,6 +257,43 @@ impl ListState {
 
     pub(super) fn is_selected(&self, item: &Item) -> bool {
         self.selection_mode && self.selected_keys.contains(&item.key())
+    }
+
+    pub(super) fn drop_incomplete_duplicates(&mut self) {
+        if self
+            .duplicate_ids
+            .as_ref()
+            .is_some_and(|cache| cache.incomplete)
+        {
+            self.duplicate_ids = None;
+        }
+    }
+
+    /// 重複候補の取得結果を世代確認のうえ反映する。失敗時はキャッシュせず絞り込みを解除して再試行可能にする
+    pub(super) fn apply_duplicate_ids_result(
+        &mut self,
+        seq: u64,
+        result: crate::CommandResult<crate::duplicates::DuplicateIds>,
+    ) -> DuplicateLoadOutcome {
+        if self.duplicate_seq != seq {
+            return DuplicateLoadOutcome::Ignored;
+        }
+        match result {
+            Ok(found) => {
+                self.duplicate_ids = Some(DuplicateCache {
+                    ids: found.ids,
+                    incomplete: found.unreadable > 0,
+                });
+                DuplicateLoadOutcome::Loaded {
+                    reload: self.filters.duplicates,
+                }
+            }
+            Err(error) => {
+                self.duplicate_ids = None;
+                self.filters.duplicates = false;
+                DuplicateLoadOutcome::Failed { error }
+            }
+        }
     }
 
     /// 読書状態・整理情報の取り込みで一覧の並びや所属が変わりうるか
@@ -524,5 +579,80 @@ pub fn view_mode(index: usize) -> ViewMode {
         2 => ViewMode::Small,
         3 => ViewMode::List,
         _ => ViewMode::Medium,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::duplicates::DuplicateIds;
+    use crate::error::UserError;
+
+    fn test_list() -> ListState {
+        let dir = tempfile::tempdir().unwrap();
+        ListState::new(&Preferences::load(dir.path()))
+    }
+
+    #[test]
+    fn duplicate_filter_failure_is_not_cached_and_can_be_retried() {
+        let mut list = test_list();
+        list.filters.duplicates = true;
+        list.duplicate_seq = 1;
+
+        // 一時的な失敗 (NAS 未接続など) は「候補なし」としてキャッシュせず、絞り込みを外す
+        let failed = list.apply_duplicate_ids_result(1, Err(UserError::new("libraryUnavailable")));
+        assert!(matches!(failed, DuplicateLoadOutcome::Failed { .. }));
+        assert!(list.duplicate_ids.is_none());
+        assert!(!list.filters.duplicates);
+
+        // 再試行が成功したら結果をキャッシュする
+        list.filters.duplicates = true;
+        list.duplicate_seq = 2;
+        let loaded = list.apply_duplicate_ids_result(
+            2,
+            Ok(DuplicateIds {
+                ids: vec![1, 2],
+                unreadable: 0,
+            }),
+        );
+        assert!(matches!(
+            loaded,
+            DuplicateLoadOutcome::Loaded { reload: true }
+        ));
+        assert_eq!(
+            list.duplicate_ids,
+            Some(DuplicateCache {
+                ids: vec![1, 2],
+                incomplete: false,
+            })
+        );
+
+        // 古い世代の結果は無視する
+        let stale = list.apply_duplicate_ids_result(1, Err(UserError::new("libraryUnavailable")));
+        assert!(matches!(stale, DuplicateLoadOutcome::Ignored));
+        assert_eq!(list.duplicate_ids.as_ref().unwrap().ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn incomplete_duplicate_cache_is_dropped_when_filter_clears() {
+        let mut list = test_list();
+        list.filters.duplicates = true;
+        list.duplicate_seq = 1;
+
+        let loaded = list.apply_duplicate_ids_result(
+            1,
+            Ok(DuplicateIds {
+                ids: vec![3],
+                unreadable: 2,
+            }),
+        );
+        assert!(matches!(
+            loaded,
+            DuplicateLoadOutcome::Loaded { reload: true }
+        ));
+        assert!(list.duplicate_ids.as_ref().is_some_and(|c| c.incomplete));
+
+        list.drop_incomplete_duplicates();
+        assert!(list.duplicate_ids.is_none());
     }
 }

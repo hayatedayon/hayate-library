@@ -14,7 +14,7 @@ use crate::library::QueryParams;
 /// 読み込んだ分の終わりまで、あと何行になったら続きを読むか
 const LOAD_MORE_ROWS: usize = 4;
 
-fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
+pub(super) fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
     let filters = &list.filters;
     let query = QueryParams {
         q: (!list.query.is_empty()).then(|| list.query.clone()),
@@ -31,9 +31,12 @@ fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
         min_rating: filters.min_rating,
         collection: filters.collection.clone(),
         unorganized: filters.unorganized,
-        book_ids: filters
-            .duplicates
-            .then(|| list.duplicate_ids.clone().unwrap_or_default()),
+        book_ids: filters.duplicates.then(|| {
+            list.duplicate_ids
+                .as_ref()
+                .map(|cache| cache.ids.clone())
+                .unwrap_or_default()
+        }),
     };
     (query, list.grouped(), list.seq)
 }
@@ -95,6 +98,7 @@ impl Controller {
             let mut list = self.list.borrow_mut();
             if !append {
                 list.seq += 1;
+                list.select_all_seq += 1;
                 list.parent = None;
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));

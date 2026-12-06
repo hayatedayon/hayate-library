@@ -20,8 +20,15 @@ use reading_marks::Limit;
 /// どのファイルも更新時刻が前と同じなら、中は読まずにすぐ戻る。画面の読み取り用の接続とは
 /// 別の接続で書くので、取り込んでいる間も一覧や検索は止まらない
 pub(crate) fn ingest_reading_state(state: &AppState) -> CommandResult<bool> {
-    let mut loaded = state.records();
     let library = state.library();
+    ingest_reading_state_for(state, &library)
+}
+
+pub(crate) fn ingest_reading_state_for(
+    state: &AppState,
+    library: &crate::OpenLibrary,
+) -> CommandResult<bool> {
+    let mut loaded = state.records();
     let conn = library.ingest_db.lock().map_err(internal)?;
     let marks_file = &state.reading_marks_file;
     let organization_file = state.data_dir().join(book_organization::FILE_NAME);
@@ -227,14 +234,16 @@ pub(crate) fn set_reading_mark(
     get_book(state, id)
 }
 
-/// 複数の本・シリーズの読書状態をまとめて付け、1 回の保存と取り込みで反映する
+/// 複数の本・シリーズの読書状態をまとめて付け、1 回の保存と取り込みで反映する。
+/// 選択を受け付けた時点の `library` で対象を解決するため、バックグラウンド実行前に
+/// ライブラリが切り替わっても別のライブラリの本を書き換えない
 pub(crate) fn set_reading_marks(
     state: &AppState,
+    library: &crate::OpenLibrary,
     targets: &[crate::organization::BatchTarget],
     status: Option<reading_marks::Status>,
 ) -> CommandResult<usize> {
     let count = {
-        let library = state.library();
         let updates: Vec<(String, Option<reading_marks::Status>, String, String)> = {
             let conn = library.reader()?;
             let paths = crate::organization::resolve_target_paths(&conn, targets)?;
@@ -259,11 +268,10 @@ pub(crate) fn set_reading_marks(
         count
     };
     {
-        let library = state.library();
         let conn = library.ingest_db.lock().map_err(internal)?;
         db::invalidate_reading_state(&conn).map_err(internal)?;
     }
-    ingest_reading_state(state)?;
+    ingest_reading_state_for(state, library)?;
     Ok(count)
 }
 
@@ -576,15 +584,56 @@ mod tests {
             crate::organization::BatchTarget::Book(standalone),
         ];
 
-        let updated = set_reading_marks(&env.state, &targets, Some(Mark::Finished)).unwrap();
+        let library = env.state.library();
+        let updated =
+            set_reading_marks(&env.state, &library, &targets, Some(Mark::Finished)).unwrap();
         assert_eq!(updated, 3);
         assert!(env.reading("Vol 1").is_some_and(|r| r.finished));
         assert!(env.reading("Vol 2").is_some_and(|r| r.finished));
         assert!(env.reading("Standalone").is_some_and(|r| r.finished));
 
-        set_reading_marks(&env.state, &targets, None).unwrap();
+        set_reading_marks(&env.state, &library, &targets, None).unwrap();
         assert!(env.reading("Vol 1").is_none());
         assert!(env.reading("Vol 2").is_none());
         assert!(env.reading("Standalone").is_none());
+    }
+
+    #[test]
+    fn batch_reading_marks_stay_bound_to_the_library_at_invocation() {
+        let env = Env::new();
+        let root_a = env.library("LibraryA");
+        add_book(&root_a, "Book A", None);
+        env.add_and_scan(&root_a);
+        let id_in_a = env.id("Book A");
+        let library_a = env.state.library();
+
+        // 別のライブラリを追加して切り替える (どちらにも同じ ID = 1 の本がある)
+        let root_b = env.library("LibraryB");
+        add_book(&root_b, "Book B", None);
+        env.add_and_scan(&root_b);
+        let id_in_b = env.id("Book B");
+        assert_eq!(id_in_a, id_in_b);
+
+        // 切り替え前のライブラリ A に対して一括変更を実行する
+        let updated = set_reading_marks(
+            &env.state,
+            &library_a,
+            &[crate::organization::BatchTarget::Book(id_in_a)],
+            Some(Mark::Finished),
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+
+        // 切り替え先のライブラリ B の本は未読のまま
+        assert!(env.reading("Book B").is_none());
+
+        // ライブラリ A の本だけが読了になっている
+        let conn_a = library_a.reader().unwrap();
+        let books_a =
+            library::list_books(&conn_a, &library::ListQuery::new(Default::default())).unwrap();
+        assert!(books_a.books[0]
+            .reading
+            .as_ref()
+            .is_some_and(|r| r.finished));
     }
 }

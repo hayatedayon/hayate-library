@@ -13,7 +13,8 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 
 use super::list::{reading_of, tint_for};
 use super::{
-    background, error_status, images, no_status, status, Controller, Library, ShelfItem, StatusKind,
+    background, error_status, images, no_status, status, Controller, Library, ShelfItem, Status,
+    StatusKind,
 };
 use crate::cover_store;
 use crate::library::QueryParams;
@@ -25,7 +26,7 @@ const COVER_WIDTH: f32 = 40.0;
 const COVER_HEIGHT: f32 = 60.0;
 
 /// 開いたあと、知らせを出しておく間
-const NOTICE_LINGER: Duration = Duration::from_secs(5);
+pub(in crate::ui) const NOTICE_LINGER: Duration = Duration::from_secs(5);
 
 /// 「続きを読む」の本を直接開く操作の状態
 #[derive(Default)]
@@ -65,15 +66,38 @@ impl Controller {
         });
     }
 
+    /// 統計バーの知らせを更新する (`linger` があれば一定時間後に消す)
+    pub(in crate::ui) fn show_open_status(
+        self: &Rc<Self>,
+        notice: Status,
+        linger: Option<Duration>,
+    ) {
+        self.shelf_open.notice.stop();
+        self.window.global::<Library>().set_open_status(notice);
+        if let Some(duration) = linger {
+            let weak = Rc::downgrade(self);
+            self.shelf_open
+                .notice
+                .start(slint::TimerMode::SingleShot, duration, move || {
+                    if let Some(c) = weak.upgrade() {
+                        c.window.global::<Library>().set_open_status(no_status());
+                    }
+                });
+        }
+    }
+
+    pub(in crate::ui) fn clear_open_status(&self) {
+        self.shelf_open.notice.stop();
+        self.window.global::<Library>().set_open_status(no_status());
+    }
+
     /// 詳細を開かずに、前回の位置から本を開く。詳細の「続きを読む」と同じ経路で、Hayate Reader が
     /// 見つかれば Reader で、見つからなければ OS の既定のアプリで開く
     fn open_shelf_book(self: &Rc<Self>, id: i64) {
         if self.shelf_open.opening.replace(true) {
             return;
         }
-        self.shelf_open.notice.stop();
-        let library = self.window.global::<Library>();
-        library.set_open_status(status(StatusKind::Busy, "opening"));
+        self.show_open_status(status(StatusKind::Busy, "opening"), None);
         background(
             &self.state,
             move |state| {
@@ -82,19 +106,11 @@ impl Controller {
             },
             move |c, result| {
                 c.shelf_open.opening.set(false);
-                let library = c.window.global::<Library>();
-                library.set_open_status(match result {
+                let notice = match result {
                     Ok(()) => status(StatusKind::Ok, "opened"),
                     Err(err) => error_status(&err),
-                });
-                let weak = Rc::downgrade(c);
-                c.shelf_open
-                    .notice
-                    .start(slint::TimerMode::SingleShot, NOTICE_LINGER, move || {
-                        if let Some(c) = weak.upgrade() {
-                            c.window.global::<Library>().set_open_status(no_status());
-                        }
-                    });
+                };
+                c.show_open_status(notice, Some(NOTICE_LINGER));
             },
         );
     }
