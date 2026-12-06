@@ -881,9 +881,12 @@ mod tests {
         let lib_a = env.state.library();
 
         let mut list = test_list();
+        let strong_before = Arc::strong_count(&lib_a);
+        let weak_before = Arc::weak_count(&lib_a);
         assert!(!list.set_displayed_library(&lib_a));
         // 弱参照で保持するため、ライブラリ削除時に DB 接続を閉じられる
-        assert_eq!(Arc::strong_count(&lib_a), 2);
+        assert!(Arc::strong_count(&lib_a) <= strong_before);
+        assert_eq!(Arc::weak_count(&lib_a), weak_before + 1);
         list.selection_mode = true;
         list.selected_keys.insert(ItemKey::Book(1));
 
