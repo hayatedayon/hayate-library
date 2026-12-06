@@ -134,6 +134,48 @@ pub fn set(
     save(file, &books)
 }
 
+/// 複数冊の状態をまとめて 1 回の書き込みで保存する
+pub fn set_many(
+    file: &Path,
+    updates: &[(String, Option<Status>, String, String)],
+) -> std::io::Result<()> {
+    for (epub_path, _, _, _) in updates {
+        if epub_path.is_empty() || epub_path.len() > MAX_PATH_BYTES {
+            return Err(std::io::Error::other("unacceptable epub path"));
+        }
+    }
+    let mut books = load_for_update(file)?;
+    let mut changed = false;
+    for (epub_path, status, fingerprint, now) in updates {
+        let now = stamp_after(
+            now,
+            books
+                .get(epub_path.as_str())
+                .map_or("", |mark| mark.set_at.as_str()),
+        );
+        if status.is_none()
+            && books
+                .get(epub_path.as_str())
+                .is_none_or(|mark| mark.status.is_none())
+        {
+            continue;
+        }
+        books.insert(
+            epub_path.clone(),
+            Mark {
+                status: *status,
+                set_at: now,
+                fingerprint: fingerprint.clone(),
+            },
+        );
+        changed = true;
+    }
+    if changed {
+        save(file, &books)?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct StoredMarksRef<'a> {
     version: u32,

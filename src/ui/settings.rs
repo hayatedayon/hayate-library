@@ -416,6 +416,7 @@ impl Controller {
 
     /// 表示するライブラリを切り替える。走査済みなら、そのまま前の結果が出る
     pub(super) fn switch_library(self: &Rc<Self>, id: String) {
+        self.clear_selection();
         let prefs = self.window.global::<Prefs>();
         prefs.set_status(status(StatusKind::Busy, "switching"));
         background(
@@ -473,6 +474,7 @@ impl Controller {
     }
 
     fn remove_library(self: &Rc<Self>, id: String) {
+        self.clear_selection();
         background(
             &self.state,
             move |state| crate::remove_library(state, &id),
@@ -520,6 +522,7 @@ impl Controller {
             return;
         }
         let path = prefs.get_path_text().to_string();
+        self.clear_selection();
         prefs.set_saving(true);
         prefs.set_status(status(StatusKind::Busy, "checking"));
         background(

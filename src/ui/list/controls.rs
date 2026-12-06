@@ -1,11 +1,15 @@
 //! ヘッダーの操作 (検索・並べ替え・見せ方・シリーズでまとめる・絞り込み)。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::super::preferences::{self};
-use super::super::{background, Choice, Controller, Library, Messages, Theme};
+use super::super::shelf::NOTICE_LINGER;
+use super::super::{
+    background, background_long, error_status, Choice, Controller, Library, Messages, Theme,
+};
 use super::*;
 use crate::library::Facets;
 
@@ -53,13 +57,12 @@ impl Controller {
 
     /// 検索欄の文字を、本の一覧の検索語にする。変わっていなければ読み込み直さない
     pub(in crate::ui) fn apply_book_query(self: &Rc<Self>, text: String) {
-        let query = text.trim().to_string();
-        {
-            let mut list = self.list.borrow_mut();
-            if list.query == query {
-                return;
-            }
-            list.query = query;
+        let Some(had_selection) = self.list.borrow_mut().set_query(text.trim().to_string()) else {
+            return;
+        };
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
         }
         self.scroll_to_top();
         self.reload();
@@ -122,6 +125,7 @@ impl Controller {
             list.group_series = group;
             list.series = None;
         }
+        self.clear_selection();
         self.window.global::<Library>().set_group_series(group);
         self.scroll_to_top();
         self.reload();
@@ -158,16 +162,74 @@ impl Controller {
 
     /// スキャンでライブラリが変わったら、絞り込みの候補を取り直す
     pub(in crate::ui) fn invalidate_filter_choices(self: &Rc<Self>) {
-        let open = {
+        self.clear_selection();
+        let (open, duplicates_active) = {
             let mut list = self.list.borrow_mut();
             list.filter_choices = None;
-            list.filters_open
+            list.duplicate_ids = None;
+            list.duplicate_seq += 1;
+            (list.filters_open, list.filters.duplicates)
         };
         if open {
             // 開き直して取り直す
             self.list.borrow_mut().filters_open = false;
             self.toggle_filters();
         }
+        if duplicates_active {
+            self.load_duplicate_ids();
+        }
+    }
+
+    pub(super) fn toggle_duplicates_filter(self: &Rc<Self>) {
+        let (enable, cached, had_selection) = self.list.borrow_mut().toggle_duplicates();
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
+        }
+        self.render_filters();
+        self.scroll_to_top();
+        if !enable || cached {
+            self.reload();
+        } else {
+            self.load_duplicate_ids();
+        }
+    }
+
+    fn load_duplicate_ids(self: &Rc<Self>) {
+        let library = self.state.library();
+        let expected = Arc::clone(&library);
+        let seq = {
+            let mut list = self.list.borrow_mut();
+            list.duplicate_seq += 1;
+            list.duplicate_seq
+        };
+        self.clear_open_status();
+        background_long(
+            &self.state,
+            move |_| crate::duplicates::duplicate_book_ids_for(&library),
+            move |c, result| {
+                if !Arc::ptr_eq(&c.state.library(), &expected) {
+                    return;
+                }
+                let outcome = c.list.borrow_mut().apply_duplicate_ids_result(seq, result);
+                match outcome {
+                    DuplicateLoadOutcome::Ignored => {}
+                    DuplicateLoadOutcome::Loaded { reload } => {
+                        if reload {
+                            c.sync_selection_ui();
+                            c.reload();
+                        }
+                    }
+                    DuplicateLoadOutcome::Failed { error } => {
+                        eprintln!("hayate-library: 重複候補を探せません: {error}");
+                        c.sync_selection_ui();
+                        c.render_filters();
+                        c.show_open_status(error_status(&error), Some(NOTICE_LINGER));
+                        c.reload();
+                    }
+                }
+            },
+        );
     }
 
     /// 絞り込みのパネルとボタンを、今の状態に合わせる。言語を変えたときにも呼ぶ
@@ -183,6 +245,8 @@ impl Controller {
         library.set_status_filter(filters.status as i32);
         library.set_favorite_filter(filters.favorite);
         library.set_min_rating_filter(i32::from(filters.min_rating.unwrap_or(0)));
+        library.set_unorganized_filter(filters.unorganized);
+        library.set_duplicates_filter(filters.duplicates);
         let catalog = self.window.global::<Organization>().get_catalog();
         let mut collection_names = vec![messages.invoke_all_collections()];
         collection_names.extend(catalog.iter().map(|choice| choice.label));
@@ -240,6 +304,7 @@ impl Controller {
             list.filters.favorite
                 || list.filters.min_rating.is_some()
                 || list.filters.collection.is_some()
+                || list.filters.unorganized
         };
         if reload {
             self.reload();
@@ -297,15 +362,17 @@ impl Controller {
             .map(|facet| facet.name.clone())
     }
 
-    /// 条件が変わったら、パネルの見た目を直して一覧を読み直す
+    /// 条件が変わったら、選択を解除してパネルの見た目を直し、一覧を読み直す
     pub(super) fn change_filters(self: &Rc<Self>, change: impl FnOnce(&mut Filters)) {
-        {
-            let mut list = self.list.borrow_mut();
-            change(&mut list.filters);
-            // シリーズの中を見ているときは、絞り込みは一覧全体に掛ける
-            list.series = None;
-        }
+        let changed = self.list.borrow_mut().update_filters(change);
         self.render_filters();
+        let Some(had_selection) = changed else {
+            return;
+        };
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
+        }
         self.scroll_to_top();
         self.reload();
     }

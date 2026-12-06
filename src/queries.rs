@@ -11,12 +11,19 @@ pub(crate) fn list_books(
     state: &AppState,
     query: library::QueryParams,
 ) -> CommandResult<library::BookList> {
-    let query = library::ListQuery::new(query);
-    library::list_books(&*state.library().reader()?, &query).map_err(internal)
+    list_books_in(&state.library(), query)
 }
 
-pub(crate) fn list_series_groups(
-    state: &AppState,
+pub(crate) fn list_books_in(
+    library: &crate::OpenLibrary,
+    query: library::QueryParams,
+) -> CommandResult<library::BookList> {
+    let query = library::ListQuery::new(query);
+    library::list_books(&*library.reader()?, &query).map_err(internal)
+}
+
+pub(crate) fn list_series_groups_in(
+    library: &crate::OpenLibrary,
     query: library::QueryParams,
 ) -> CommandResult<library::GroupList> {
     // シリーズでまとめるときは、まとまり全体を出すのでシリーズの指定は受けない
@@ -24,7 +31,7 @@ pub(crate) fn list_series_groups(
         series_key: None,
         ..query
     });
-    library::list_series_groups(&*state.library().reader()?, &query).map_err(internal)
+    library::list_series_groups(&*library.reader()?, &query).map_err(internal)
 }
 
 /// 絞り込みに出すタグ・著者・出版社の候補。多い順に MAX_FACETS 件まで
@@ -538,7 +545,7 @@ mod tests {
             "bookNotFound"
         );
 
-        let groups = list_series_groups(&env.state, QueryParams::default()).unwrap();
+        let groups = list_series_groups_in(&env.state.library(), QueryParams::default()).unwrap();
         let saga = groups
             .groups
             .iter()

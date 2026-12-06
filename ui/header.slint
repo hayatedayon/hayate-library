@@ -77,6 +77,22 @@ component FilterPanel inherits VerticalLayout {
                 if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
             }
         }
+        AppButton {
+            text: @tr("Unshelved");
+            active: Library.unorganized-filter;
+            clicked => { Library.unorganized-filter-toggled(); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        AppButton {
+            text: @tr("Duplicates");
+            active: Library.duplicates-filter;
+            clicked => { Library.duplicates-filter-toggled(); }
+            changed has-focus => {
+                if self.has-focus { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
         AppSelect {
             width: 160px;
             label: @tr("Minimum rating");
@@ -428,13 +444,17 @@ export component Header inherits Rectangle {
 export component StatsBar inherits VerticalLayout {
     vertical-stretch: 0;
 
-    VerticalLayout {
+    HorizontalLayout {
         padding-left: Library.side;
         padding-right: Library.side;
         padding-top: 8px;
         padding-bottom: 8px;
+        spacing: 12px;
+        alignment: space-between;
         // 検索や絞り込みで狭めている間は、合う数を先に出す (0 件でも、一覧が空なのではないと分かる)
         Text {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
             text: Library.open-status.kind != StatusKind.none ? Messages.status(Library.open-status)
                 : Library.stats-error.code != ""
                 ? @tr("Failed to load: {0}", Messages.error(Library.stats-error.code, Library.stats-error.detail))
@@ -451,6 +471,12 @@ export component StatsBar inherits VerticalLayout {
             font-size: Theme.font-body;
             overflow: elide;
             accessible-role: text;
+        }
+
+        if Library.search-target == 0 && Library.empty == 0 && Library.total-books > 0: AppButton {
+            text: Library.selection-mode ? @tr("Done") : @tr("Select");
+            active: Library.selection-mode;
+            clicked => { Library.toggle-selection-mode(); }
         }
     }
 
@@ -565,6 +591,13 @@ export component SeriesBar inherits Rectangle {
                 height: 1px;
             }
 
+            if Library.series-total > 0: AppButton {
+                text: @tr("Batch edit");
+                active: Library.selection-mode;
+                enabled: !Library.batch-busy;
+                clicked => { Library.select-series-all(); }
+            }
+
             // 読みかけ・読み終えた巻があるシリーズでだけ出す
             if Library.continue-title != "": AppButton {
                 text: @tr("Continue: {0}", Library.continue-title);
@@ -572,6 +605,97 @@ export component SeriesBar inherits Rectangle {
                 // 長い題名は省略して、ウィンドウに収める
                 min-width: min(self.natural-width, 160px);
                 clicked => { Library.continue-series(); }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+/// 複数選択モード・シリーズ一括操作のバー
+export component SelectionBar inherits Rectangle {
+    /// 完了ボタンを押した
+    callback done();
+    background: Theme.bg-header;
+    vertical-stretch: 0;
+    property <int> collection-index: 0;
+    property <int> status-index: 0;
+
+    VerticalLayout {
+        FlexboxLayout {
+            padding-left: Library.side;
+            padding-right: Library.side;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing-horizontal: 8px;
+            spacing-vertical: 8px;
+            cross-axis-alignment: center;
+
+            Text {
+                text: @tr("{0} selected", Library.selected-count);
+                color: Theme.text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                accessible-role: text;
+            }
+
+            AppButton {
+                text: @tr("Select all");
+                enabled: !Library.batch-busy;
+                clicked => { Library.select-all-items(); }
+            }
+
+            AppButton {
+                text: @tr("Deselect");
+                enabled: Library.selected-count > 0 && !Library.batch-busy;
+                clicked => { Library.clear-selection(); }
+            }
+
+            if Organization.names.length > 0: AppSelect {
+                width: 150px;
+                label: @tr("Collection");
+                model: Organization.names;
+                current-index: clamp(root.collection-index, 0, max(0, Organization.names.length - 1));
+                selected(index) => { root.collection-index = index; }
+            }
+
+            if Organization.names.length > 0: AppButton {
+                text: @tr("Add to collection");
+                enabled: Library.selected-count > 0 && !Organization.busy && !Library.batch-busy;
+                clicked => {
+                    Library.batch-collection(clamp(root.collection-index, 0, max(0, Organization.names.length - 1)), true);
+                }
+            }
+
+            if Organization.names.length > 0: AppButton {
+                text: @tr("Remove from collection");
+                enabled: Library.selected-count > 0 && !Organization.busy && !Library.batch-busy;
+                clicked => {
+                    Library.batch-collection(clamp(root.collection-index, 0, max(0, Organization.names.length - 1)), false);
+                }
+            }
+
+            AppSelect {
+                width: 130px;
+                label: @tr("Reading status");
+                model: [@tr("Finished"), @tr("Reading"), @tr("Unread"), @tr("Automatic")];
+                current-index: root.status-index;
+                selected(index) => { root.status-index = index; }
+            }
+
+            AppButton {
+                text: @tr("Set status");
+                primary: true;
+                enabled: Library.selected-count > 0 && !Library.batch-busy;
+                clicked => { Library.batch-reading-status(root.status-index); }
+            }
+
+            AppButton {
+                text: @tr("Done");
+                clicked => { root.done(); }
             }
         }
 

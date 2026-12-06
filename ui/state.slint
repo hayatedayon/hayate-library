@@ -42,6 +42,8 @@ export struct Card {
     count: int,
     /// 表紙の無い本に作る表紙の色。題名から決まる (src/ui/list/model.rs の tint_for)
     tint: color,
+    /// 複数選択モードで選択されているか
+    checked: bool,
 }
 
 /// 一覧の上の「続きを読む」の 1 冊 (読みかけの本)
@@ -244,11 +246,16 @@ export global Library {
     in property <bool> scanning;
     in property <ScanLine> scan-line;
 
-    // シリーズを開いているとき
+    /// シリーズを開いているとき
     in property <bool> series-open;
     in property <string> series-name;
     in property <int> series-total;
     in property <string> continue-title;
+
+    // 複数選択モード
+    in property <bool> selection-mode;
+    in property <int> selected-count;
+    in property <bool> batch-busy;
 
     /// 本が無いときの案内。0: 出さない、1: 本がまだ無い、2: ライブラリのフォルダが無い、
     /// 3: 検索や絞り込みに合う本が無い
@@ -275,6 +282,8 @@ export global Library {
     in property <int> min-rating-filter;
     in property <int> collection-filter-index;
     in property <[string]> collection-filter-names;
+    in property <bool> unorganized-filter;
+    in property <bool> duplicates-filter;
     in property <[Choice]> tags;
     /// 著者と出版社の選択肢。先頭は「すべての著者」「すべての出版社」(Messages から Rust が作る)
     in property <[string]> author-names;
@@ -295,6 +304,8 @@ export global Library {
     callback favorite-filter-toggled();
     callback rating-filter-selected(int);
     callback collection-filter-selected(int);
+    callback unorganized-filter-toggled();
+    callback duplicates-filter-toggled();
     callback author-selected(int);
     callback publisher-selected(int);
     callback tag-toggled(string);
@@ -318,6 +329,12 @@ export global Library {
     /// 矢印キーなどでカードを移る。"left" / "right" / "up" / "down" / "home" / "end"。
     /// 移ったら true。一覧の上の端から "up" で出たときは false を返し、検索欄に戻る
     callback navigate(string) -> bool;
+    callback toggle-selection-mode();
+    callback select-all-items();
+    callback clear-selection();
+    callback select-series-all();
+    callback batch-collection(int, bool);
+    callback batch-reading-status(int);
 }
 
 // ==================================================

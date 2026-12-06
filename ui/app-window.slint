@@ -24,7 +24,7 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Detail, Duplicates, Library, MarkSearch, Organization, Prefs, Stats } from "state.slint";
 import { ContinueShelf } from "shelf.slint";
-import { Header, ScanToast, SeriesBar, StatsBar } from "header.slint";
+import { Header, ScanToast, SelectionBar, SeriesBar, StatsBar } from "header.slint";
 import { BookGrid, EmptyState } from "grid.slint";
 import { BookDialog, CoverViewer } from "book-dialog.slint";
 import { LicensesDialog, SettingsDialog } from "settings-dialog.slint";
@@ -134,6 +134,9 @@ export component AppWindow inherits Window {
                 if header.search-has-focus {
                     // 検索欄では、入れた文字を消す (シリーズからは戻らない)。HTML の検索欄と同じ
                     header.clear-search();
+                } else if Library.selection-mode {
+                    Library.toggle-selection-mode();
+                    grid.take-focus();
                 } else if Library.filters-open {
                     Library.toggle-filters();
                     header.focus-filter-button();
@@ -199,6 +202,13 @@ export component AppWindow inherits Window {
             if Library.series-open: SeriesBar {
                 back => {
                     Library.back-from-series();
+                    grid.take-focus();
+                }
+            }
+
+            if Library.selection-mode && Library.search-target == 0: SelectionBar {
+                done => {
+                    Library.toggle-selection-mode();
                     grid.take-focus();
                 }
             }

@@ -330,8 +330,27 @@ export component BookCard inherits Rectangle {
         // 枠線。表紙の上に描く
         Rectangle {
             border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: touch.has-hover ? Theme.border-strong : Theme.border;
+            border-width: root.card.checked ? 2px : 1px;
+            border-color: root.card.checked ? Theme.accent : touch.has-hover ? Theme.border-strong : Theme.border;
+        }
+
+        // 複数選択モードのチェック印 (左上の読了帯・右上の冊数帯と重ならない右下)
+        if Library.selection-mode: Rectangle {
+            x: is-list ? parent.width - self.width - 12px : parent.width - self.width - 8px;
+            y: is-list ? (parent.height - self.height) / 2 : Library.cover-height - self.height - 8px;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.card.checked ? Theme.accent : Theme.badge-bg;
+            border-width: 2px;
+            border-color: root.card.checked ? Theme.accent : #ffffffcc;
+            if root.card.checked: Icon {
+                width: 14px;
+                height: 14px;
+                commands: Icons.check;
+                color: Theme.accent-text;
+                stroke-width: 2.6px;
+            }
         }
 
         // キーボードで選んでいるカード。ほかの部品のフォーカスと同じ、外側の輪

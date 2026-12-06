@@ -1,6 +1,7 @@
 //! 一覧の読み込み (ページごとの読み込み・続きの読み込み・入れ替え) と、一覧のまわりの表示。
 
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 
@@ -14,7 +15,7 @@ use crate::library::QueryParams;
 /// 読み込んだ分の終わりまで、あと何行になったら続きを読むか
 const LOAD_MORE_ROWS: usize = 4;
 
-fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
+pub(super) fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
     let filters = &list.filters;
     let query = QueryParams {
         q: (!list.query.is_empty()).then(|| list.query.clone()),
@@ -30,6 +31,13 @@ fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
         favorite: filters.favorite,
         min_rating: filters.min_rating,
         collection: filters.collection.clone(),
+        unorganized: filters.unorganized,
+        book_ids: filters.duplicates.then(|| {
+            list.duplicate_ids
+                .as_ref()
+                .map(|cache| cache.ids.clone())
+                .unwrap_or_default()
+        }),
     };
     (query, list.grouped(), list.seq)
 }
@@ -87,35 +95,65 @@ impl Controller {
     /// 一覧を読み込み直す (`append` なら、表示中の一覧の続きを読んで末尾に加える)。
     /// 読み込み直したら `then` を呼ぶ
     pub(in crate::ui) fn load_books(self: &Rc<Self>, append: bool, then: Option<Then>) {
-        let (query, grouped, seq) = {
+        let (query, grouped, seq, library, cleared_selection) = {
             let mut list = self.list.borrow_mut();
-            if !append {
+            let mut cleared_selection = false;
+            let library = if !append {
                 list.seq += 1;
+                cleared_selection = list.cancel_select_all();
                 list.parent = None;
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));
+                let next_library = self.state.library();
+                if list.library.as_ref().is_some_and(|prev| {
+                    prev.upgrade()
+                        .is_none_or(|lib| !Arc::ptr_eq(&lib, &next_library))
+                }) {
+                    cleared_selection |= list.selection_mode
+                        || !list.selected_keys.is_empty()
+                        || list.selection_busy();
+                    list.selection_mode = false;
+                    list.selected_keys.clear();
+                    list.batch_busy = false;
+                }
+                next_library
             } else {
+                let Some(library) = list.library.as_ref().and_then(Weak::upgrade) else {
+                    return;
+                };
                 list.loading_more = true;
-            }
+                library
+            };
             let offset = if append { list.items.len() as i64 } else { 0 };
-            query_for(&list, offset)
+            let (query, grouped, seq) = query_for(&list, offset);
+            (query, grouped, seq, library, cleared_selection)
         };
+        if cleared_selection {
+            self.sync_selection_ui();
+        }
         background(
             &self.state,
-            move |state| {
-                if grouped {
-                    crate::list_series_groups(state, query).map(Loaded::Groups)
+            move |_| {
+                let loaded = if grouped {
+                    crate::list_series_groups_in(&library, query).map(Loaded::Groups)
                 } else {
-                    crate::list_books(state, query).map(Loaded::Books)
-                }
+                    crate::list_books_in(&library, query).map(Loaded::Books)
+                };
+                loaded.map(|loaded| (library, loaded))
             },
             move |c, result| c.books_loaded(seq, append, result),
         );
     }
 
-    fn books_loaded(self: &Rc<Self>, seq: u64, append: bool, result: Result<Loaded, UserError>) {
+    fn books_loaded(
+        self: &Rc<Self>,
+        seq: u64,
+        append: bool,
+        result: Result<(Arc<crate::OpenLibrary>, Loaded), UserError>,
+    ) {
         let mut appended_from = 0;
         let mut evicted = false;
+        let mut cleared_selection = false;
         let then = {
             let mut list = self.list.borrow_mut();
             if append {
@@ -124,7 +162,7 @@ impl Controller {
             if seq != list.seq {
                 return;
             }
-            let loaded = match result {
+            let (loaded_library, loaded) = match result {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     eprintln!("hayate-library: 一覧を読み込めません: {err}");
@@ -159,11 +197,14 @@ impl Controller {
                 if then.is_some() {
                     list.replaced = std::mem::replace(&mut list.items, next);
                     list.replaced_total = list.total;
+                    list.replaced_library = list.library.clone();
                 } else {
                     list.items = next;
                     list.replaced = ItemPages::default();
                     list.replaced_total = 0;
+                    list.replaced_library = None;
                 }
+                cleared_selection = list.set_displayed_library(&loaded_library);
                 list.loaded_seq = seq;
             }
             if let Some(total) = total {
@@ -171,6 +212,9 @@ impl Controller {
             }
             then
         };
+        if cleared_selection {
+            self.sync_selection_ui();
+        }
         if evicted {
             crate::memory::release_freed();
         }
@@ -195,24 +239,34 @@ impl Controller {
             let mut list = self.list.borrow_mut();
             list.replaced = ItemPages::default();
             list.replaced_total = 0;
+            list.replaced_library = None;
         }
         self.maybe_load_more();
     }
 
     /// 見えている行とその前後に掛かるページが手元になければ DB から読み直し、離れた古いページは手放す
     pub(super) fn ensure_visible_pages(self: &Rc<Self>) {
-        let (requests, evicted) = self.list.borrow_mut().plan_visible_page_refetches();
+        let (requests, evicted, library) = {
+            let mut list = self.list.borrow_mut();
+            let (requests, evicted) = list.plan_visible_page_refetches();
+            let library = list.library.as_ref().and_then(Weak::upgrade);
+            (requests, evicted, library)
+        };
         if evicted {
             crate::memory::release_freed();
         }
+        let Some(library) = library else {
+            return;
+        };
         for (page, query, grouped, seq) in requests {
+            let library = Arc::clone(&library);
             background(
                 &self.state,
-                move |state| {
+                move |_| {
                     if grouped {
-                        crate::list_series_groups(state, query).map(Loaded::Groups)
+                        crate::list_series_groups_in(&library, query).map(Loaded::Groups)
                     } else {
-                        crate::list_books(state, query).map(Loaded::Books)
+                        crate::list_books_in(&library, query).map(Loaded::Books)
                     }
                 },
                 move |c, result| c.page_refetched(seq, page, result),

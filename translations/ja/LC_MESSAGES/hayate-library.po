@@ -881,3 +881,42 @@ msgstr "データ"
 
 msgid "About"
 msgstr "情報"
+
+msgid "Unshelved"
+msgstr "未整理"
+
+msgid "Duplicates"
+msgstr "重複候補"
+
+msgid "Select"
+msgstr "選択"
+
+msgid "Done"
+msgstr "完了"
+
+msgid "Batch edit"
+msgstr "全巻を一括操作"
+
+msgid "{0} selected"
+msgstr "{0} 件を選択中"
+
+msgid "Select all"
+msgstr "すべて選択"
+
+msgid "Deselect"
+msgstr "選択解除"
+
+msgid "Collection"
+msgstr "本棚"
+
+msgid "Add to collection"
+msgstr "本棚に追加"
+
+msgid "Remove from collection"
+msgstr "本棚から外す"
+
+msgid "Automatic"
+msgstr "自動"
+
+msgid "Set status"
+msgstr "状態を変更"

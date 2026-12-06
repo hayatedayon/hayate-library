@@ -91,6 +91,9 @@ Library/
 
 ## Reading progress and records
 
+In the filter panel, besides reading status, favorites, rating, collections, author, publisher and tags, you can filter for **Unshelved** books (not in any collection) and **Duplicates** (same file or same normalized title and author).
+Click **Select** in the stats bar to enter multi-select mode and add/remove selected books or series to/from a collection or update their reading status (Finished, Reading, Unread, Automatic) in one step. Inside a series view, **Batch edit** selects all volumes in that series for the same batch actions.
+
 [Hayate Reader](https://github.com/hayatedayon/hayate-reader) records where you stopped reading, in a folder both apps share. This app reads it to draw a progress bar on the cover, mark finished books, and offer the "recently read" sort order.
 
 | OS | Shared folder |

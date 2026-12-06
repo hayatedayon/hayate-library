@@ -10,12 +10,20 @@ use crate::library::SeriesGroup;
 
 impl Controller {
     pub(super) fn card_activated(self: &Rc<Self>, index: i32) {
+        if self.list.borrow().selection_mode {
+            self.toggle_card_selection(index);
+            return;
+        }
         enum Target {
             Book(i64),
             Series(Series),
         }
+        let current = self.state.library();
         let target = {
             let list = self.list.borrow();
+            if list.active_library(&current).is_none() {
+                return;
+            }
             let Some(item) = usize::try_from(index).ok().and_then(|i| list.items.get(i)) else {
                 return;
             };
@@ -38,6 +46,7 @@ impl Controller {
     }
 
     fn open_series(self: &Rc<Self>, series: Series, index: i32) {
+        self.clear_selection();
         let content_y = self.window.global::<Library>().get_content_y();
         self.list.borrow_mut().series = Some(series);
         // 読み込めたら、置き換わった前の一覧を取っておく (読み込みは parent を消すので、
@@ -56,6 +65,8 @@ impl Controller {
     }
 
     pub(in crate::ui) fn close_series(self: &Rc<Self>) {
+        self.clear_selection();
+        let current = self.state.library();
         let (parent, reload) = {
             let mut list = self.list.borrow_mut();
             if list.series.is_none() {
@@ -63,10 +74,13 @@ impl Controller {
             }
             list.series = None;
             let parent = list.parent.take();
-            // 「最近読んだ」順や読書状態の絞り込みでは、シリーズを開いている間に読んだ本で
-            // 並びや絞り込み結果が変わっていることがある。取っておいた一覧を戻さず読み直す
-            let reload =
-                parent.is_none() || list.sort.0 == "last_read_at" || list.filters.status != 0;
+            // 「最近読んだ」順や読書状態・整理情報の絞り込みでは、シリーズを開いている間の変更で
+            // 並びや絞り込み結果が変わっていることがある。また、退避した親一覧が別ライブラリの
+            // ものであれば復元せず現在のライブラリから読み直す
+            let reload = parent
+                .as_ref()
+                .is_none_or(|p| !ListState::can_restore_parent(p, &current))
+                || list.needs_reload_on_reading_change();
             (parent, reload)
         };
         self.update_series_continue();

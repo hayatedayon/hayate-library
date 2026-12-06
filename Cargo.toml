@@ -1,6 +1,6 @@
 [package]
 name = "hayate-library"
-version = "0.1.2"
+version = "0.1.3"
 description = "Lightweight cross-platform bookshelf for e-book library folders that opens books in your own reader"
 authors = ["hayatedayon"]
 license = "MIT"

@@ -259,6 +259,89 @@ pub fn list_series_groups(conn: &Connection, query: &ListQuery) -> rusqlite::Res
     Ok(GroupList { total, groups })
 }
 
+/// 現在の検索・絞り込み条件に合う全項目の識別子をページ上限なしで返す (「すべて選択」用)
+pub(crate) fn list_item_keys(
+    conn: &Connection,
+    query: &ListQuery,
+    grouped: bool,
+) -> rusqlite::Result<Vec<crate::organization::BatchTarget>> {
+    use crate::organization::BatchTarget;
+
+    let filter = query.filter();
+    let Filter {
+        count_from,
+        where_clause,
+        ..
+    } = &filter;
+
+    if !grouped {
+        let sql = format!("SELECT books.id FROM {count_from} {where_clause} ORDER BY books.id");
+        let params = filter.params();
+        return conn
+            .prepare(&sql)?
+            .query_map(params.as_slice(), |row| Ok(BatchTarget::Book(row.get(0)?)))?
+            .collect();
+    }
+
+    let sql = if where_clause.is_empty() {
+        "SELECT series_key, book_id FROM book_groups".to_string()
+    } else {
+        format!(
+            "SELECT g.series_key, g.book_id FROM ({}) AS g",
+            db::group_rows_sql(count_from, where_clause)
+        )
+    };
+    let params = filter.params();
+    conn.prepare(&sql)?
+        .query_map(params.as_slice(), |row| {
+            let series_key: String = row.get(0)?;
+            let book_id: i64 = row.get(1)?;
+            if series_key.is_empty() {
+                Ok(BatchTarget::Book(book_id))
+            } else {
+                Ok(BatchTarget::Series(series_key))
+            }
+        })?
+        .collect()
+}
+
+/// 現在の検索・絞り込み条件に一致し、指定したシリーズキー群に属する本の `epub_path` 一覧を
+/// 1 回の問い合わせでまとめて返す
+pub(crate) fn list_series_book_paths(
+    conn: &Connection,
+    query: &ListQuery,
+    series_keys: &HashSet<&str>,
+) -> rusqlite::Result<Vec<String>> {
+    if series_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = query.filter();
+    let Filter {
+        count_from,
+        where_clause,
+        ..
+    } = &filter;
+    let condition = if where_clause.is_empty() {
+        "WHERE books.group_key <> ''".to_string()
+    } else {
+        format!("{where_clause} AND books.group_key <> ''")
+    };
+    let sql = format!("SELECT books.group_key, books.epub_path FROM {count_from} {condition}");
+    let params = filter.params();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params.as_slice(), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (group_key, path) = row?;
+        if series_keys.contains(group_key.as_str()) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
 /// 絞り込みの候補 1 件
 #[derive(Debug)]
 pub struct Facet {
@@ -1115,5 +1198,63 @@ mod tests {
         assert_eq!(got.last().unwrap().0, 1);
         assert!(!got.iter().any(|(id, _)| *id == 999_999));
         assert!(readings(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_item_keys_returns_all_matching_items_beyond_page_size() {
+        use crate::organization::BatchTarget;
+
+        let titles: Vec<(String, &str)> = (1..=120)
+            .map(|i| {
+                if i <= 3 {
+                    (format!("Series A {i}"), "Author 1")
+                } else {
+                    let hi = (b'A' + ((i - 4) / 26) as u8) as char;
+                    let lo = (b'a' + ((i - 4) % 26) as u8) as char;
+                    (
+                        format!("Standalone {hi}{lo}"),
+                        if i % 2 == 0 { "Author 2" } else { "Author 1" },
+                    )
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = titles.iter().map(|(t, a)| (t.as_str(), *a)).collect();
+        let (_dir, conn) = db_with_books(&pairs);
+        conn.execute(
+            "UPDATE books SET series = 'Series A', series_index = id WHERE id <= 3",
+            [],
+        )
+        .unwrap();
+        db::update_series_groups(&conn).unwrap();
+        let series_key: String = conn
+            .query_row("SELECT group_key FROM books WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!series_key.is_empty());
+
+        // ページ上限 (limit = 100) が指定されていても、一致する 120 冊すべてを返す
+        let all_query = ListQuery::new(QueryParams {
+            limit: Some(100),
+            offset: Some(0),
+            ..QueryParams::default()
+        });
+        let all_books = list_item_keys(&conn, &all_query, false).unwrap();
+        assert_eq!(all_books.len(), 120);
+
+        // 絞り込み中も、その条件に合う全項目を返す
+        let filtered_query = ListQuery::new(QueryParams {
+            author: Some("Author 2".into()),
+            limit: Some(10),
+            offset: Some(0),
+            ..QueryParams::default()
+        });
+        let filtered_books = list_item_keys(&conn, &filtered_query, false).unwrap();
+        assert_eq!(filtered_books.len(), 59);
+
+        // シリーズまとめ表示では、シリーズ 1 件 + 単巻 117 件 = 118 件を返す
+        let grouped = list_item_keys(&conn, &all_query, true).unwrap();
+        assert_eq!(grouped.len(), 118);
+        assert!(grouped.contains(&BatchTarget::Series(series_key)));
     }
 }
