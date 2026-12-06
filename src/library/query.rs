@@ -46,6 +46,10 @@ pub struct QueryParams {
     pub favorite: bool,
     pub min_rating: Option<u8>,
     pub collection: Option<String>,
+    /// どの本棚にも属していない本だけを返す
+    pub unorganized: bool,
+    /// 指定した ID の本だけを返す (重複候補の絞り込みなど)
+    pub book_ids: Option<Vec<i64>>,
     pub sort: Option<String>,
     pub order: Option<String>,
     pub limit: Option<i64>,
@@ -64,6 +68,8 @@ pub struct ListQuery {
     favorite: bool,
     min_rating: Option<u8>,
     collection: Option<String>,
+    unorganized: bool,
+    book_ids: Option<Vec<i64>>,
     sort: &'static str,
     descending: bool,
     pub(super) limit: i64,
@@ -181,6 +187,8 @@ impl ListQuery {
             collection: params
                 .collection
                 .filter(|id| crate::book_organization::valid_collection_id(id)),
+            unorganized: params.unorganized,
+            book_ids: params.book_ids,
             sort,
             descending: params.order.as_deref() == Some("desc"),
             limit: params.limit.unwrap_or(50).clamp(1, MAX_PAGE_SIZE),
@@ -254,6 +262,28 @@ impl ListQuery {
         if let Some(collection) = &self.collection {
             conditions.push("books.epub_path IN (SELECT epub_path FROM collection_books WHERE collection_id = :collection)".into());
             values.push((":collection", collection.clone()));
+        }
+        if self.unorganized {
+            conditions.push(
+                "NOT EXISTS (SELECT 1 FROM collection_books cb WHERE cb.epub_path = books.epub_path)"
+                    .into(),
+            );
+        }
+        if let Some(ids) = &self.book_ids {
+            if ids.is_empty() {
+                conditions.push("1 = 0".into());
+            } else {
+                use std::fmt::Write;
+                let mut expr = String::from("books.id IN (");
+                for (i, id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        expr.push(',');
+                    }
+                    let _ = write!(expr, "{id}");
+                }
+                expr.push(')');
+                conditions.push(expr);
+            }
         }
         let where_clause = if conditions.is_empty() {
             String::new()

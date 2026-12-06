@@ -100,7 +100,7 @@ impl Controller {
     }
 
     /// 「続きを読む」を読み込み直す
-    pub(super) fn load_shelf(self: &Rc<Self>) {
+    pub(in crate::ui) fn load_shelf(self: &Rc<Self>) {
         let seq = {
             let mut seq = self.shelf_seq.borrow_mut();
             *seq += 1;

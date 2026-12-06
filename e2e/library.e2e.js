@@ -1370,6 +1370,163 @@ describe("favorites, ratings and collections", () => {
   });
 });
 
+describe("unshelved, duplicates filters and batch operations", () => {
+  const collection = "一括テスト";
+  const organizationFile = path.join(APP_DIR, "book-organization.json");
+  const filters = { type: "AppButton", label: "絞り込み" };
+
+  async function reveal(dialog, selector) {
+    await app.waitFor(async () => {
+      if ((await app.findAll(selector)).length) return true;
+      await app.scroll({ type: dialog }, 180);
+      return false;
+    });
+  }
+
+  async function waitForEnabled(selector) {
+    await app.waitFor(async () => (await app.findAll(selector)).some((item) => item.enabled));
+  }
+
+  async function waitForControlValue(selector, value) {
+    await waitForValue(async () => (await app.findAll(selector))[0]?.value, value);
+  }
+
+  function savedOrganization() {
+    return JSON.parse(readFileSync(organizationFile, "utf8"));
+  }
+
+  function collectionMembersCount(name) {
+    const saved = savedOrganization();
+    const id = Object.keys(saved.collections).find((id) => saved.collections[id].value === name);
+    if (!id) return 0;
+    return Object.values(saved.books).filter((book) => book.memberships?.[id]?.value === true).length;
+  }
+
+  test("filters unshelved books, runs batch collection and reading status edits, and batch-edits a series", async () => {
+    // 1 冊だけ本棚に入れ、未整理絞り込みがその 1 冊を除外することを確かめる
+    await openDetails("吾輩は猫である");
+    const field = { label: "新しい本棚の名前", role: "TextInput" };
+    await reveal("BookDialog", field);
+    await app.fill(field, collection);
+    await waitForControlValue(field, collection);
+    await app.press("Enter");
+    await app.waitFor(async () => (await app.texts("BookDialog")).includes(collection));
+    await closeDetails();
+
+    try {
+      await app.click(filters);
+      const unshelved = { type: "AppButton", label: "未整理" };
+      await waitForEnabled(unshelved);
+      await app.click(unshelved);
+      await waitForCards(FIXTURE_BOOKS.length - 1);
+      assert.ok(!(await cardTitles()).includes("吾輩は猫である"));
+      await app.click({ type: "AppButton", label: "条件をすべて解除" });
+      await waitForCards(FIXTURE_BOOKS.length);
+      await app.click(filters);
+
+      // 複数選択モードで 2 冊を選び、本棚へ一括追加・一括読了・自動へ戻す・本棚から外す
+      await app.click({ type: "AppButton", label: "選択" });
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 1);
+      await app.click({ type: "BookCard", label: /^The Quiet Harbor の詳細/ });
+      await app.click({ type: "BookCard", label: /^はやて図書室 1 の詳細/ });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes("2 件を選択中"));
+
+      await app.click({ type: "AppButton", label: "本棚に追加" });
+      await app.waitFor(() => collectionMembersCount(collection) === 3);
+
+      await app.pick("読書状態", "読了");
+      await app.click({ type: "AppButton", label: "状態を変更" });
+      await app.waitFor(async () => (await cardLabel("The Quiet Harbor"))?.includes("(読了)") && (await cardLabel("はやて図書室 1"))?.includes("(読了)"));
+
+      await app.pick("読書状態", "自動");
+      await app.click({ type: "AppButton", label: "状態を変更" });
+      await app.waitFor(async () => !(await cardLabel("The Quiet Harbor"))?.includes("(読了)") && !(await cardLabel("はやて図書室 1"))?.includes("(読了)"));
+
+      await app.click({ type: "AppButton", label: "本棚から外す" });
+      await app.waitFor(() => collectionMembersCount(collection) === 1);
+
+      // Escape で複数選択モードを終了する
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 0);
+
+      // シリーズを開いて「全巻を一括操作」から全巻を本棚へ追加し、外して戻る
+      const seriesCount = FIXTURE_BOOKS.filter((book) => book.series?.name === "風の旅人").length;
+      await app.click({ type: "AppButton", label: "シリーズでまとめる" });
+      await app.waitFor(async () => (await app.findAll({ type: "BookCard", label: /^シリーズ 風の旅人/ })).length === 1);
+      await app.click({ type: "BookCard", label: /^シリーズ 風の旅人/ });
+      await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 1);
+      await app.click({ type: "AppButton", label: "全巻を一括操作" });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes(`${seriesCount} 件を選択中`));
+      await app.click({ type: "AppButton", label: "本棚に追加" });
+      await app.waitFor(() => collectionMembersCount(collection) === 1 + seriesCount);
+      await app.click({ type: "AppButton", label: "本棚から外す" });
+      await app.waitFor(() => collectionMembersCount(collection) === 1);
+
+      // 1 回目の Escape は選択モードだけ閉じ、2 回目の Escape でシリーズを閉じる
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 0);
+      assert.equal((await app.findAll({ type: "SeriesBar" })).length, 1);
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 0);
+      await app.click({ type: "AppButton", label: "シリーズでまとめる" });
+      await waitForCards(FIXTURE_BOOKS.length);
+    } finally {
+      // テストで作った本棚を削除して元の状態へ戻す
+      for (const type of ["SelectionBar", "SeriesBar", "BookDialog"]) {
+        if ((await app.findAll({ type })).length) await app.press("Escape").catch(() => {});
+      }
+      if ((await app.findAll({ type: "BookCard", label: /^シリーズ / })).length > 0) {
+        await app.click({ type: "AppButton", label: "シリーズでまとめる" }).catch(() => {});
+      }
+      await openSettingsTab("データ");
+      const manage = { type: "AppSelect", label: "管理する本棚" };
+      const hasCollection = Object.values(savedOrganization().collections).some((entry) => entry.value === collection);
+      if (hasCollection) {
+        await reveal("SettingsDialog", manage);
+        await app.pick(manage.label, collection);
+        const remove = { type: "AppButton", label: "本棚を削除" };
+        await reveal("SettingsDialog", remove);
+        await waitForEnabled(remove);
+        await app.click(remove);
+        const confirm = { type: "AppButton", label: "削除する" };
+        await reveal("SettingsDialog", confirm);
+        await app.click(confirm);
+        await app.waitFor(async () => (await app.findAll(manage)).length === 0);
+      }
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+      await waitForCards(FIXTURE_BOOKS.length);
+    }
+  });
+
+  test("filters duplicate candidates directly in the list", async () => {
+    const original = findEpub("吾輩は猫である");
+    assert.ok(original);
+    const copyDir = path.join(FIXTURE_LIBRARY, "重複絞り込みの写し");
+    mkdirSync(copyDir, { recursive: true });
+    cpSync(original, path.join(copyDir, "copy.epub"));
+    try {
+      await app.click({ type: "AppButton", label: "スキャン" });
+      await waitForCards(FIXTURE_BOOKS.length + 1, 30_000);
+
+      await app.click(filters);
+      const duplicates = { type: "AppButton", label: "重複候補" };
+      await waitForEnabled(duplicates);
+      await app.click(duplicates);
+      await waitForCards(2);
+      assert.deepEqual(await cardTitles(), ["吾輩は猫である", "吾輩は猫である"]);
+
+      await app.click({ type: "AppButton", label: "条件をすべて解除" });
+      await waitForCards(FIXTURE_BOOKS.length + 1);
+      await app.click(filters);
+    } finally {
+      rmSync(copyDir, { recursive: true, force: true });
+      await app.click({ type: "AppButton", label: "スキャン" });
+      await waitForCards(FIXTURE_BOOKS.length, 30_000);
+    }
+  });
+});
+
 describe("more than one library", () => {
   const second = path.join(RUN_DIR, "fixtures", "second-library");
   const secondBooks = ["こころ", "吾輩は猫である"];

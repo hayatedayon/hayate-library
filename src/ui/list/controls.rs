@@ -5,7 +5,7 @@ use std::rc::Rc;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::super::preferences::{self};
-use super::super::{background, Choice, Controller, Library, Messages, Theme};
+use super::super::{background, background_long, Choice, Controller, Library, Messages, Theme};
 use super::*;
 use crate::library::Facets;
 
@@ -122,6 +122,7 @@ impl Controller {
             list.group_series = group;
             list.series = None;
         }
+        self.clear_selection();
         self.window.global::<Library>().set_group_series(group);
         self.scroll_to_top();
         self.reload();
@@ -158,16 +159,70 @@ impl Controller {
 
     /// スキャンでライブラリが変わったら、絞り込みの候補を取り直す
     pub(in crate::ui) fn invalidate_filter_choices(self: &Rc<Self>) {
-        let open = {
+        self.clear_selection();
+        let (open, duplicates_active) = {
             let mut list = self.list.borrow_mut();
             list.filter_choices = None;
-            list.filters_open
+            list.duplicate_ids = None;
+            list.duplicate_seq += 1;
+            (list.filters_open, list.filters.duplicates)
         };
         if open {
             // 開き直して取り直す
             self.list.borrow_mut().filters_open = false;
             self.toggle_filters();
         }
+        if duplicates_active {
+            self.load_duplicate_ids();
+        }
+    }
+
+    pub(super) fn toggle_duplicates_filter(self: &Rc<Self>) {
+        let (enable, cached) = {
+            let mut list = self.list.borrow_mut();
+            list.filters.duplicates = !list.filters.duplicates;
+            list.series = None;
+            (list.filters.duplicates, list.duplicate_ids.is_some())
+        };
+        self.render_filters();
+        self.scroll_to_top();
+        if !enable || cached {
+            self.reload();
+        } else {
+            self.load_duplicate_ids();
+        }
+    }
+
+    fn load_duplicate_ids(self: &Rc<Self>) {
+        let seq = {
+            let mut list = self.list.borrow_mut();
+            list.duplicate_seq += 1;
+            list.duplicate_seq
+        };
+        background_long(
+            &self.state,
+            |state| crate::duplicates::duplicate_book_ids(state),
+            move |c, result| {
+                let ids = match result {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        eprintln!("hayate-library: 重複候補を探せません: {err}");
+                        Vec::new()
+                    }
+                };
+                let reload = {
+                    let mut list = c.list.borrow_mut();
+                    if list.duplicate_seq != seq {
+                        return;
+                    }
+                    list.duplicate_ids = Some(ids);
+                    list.filters.duplicates
+                };
+                if reload {
+                    c.reload();
+                }
+            },
+        );
     }
 
     /// 絞り込みのパネルとボタンを、今の状態に合わせる。言語を変えたときにも呼ぶ
@@ -183,6 +238,8 @@ impl Controller {
         library.set_status_filter(filters.status as i32);
         library.set_favorite_filter(filters.favorite);
         library.set_min_rating_filter(i32::from(filters.min_rating.unwrap_or(0)));
+        library.set_unorganized_filter(filters.unorganized);
+        library.set_duplicates_filter(filters.duplicates);
         let catalog = self.window.global::<Organization>().get_catalog();
         let mut collection_names = vec![messages.invoke_all_collections()];
         collection_names.extend(catalog.iter().map(|choice| choice.label));
@@ -240,6 +297,7 @@ impl Controller {
             list.filters.favorite
                 || list.filters.min_rating.is_some()
                 || list.filters.collection.is_some()
+                || list.filters.unorganized
         };
         if reload {
             self.reload();

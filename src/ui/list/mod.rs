@@ -13,6 +13,7 @@
 //! シリーズを開くときは、開く前の一覧を `parent` に取っておく。戻るときに読み込み直さずに、
 //! スクロール位置と選んでいたカードまで元に戻せる。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use slint::{ComponentHandle, Model};
@@ -28,6 +29,7 @@ mod libraries;
 mod load;
 mod model;
 mod pages;
+mod selection;
 mod series;
 
 pub use libraries::library_short_names;
@@ -38,8 +40,8 @@ use pages::ItemPages;
 const STATUSES: [Option<&str>; 4] = [None, Some("unread"), Some("reading"), Some("finished")];
 
 /// 一覧の 1 件を識別する鍵 (並び替えや絞り込みの再読み込み後に選択・位置を復元するための基準)
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ItemKey {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ItemKey {
     Book(i64),
     Series(String),
 }
@@ -90,6 +92,10 @@ pub struct Filters {
     favorite: bool,
     min_rating: Option<u8>,
     collection: Option<String>,
+    /// どの本棚にも入っていない本
+    unorganized: bool,
+    /// 重複候補 (同じファイルまたは同じ題名・著者)
+    duplicates: bool,
 }
 
 impl Filters {
@@ -101,6 +107,8 @@ impl Filters {
             + usize::from(self.favorite)
             + usize::from(self.min_rating.is_some())
             + usize::from(self.collection.is_some())
+            + usize::from(self.unorganized)
+            + usize::from(self.duplicates)
     }
 }
 
@@ -138,6 +146,13 @@ pub struct ListState {
     /// 絞り込みの候補。開いたときに 1 度だけ取りに行き、スキャンの後に捨てる
     filter_choices: Option<Facets>,
     filters_open: bool,
+    /// 重複候補の本の ID。絞り込みで初めて必要になったときに求め、スキャン・ライブラリ切替で捨てる
+    duplicate_ids: Option<Vec<i64>>,
+    duplicate_seq: u64,
+    /// 複数選択モードと選択中の項目
+    selection_mode: bool,
+    selected_keys: HashSet<ItemKey>,
+    batch_busy: bool,
     columns: usize,
     /// 行のモデルを作ってから ListView が並べ始めた行 (見えている先頭の行) のうち、いちばん下の
     /// もの。一覧を入れ替えるときに、モデルを作り直すかを決める ([`Controller::reset_rows`])
@@ -172,6 +187,11 @@ impl ListState {
             continue_volume: None,
             filter_choices: None,
             filters_open: false,
+            duplicate_ids: None,
+            duplicate_seq: 0,
+            selection_mode: false,
+            selected_keys: HashSet::new(),
+            batch_busy: false,
             columns: 1,
             deepest_row: 0,
             visible: (0, 0),
@@ -202,6 +222,10 @@ impl ListState {
             favorite: filters.favorite,
             min_rating: filters.min_rating,
             collection: filters.collection.clone(),
+            unorganized: filters.unorganized,
+            book_ids: filters
+                .duplicates
+                .then(|| self.duplicate_ids.clone().unwrap_or_default()),
             sort: Some(self.sort.0.to_string()),
             order: Some(self.sort.1.to_string()),
             ..Default::default()
@@ -213,6 +237,10 @@ impl ListState {
         !self.query.is_empty() || self.filters.count() > 0
     }
 
+    pub(super) fn is_selected(&self, item: &Item) -> bool {
+        self.selection_mode && self.selected_keys.contains(&item.key())
+    }
+
     /// 読書状態・整理情報の取り込みで一覧の並びや所属が変わりうるか
     pub(super) fn needs_reload_on_reading_change(&self) -> bool {
         self.sort.0 == "last_read_at"
@@ -220,6 +248,7 @@ impl ListState {
             || self.filters.favorite
             || self.filters.min_rating.is_some()
             || self.filters.collection.is_some()
+            || self.filters.unorganized
     }
 
     /// 置き換えた親一覧を退避する。前の世代で残っていた再読み込み中の印は消しておく
@@ -326,7 +355,29 @@ impl Controller {
                     .and_then(|index| index.checked_sub(1))
                     .and_then(|index| catalog.row_data(index))
                     .map(|choice| choice.id.to_string());
-                controller.change_filters(|filters| filters.collection = id);
+                controller.change_filters(|filters| {
+                    filters.collection = id;
+                    if filters.collection.is_some() {
+                        filters.unorganized = false;
+                    }
+                });
+            }
+        });
+        let c = this.clone();
+        library.on_unorganized_filter_toggled(move || {
+            if let Some(controller) = c() {
+                controller.change_filters(|filters| {
+                    filters.unorganized = !filters.unorganized;
+                    if filters.unorganized {
+                        filters.collection = None;
+                    }
+                });
+            }
+        });
+        let c = this.clone();
+        library.on_duplicates_filter_toggled(move || {
+            if let Some(controller) = c() {
+                controller.toggle_duplicates_filter();
             }
         });
         let c = this.clone();
@@ -424,6 +475,42 @@ impl Controller {
         library.on_layout_changed(move || {
             if let Some(controller) = c() {
                 controller.layout_changed();
+            }
+        });
+        let c = this.clone();
+        library.on_toggle_selection_mode(move || {
+            if let Some(controller) = c() {
+                controller.toggle_selection_mode();
+            }
+        });
+        let c = this.clone();
+        library.on_select_all_items(move || {
+            if let Some(controller) = c() {
+                controller.select_all_items();
+            }
+        });
+        let c = this.clone();
+        library.on_clear_selection(move || {
+            if let Some(controller) = c() {
+                controller.deselect_all_items();
+            }
+        });
+        let c = this.clone();
+        library.on_select_series_all(move || {
+            if let Some(controller) = c() {
+                controller.select_series_all();
+            }
+        });
+        let c = this.clone();
+        library.on_batch_collection(move |index, add| {
+            if let Some(controller) = c() {
+                controller.batch_collection(index, add);
+            }
+        });
+        let c = this.clone();
+        library.on_batch_reading_status(move |index| {
+            if let Some(controller) = c() {
+                controller.batch_reading_status(index);
             }
         });
         let c = this;

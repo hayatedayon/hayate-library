@@ -227,6 +227,46 @@ pub(crate) fn set_reading_mark(
     get_book(state, id)
 }
 
+/// 複数の本・シリーズの読書状態をまとめて付け、1 回の保存と取り込みで反映する
+pub(crate) fn set_reading_marks(
+    state: &AppState,
+    targets: &[crate::organization::BatchTarget],
+    status: Option<reading_marks::Status>,
+) -> CommandResult<usize> {
+    let count = {
+        let library = state.library();
+        let updates: Vec<(String, Option<reading_marks::Status>, String, String)> = {
+            let conn = library.reader()?;
+            let paths = crate::organization::resolve_target_paths(&conn, targets)?;
+            let now = reading_marks::now_iso();
+            let mut list = Vec::with_capacity(paths.len());
+            for epub in paths {
+                let fingerprint =
+                    moved_books::fingerprint_of(&conn, library.path(), &epub).unwrap_or_default();
+                let last_read_at = db::last_read_at(&conn, &epub).map_err(internal)?;
+                let stamp =
+                    reading_marks::stamp_after(&now, last_read_at.as_deref().unwrap_or_default());
+                list.push((epub, status, fingerprint, stamp));
+            }
+            list
+        };
+        let count = updates.len();
+        let _records = state.records();
+        reading_marks::set_many(&state.reading_marks_file, &updates).map_err(|err| {
+            eprintln!("hayate-library: 読書状態を保存できません: {err}");
+            UserError::new("readingMarkNotSaved")
+        })?;
+        count
+    };
+    {
+        let library = state.library();
+        let conn = library.ingest_db.lock().map_err(internal)?;
+        db::invalidate_reading_state(&conn).map_err(internal)?;
+    }
+    ingest_reading_state(state)?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +548,43 @@ mod tests {
             "its time is now, not far ahead: {}",
             kept.set_at
         );
+    }
+
+    #[test]
+    fn batch_reading_marks_update_series_and_books_and_clear_back_to_auto() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Vol 1", Some(("Series X", 1.0)));
+        add_book(&root, "Vol 2", Some(("Series X", 2.0)));
+        add_book(&root, "Standalone", None);
+        env.add_and_scan(&root);
+
+        let standalone = env.id("Standalone");
+        let series_key: String = env
+            .state
+            .library()
+            .reader()
+            .unwrap()
+            .query_row(
+                "SELECT group_key FROM books WHERE title = 'Vol 1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let targets = vec![
+            crate::organization::BatchTarget::Series(series_key),
+            crate::organization::BatchTarget::Book(standalone),
+        ];
+
+        let updated = set_reading_marks(&env.state, &targets, Some(Mark::Finished)).unwrap();
+        assert_eq!(updated, 3);
+        assert!(env.reading("Vol 1").is_some_and(|r| r.finished));
+        assert!(env.reading("Vol 2").is_some_and(|r| r.finished));
+        assert!(env.reading("Standalone").is_some_and(|r| r.finished));
+
+        set_reading_marks(&env.state, &targets, None).unwrap();
+        assert!(env.reading("Vol 1").is_none());
+        assert!(env.reading("Vol 2").is_none());
+        assert!(env.reading("Standalone").is_none());
     }
 }

@@ -335,7 +335,7 @@ impl Controller {
 
     /// 開いている詳細の中身を読み直す (読書位置を取り込み直したとき)。表紙と、開いた窓は
     /// そのまま (先頭に戻さない)
-    pub(super) fn reload_detail(self: &Rc<Self>) {
+    pub(in crate::ui) fn reload_detail(self: &Rc<Self>) {
         let open = self.window.global::<Detail>().get_open();
         let Some(id) = self.detail.borrow().id.filter(|_| open) else {
             return;

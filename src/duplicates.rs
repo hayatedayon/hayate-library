@@ -227,6 +227,19 @@ pub(crate) fn find_duplicates(state: &AppState) -> CommandResult<Duplicates> {
     Ok(Duplicates { groups, unreadable })
 }
 
+/// 重複候補に含まれる本の ID を重複なく昇順で返す (一覧の絞り込み用)
+pub(crate) fn duplicate_book_ids(state: &AppState) -> CommandResult<Vec<i64>> {
+    let duplicates = find_duplicates(state)?;
+    let mut ids: Vec<i64> = duplicates
+        .groups
+        .into_iter()
+        .flat_map(|group| group.members.into_iter().map(|member| member.id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// 組の中の本。パスの順
 fn members_of(ids: &[i64], details: &HashMap<i64, Member>) -> Vec<Member> {
     let mut members: Vec<Member> = ids
@@ -563,6 +576,29 @@ mod tests {
             // 大きさが同じ 3 冊のうち、読めたのは 2 冊 (中身は別)
             assert!(result.groups.is_empty());
             assert_eq!(result.unreadable, 1);
+        }
+
+        #[test]
+        fn duplicate_book_ids_filters_list_to_matching_candidates_only() {
+            let env = Env::new();
+            let root = env.library("Books");
+            book(&root, "a/Alpha", "Alpha", "Ann", "book.epub", b"same bytes");
+            book(&root, "b/Copy", "Copy", "Bob", "book.epub", b"same bytes");
+            book(&root, "c/Unique", "Unique", "Cid", "book.epub", b"unique!");
+            env.add_and_scan(&root);
+
+            let ids = duplicate_book_ids(&env.state).unwrap();
+            assert_eq!(ids.len(), 2);
+            let list = crate::library::list_books(
+                &env.state.library().reader().unwrap(),
+                &crate::library::ListQuery::new(crate::library::QueryParams {
+                    book_ids: Some(ids),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let titles: Vec<&str> = list.books.iter().map(|b| b.title.as_str()).collect();
+            assert_eq!(titles, vec!["Alpha", "Copy"]);
         }
     }
 }

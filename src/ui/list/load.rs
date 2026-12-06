@@ -30,6 +30,10 @@ fn query_for(list: &ListState, offset: i64) -> (QueryParams, bool, u64) {
         favorite: filters.favorite,
         min_rating: filters.min_rating,
         collection: filters.collection.clone(),
+        unorganized: filters.unorganized,
+        book_ids: filters
+            .duplicates
+            .then(|| list.duplicate_ids.clone().unwrap_or_default()),
     };
     (query, list.grouped(), list.seq)
 }

@@ -51,7 +51,11 @@ impl GridModel {
             let columns = list.columns.max(1);
             let images = self.images.borrow();
             let image = item.cover_id().and_then(|id| images.get(id));
-            (index / columns, index % columns, card(index, item, image))
+            (
+                index / columns,
+                index % columns,
+                card(index, item, image, list.is_selected(item)),
+            )
         };
         let cards = self.rows.borrow().get(&row).cloned();
         match cards {
@@ -127,7 +131,7 @@ impl GridModel {
                 }
                 if let Some(item) = list.items.get(index) {
                     let image = item.cover_id().and_then(|id| images.get(id));
-                    cards.set_row_data(column, card(index, item, image));
+                    cards.set_row_data(column, card(index, item, image, list.is_selected(item)));
                 }
             }
         }
@@ -153,7 +157,7 @@ impl GridModel {
                     let next = match list.items.get(index) {
                         Some(item) => {
                             let image = item.cover_id().and_then(|id| images.get(id));
-                            card(index, item, image)
+                            card(index, item, image, list.is_selected(item))
                         }
                         None => placeholder_card(index),
                     };
@@ -172,7 +176,7 @@ impl GridModel {
         Some(match list.items.get(index) {
             Some(item) => {
                 let image = item.cover_id().and_then(|id| images.get(id));
-                card(index, item, image)
+                card(index, item, image, list.is_selected(item))
             }
             None => placeholder_card(index),
         })
@@ -205,7 +209,7 @@ impl Model for GridModel {
                 .map(|index| match list.items.get(index) {
                     Some(item) => {
                         let image = item.cover_id().and_then(|id| images.get(id));
-                        card(index, item, image)
+                        card(index, item, image, list.is_selected(item))
                     }
                     None => placeholder_card(index),
                 })
@@ -249,7 +253,7 @@ pub fn reading_of(book: &BookSummary) -> (i32, i32) {
     }
 }
 
-fn card(index: usize, item: &Item, image: Option<&slint::Image>) -> Card {
+fn card(index: usize, item: &Item, image: Option<&slint::Image>, checked: bool) -> Card {
     let book = item.book();
     let series = matches!(
         item,
@@ -294,6 +298,7 @@ fn card(index: usize, item: &Item, image: Option<&slint::Image>) -> Card {
         series_name: series_name.into(),
         count: count as i32,
         tint: tint_for(if is_series { series_name } else { &book.title }),
+        checked,
     }
 }
 

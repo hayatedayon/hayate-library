@@ -136,7 +136,7 @@ impl Controller {
         });
     }
 
-    pub(super) fn load_collections(self: &Rc<Self>) {
+    pub(in crate::ui) fn load_collections(self: &Rc<Self>) {
         let library = self.state.library();
         let current = Arc::clone(&library);
         background(
@@ -186,7 +186,7 @@ impl Controller {
         }
     }
 
-    fn edit_organization(self: &Rc<Self>, edit: Edit, book: Option<i64>) {
+    pub(in crate::ui) fn edit_organization(self: &Rc<Self>, edit: Edit, book: Option<i64>) {
         let queue = &self.organization_edits;
         if queue.closing.get() {
             return;

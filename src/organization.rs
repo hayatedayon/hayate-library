@@ -24,6 +24,12 @@ pub(crate) struct BookOrganization {
     pub memberships: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BatchTarget {
+    Book(i64),
+    Series(String),
+}
+
 pub(crate) enum Edit {
     ToggleFavorite(i64),
     Rating(i64, Option<u8>),
@@ -31,6 +37,11 @@ pub(crate) enum Edit {
         book: i64,
         collection: String,
         series: bool,
+    },
+    BatchMembership {
+        targets: Vec<BatchTarget>,
+        collection: String,
+        add: bool,
     },
     Create {
         name: String,
@@ -267,6 +278,44 @@ fn paths(conn: &Connection, id: i64, series: bool) -> CommandResult<Vec<String>>
     Ok(paths)
 }
 
+/// 複数の本・シリーズの指定を、重複のない `epub_path` 一覧へ展開する
+pub(crate) fn resolve_target_paths(
+    conn: &Connection,
+    targets: &[BatchTarget],
+) -> CommandResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut series_stmt = conn
+        .prepare_cached("SELECT epub_path FROM books WHERE group_key = ?1 ORDER BY epub_path")
+        .map_err(internal)?;
+    for target in targets {
+        match target {
+            BatchTarget::Book(id) => {
+                if let Some(path) = library::epub_path(conn, *id).map_err(internal)? {
+                    out.push(path);
+                }
+            }
+            BatchTarget::Series(key) if !key.is_empty() => {
+                let rows = series_stmt
+                    .query_map([key], |row| row.get::<_, String>(0))
+                    .map_err(internal)?;
+                for row in rows {
+                    out.push(row.map_err(internal)?);
+                }
+            }
+            BatchTarget::Series(_) => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.is_empty() {
+        return Err(UserError::new("bookNotFound"));
+    }
+    if out.iter().any(|path| !storage::valid_path(path)) {
+        return Err(UserError::new("organizationNotSaved"));
+    }
+    Ok(out)
+}
+
 fn active_collection<'a>(records: &'a Records, id: &str) -> CommandResult<&'a Change<String>> {
     records
         .collections
@@ -324,6 +373,11 @@ pub(crate) fn edit_batch(
     Ok(results)
 }
 
+enum MembershipOp {
+    Toggle(String),
+    Set(String, bool),
+}
+
 fn apply(
     conn: &Connection,
     current: &OpenLibrary,
@@ -337,6 +391,7 @@ fn apply(
             paths(conn, id, false)?
         }
         Edit::Membership { book, series, .. } => paths(conn, book, series)?,
+        Edit::BatchMembership { ref targets, .. } => resolve_target_paths(conn, targets)?,
         _ => Vec::new(),
     };
     if matches!(&edit, Edit::Rating(_, Some(v)) if !(1..=5).contains(v)) {
@@ -355,7 +410,7 @@ fn apply(
                 .collections
                 .insert(id.clone(), Change::new(Some(name), now, None));
             changed.collections.insert(id.clone());
-            Some((id, true))
+            Some(MembershipOp::Set(id, true))
         }
         Edit::Rename(ref id, ref value) => {
             let previous = active_collection(records, id)?;
@@ -377,7 +432,19 @@ fn apply(
             ..
         } => {
             active_collection(records, collection)?;
-            Some((collection.clone(), series))
+            Some(if series {
+                MembershipOp::Set(collection.clone(), true)
+            } else {
+                MembershipOp::Toggle(collection.clone())
+            })
+        }
+        Edit::BatchMembership {
+            ref collection,
+            add,
+            ..
+        } => {
+            active_collection(records, collection)?;
+            Some(MembershipOp::Set(collection.clone(), add))
         }
         _ => None,
     };
@@ -402,9 +469,15 @@ fn apply(
             }
             _ => {}
         }
-        if let Some((id, always_add)) = &membership {
+        if let Some(op) = &membership {
+            let (id, add) = match op {
+                MembershipOp::Toggle(id) => {
+                    let previous = book.changes.memberships.get(id);
+                    (id, previous.and_then(|change| change.value).is_none())
+                }
+                MembershipOp::Set(id, add) => (id, *add),
+            };
             let previous = book.changes.memberships.get(id);
-            let add = *always_add || previous.and_then(|change| change.value).is_none();
             let change = Change::new(add.then_some(true), now, previous);
             book.changes.memberships.insert(id.clone(), change);
         }
@@ -664,5 +737,86 @@ mod sync_tests {
         let id = env.id("Alpha");
         let detail = for_book(&env.state.library().reader().unwrap(), id).unwrap();
         assert!(detail.favorite);
+    }
+
+    #[test]
+    fn batch_membership_adds_and_removes_books_and_series_and_matches_unorganized_filter() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha 1", Some(("Saga", 1.0)));
+        add_book(&root, "Alpha 2", Some(("Saga", 2.0)));
+        add_book(&root, "Solo", None);
+        add_book(&root, "Untouched", None);
+        env.add_and_scan(&root);
+        let lib = env.state.library();
+        let solo = env.id("Solo");
+        let untouched = env.id("Untouched");
+        let series_key: String = lib
+            .reader()
+            .unwrap()
+            .query_row(
+                "SELECT group_key FROM books WHERE title = 'Alpha 1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!series_key.is_empty());
+
+        edit(
+            &env.state,
+            &lib,
+            Edit::Create {
+                name: "Shelf A".into(),
+                book: solo,
+            },
+        )
+        .unwrap();
+        let col_id = collections(&lib.reader().unwrap()).unwrap()[0].id.clone();
+
+        // シリーズ全巻と単冊をまとめて本棚に追加
+        edit(
+            &env.state,
+            &lib,
+            Edit::BatchMembership {
+                targets: vec![
+                    BatchTarget::Series(series_key.clone()),
+                    BatchTarget::Book(solo),
+                ],
+                collection: col_id.clone(),
+                add: true,
+            },
+        )
+        .unwrap();
+        let unorganized = library::list_books(
+            &lib.reader().unwrap(),
+            &crate::library::ListQuery::new(crate::library::QueryParams {
+                unorganized: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(unorganized.books.len(), 1);
+        assert_eq!(unorganized.books[0].id, untouched);
+
+        // シリーズ全巻をまとめて本棚から外す
+        edit(
+            &env.state,
+            &lib,
+            Edit::BatchMembership {
+                targets: vec![BatchTarget::Series(series_key)],
+                collection: col_id,
+                add: false,
+            },
+        )
+        .unwrap();
+        let unorganized = library::list_books(
+            &lib.reader().unwrap(),
+            &crate::library::ListQuery::new(crate::library::QueryParams {
+                unorganized: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(unorganized.books.len(), 3);
     }
 }
