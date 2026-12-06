@@ -15,6 +15,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model};
 
@@ -140,6 +141,8 @@ pub(super) enum DuplicateLoadOutcome {
 }
 
 pub struct ListState {
+    /// いま表示している一覧を読み込んだライブラリ。切り替え途中の一覧に対する一括操作を防ぐ
+    library: Option<Arc<crate::OpenLibrary>>,
     items: ItemPages,
     total: usize,
     query: String,
@@ -186,6 +189,7 @@ type Then = Box<dyn FnOnce(&Rc<Controller>)>;
 impl ListState {
     pub fn new(preferences: &Preferences) -> Self {
         ListState {
+            library: None,
             items: ItemPages::default(),
             total: 0,
             query: String::new(),
@@ -257,6 +261,16 @@ impl ListState {
 
     pub(super) fn is_selected(&self, item: &Item) -> bool {
         self.selection_mode && self.selected_keys.contains(&item.key())
+    }
+
+    /// 表示中の一覧が現在のライブラリと一致するときだけ、そのライブラリを返す。
+    /// 切り替えが裏で先に完了して一覧がまだ古い間は None を返し、別ライブラリの本への誤適用を防ぐ
+    pub(super) fn active_library(
+        &self,
+        current: &Arc<crate::OpenLibrary>,
+    ) -> Option<Arc<crate::OpenLibrary>> {
+        let displayed = self.library.as_ref()?;
+        Arc::ptr_eq(displayed, current).then(|| Arc::clone(displayed))
     }
 
     pub(super) fn drop_incomplete_duplicates(&mut self) {
@@ -654,5 +668,39 @@ mod tests {
 
         list.drop_incomplete_duplicates();
         assert!(list.duplicate_ids.is_none());
+    }
+
+    #[test]
+    fn active_library_rejects_mismatched_library_during_switch() {
+        use crate::test_support::{add_book, Env};
+
+        let env = Env::new();
+        let root_a = env.library("LibraryA");
+        add_book(&root_a, "Book A", None);
+        env.add_and_scan(&root_a);
+        let lib_a = env.state.library();
+
+        let mut list = test_list();
+        // 一覧をまだ読み込んでいない間は操作を受け付けない
+        assert!(list.active_library(&lib_a).is_none());
+
+        // ライブラリ A の一覧を表示した後は A を返す
+        list.library = Some(Arc::clone(&lib_a));
+        assert!(list
+            .active_library(&lib_a)
+            .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_a)));
+
+        // 裏でライブラリ B へ切り替わった直後 (一覧はまだ A のまま) は None を返す
+        let root_b = env.library("LibraryB");
+        add_book(&root_b, "Book B", None);
+        env.add_and_scan(&root_b);
+        let lib_b = env.state.library();
+        assert!(list.active_library(&lib_b).is_none());
+
+        // B の一覧を読み込み終えると B を返す
+        list.library = Some(Arc::clone(&lib_b));
+        assert!(list
+            .active_library(&lib_b)
+            .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_b)));
     }
 }

@@ -310,7 +310,7 @@ pub(crate) use opening::{open_book, reader_app_available, reveal_book};
 pub(crate) use queries::get_marks;
 pub(crate) use queries::{
     continue_series, find_book, get_book, get_book_view, get_reading_stats, get_stats, list_books,
-    list_filters, list_series_groups, readings, BookDetailView, BookReading,
+    list_books_in, list_filters, list_series_groups_in, readings, BookDetailView, BookReading,
 };
 pub(crate) use scanning::scan_library;
 

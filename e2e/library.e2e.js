@@ -1453,9 +1453,13 @@ describe("unshelved, duplicates filters and batch operations", () => {
       await app.press("Escape");
       await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 0);
 
-      // シリーズを開いて「全巻を一括操作」から全巻を本棚へ追加し、外して戻る
+      // 絞り込み中 (読了 = 1 巻のみ表示) でも、「全巻を一括操作」はシリーズ全 3 巻を選び、
+      // 「すべて選択」は絞り込みに合う 1 巻だけを選ぶことを確かめる
       const seriesCount = FIXTURE_BOOKS.filter((book) => book.series?.name === "風の旅人").length;
       await app.click({ type: "AppButton", label: "シリーズでまとめる" });
+      await app.click(filters);
+      await app.click({ label: "読了", role: "Button" });
+      await app.click({ type: "AppButton", label: "絞り込み (1)" });
       await app.waitFor(async () => (await app.findAll({ type: "BookCard", label: /^シリーズ 風の旅人/ })).length === 1);
       await app.click({ type: "BookCard", label: /^シリーズ 風の旅人/ });
       await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 1);
@@ -1465,6 +1469,8 @@ describe("unshelved, duplicates filters and batch operations", () => {
       await app.waitFor(() => collectionMembersCount(collection) === 1 + seriesCount);
       await app.click({ type: "AppButton", label: "本棚から外す" });
       await app.waitFor(() => collectionMembersCount(collection) === 1);
+      await app.click({ type: "AppButton", label: "すべて選択" });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes("1 件を選択中"));
 
       // 1 回目の Escape は選択モードだけ閉じ、2 回目の Escape でシリーズを閉じる
       await app.press("Escape");
@@ -1472,6 +1478,9 @@ describe("unshelved, duplicates filters and batch operations", () => {
       assert.equal((await app.findAll({ type: "SeriesBar" })).length, 1);
       await app.press("Escape");
       await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 0);
+      await app.click({ type: "AppButton", label: "絞り込み (1)" });
+      await app.click({ type: "AppButton", label: "条件をすべて解除" });
+      await app.click(filters);
       await app.click({ type: "AppButton", label: "シリーズでまとめる" });
       await waitForCards(FIXTURE_BOOKS.length);
     } finally {

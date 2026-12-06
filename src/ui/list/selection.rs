@@ -8,7 +8,7 @@ use slint::{ComponentHandle, Model};
 use super::super::shelf::NOTICE_LINGER;
 use super::super::{background, background_long, error_status, Controller, Library, Organization};
 use super::{ItemKey, ListState};
-use crate::library::ListQuery;
+use crate::library::{ListQuery, QueryParams};
 use crate::organization::{BatchTarget, Edit};
 use crate::reading_marks::Status as MarkStatus;
 
@@ -71,8 +71,12 @@ impl Controller {
     }
 
     pub(super) fn toggle_selection_mode(self: &Rc<Self>) {
+        let current = self.state.library();
         let active = {
             let mut list = self.list.borrow_mut();
+            if !list.selection_mode && list.active_library(&current).is_none() {
+                return;
+            }
             list.selection_mode = !list.selection_mode;
             list.select_all_seq += 1;
             if !list.selection_mode {
@@ -91,8 +95,12 @@ impl Controller {
         let Ok(index) = usize::try_from(index) else {
             return;
         };
+        let current = self.state.library();
         let toggled = {
             let mut list = self.list.borrow_mut();
+            if list.active_library(&current).is_none() {
+                return;
+            }
             let Some(key) = list.items.get(index).map(super::Item::key) else {
                 return;
             };
@@ -108,18 +116,47 @@ impl Controller {
         }
     }
 
-    /// 現在の検索・絞り込み条件 (シリーズ内ならそのシリーズ内) に一致する全項目を
-    /// ページキャッシュの上限に関わらず DB から取得して選択する
+    /// 現在の検索・絞り込み条件 (シリーズ内ならそのシリーズ内の絞り込み結果) に一致する
+    /// 全項目をページキャッシュの上限に関わらず DB から取得して選択する
     pub(super) fn select_all_items(self: &Rc<Self>) {
-        let library = self.state.library();
-        let expected = Arc::clone(&library);
-        let (query, grouped, list_seq, select_seq) = {
-            let mut list = self.list.borrow_mut();
-            let (query, grouped, list_seq) = super::load::query_for(&list, 0);
-            list.selection_mode = true;
-            list.select_all_seq += 1;
-            (query, grouped, list_seq, list.select_all_seq)
+        let (query, grouped) = {
+            let list = self.list.borrow();
+            let (query, grouped, _) = super::load::query_for(&list, 0);
+            (query, grouped)
         };
+        self.select_items_matching(query, grouped);
+    }
+
+    /// 開いているシリーズの全巻 (現在の絞り込み条件にかかわらずシリーズキーに属する全巻) を
+    /// 選択状態にして一括操作バーを開く
+    pub(super) fn select_series_all(self: &Rc<Self>) {
+        let series_key = {
+            let list = self.list.borrow();
+            list.series.as_ref().map(|series| series.key.clone())
+        };
+        let Some(series_key) = series_key else {
+            return;
+        };
+        let query = QueryParams {
+            series_key: Some(series_key),
+            ..QueryParams::default()
+        };
+        self.select_items_matching(query, false);
+    }
+
+    fn select_items_matching(self: &Rc<Self>, query: QueryParams, grouped: bool) {
+        let current = self.state.library();
+        let Some((library, list_seq, select_seq)) = ({
+            let mut list = self.list.borrow_mut();
+            list.active_library(&current).map(|library| {
+                list.selection_mode = true;
+                list.select_all_seq += 1;
+                (library, list.seq, list.select_all_seq)
+            })
+        }) else {
+            return;
+        };
+        let expected = Arc::clone(&library);
         self.load_collections();
         background(
             &self.state,
@@ -129,7 +166,8 @@ impl Controller {
                 crate::library::list_item_keys(&conn, &list_query, grouped).map_err(crate::internal)
             },
             move |c, result| {
-                if !Arc::ptr_eq(&c.state.library(), &expected) {
+                let current = c.state.library();
+                if !Arc::ptr_eq(&current, &expected) {
                     return;
                 }
                 let Ok(targets) = result else {
@@ -143,6 +181,9 @@ impl Controller {
                     if list.select_all_seq != select_seq
                         || list.seq != list_seq
                         || !list.selection_mode
+                        || list
+                            .active_library(&current)
+                            .is_none_or(|active| !Arc::ptr_eq(&active, &expected))
                     {
                         return;
                     }
@@ -167,14 +208,6 @@ impl Controller {
         self.grid.borrow().refresh_materialized_rows();
     }
 
-    /// 開いているシリーズの全巻を選択状態にして一括操作バーを開く
-    pub(super) fn select_series_all(self: &Rc<Self>) {
-        if self.list.borrow().series.is_none() {
-            return;
-        }
-        self.select_all_items();
-    }
-
     pub(super) fn batch_collection(self: &Rc<Self>, collection_index: i32, add: bool) {
         let catalog = self.window.global::<Organization>().get_catalog();
         let Some(choice) = usize::try_from(collection_index)
@@ -183,11 +216,19 @@ impl Controller {
         else {
             return;
         };
-        let targets = to_batch_targets(&self.list.borrow());
+        let current = self.state.library();
+        let (library, targets) = {
+            let list = self.list.borrow();
+            let Some(library) = list.active_library(&current) else {
+                return;
+            };
+            (library, to_batch_targets(&list))
+        };
         if targets.is_empty() {
             return;
         }
-        self.edit_organization(
+        self.edit_organization_in(
+            library,
             Edit::BatchMembership {
                 targets,
                 collection: choice.id.to_string(),
@@ -198,16 +239,20 @@ impl Controller {
     }
 
     pub(super) fn batch_reading_status(self: &Rc<Self>, status_index: i32) {
-        let library = self.state.library();
-        let expected = Arc::clone(&library);
-        let targets = {
+        let current = self.state.library();
+        let Some((library, targets)) = ({
             let mut list = self.list.borrow_mut();
             if list.batch_busy || list.selected_keys.is_empty() {
                 return;
             }
-            list.batch_busy = true;
-            to_batch_targets(&list)
+            list.active_library(&current).map(|library| {
+                list.batch_busy = true;
+                (library, to_batch_targets(&list))
+            })
+        }) else {
+            return;
         };
+        let expected = Arc::clone(&library);
         self.sync_selection_ui();
         let status = parse_batch_status(status_index);
         background_long(

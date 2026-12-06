@@ -1,6 +1,7 @@
 //! 一覧の読み込み (ページごとの読み込み・続きの読み込み・入れ替え) と、一覧のまわりの表示。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 
@@ -94,34 +95,43 @@ impl Controller {
     /// 一覧を読み込み直す (`append` なら、表示中の一覧の続きを読んで末尾に加える)。
     /// 読み込み直したら `then` を呼ぶ
     pub(in crate::ui) fn load_books(self: &Rc<Self>, append: bool, then: Option<Then>) {
-        let (query, grouped, seq) = {
+        let (query, grouped, seq, library) = {
             let mut list = self.list.borrow_mut();
-            if !append {
+            let library = if !append {
                 list.seq += 1;
                 list.select_all_seq += 1;
                 list.parent = None;
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));
+                self.state.library()
             } else {
                 list.loading_more = true;
-            }
+                list.library.clone().unwrap_or_else(|| self.state.library())
+            };
             let offset = if append { list.items.len() as i64 } else { 0 };
-            query_for(&list, offset)
+            let (query, grouped, seq) = query_for(&list, offset);
+            (query, grouped, seq, library)
         };
         background(
             &self.state,
-            move |state| {
-                if grouped {
-                    crate::list_series_groups(state, query).map(Loaded::Groups)
+            move |_| {
+                let loaded = if grouped {
+                    crate::list_series_groups_in(&library, query).map(Loaded::Groups)
                 } else {
-                    crate::list_books(state, query).map(Loaded::Books)
-                }
+                    crate::list_books_in(&library, query).map(Loaded::Books)
+                };
+                loaded.map(|loaded| (library, loaded))
             },
             move |c, result| c.books_loaded(seq, append, result),
         );
     }
 
-    fn books_loaded(self: &Rc<Self>, seq: u64, append: bool, result: Result<Loaded, UserError>) {
+    fn books_loaded(
+        self: &Rc<Self>,
+        seq: u64,
+        append: bool,
+        result: Result<(Arc<crate::OpenLibrary>, Loaded), UserError>,
+    ) {
         let mut appended_from = 0;
         let mut evicted = false;
         let then = {
@@ -132,7 +142,7 @@ impl Controller {
             if seq != list.seq {
                 return;
             }
-            let loaded = match result {
+            let (loaded_library, loaded) = match result {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     eprintln!("hayate-library: 一覧を読み込めません: {err}");
@@ -172,6 +182,7 @@ impl Controller {
                     list.replaced = ItemPages::default();
                     list.replaced_total = 0;
                 }
+                list.library = Some(loaded_library);
                 list.loaded_seq = seq;
             }
             if let Some(total) = total {
@@ -209,18 +220,24 @@ impl Controller {
 
     /// 見えている行とその前後に掛かるページが手元になければ DB から読み直し、離れた古いページは手放す
     pub(super) fn ensure_visible_pages(self: &Rc<Self>) {
-        let (requests, evicted) = self.list.borrow_mut().plan_visible_page_refetches();
+        let (requests, evicted, library) = {
+            let mut list = self.list.borrow_mut();
+            let (requests, evicted) = list.plan_visible_page_refetches();
+            let library = list.library.clone().unwrap_or_else(|| self.state.library());
+            (requests, evicted, library)
+        };
         if evicted {
             crate::memory::release_freed();
         }
         for (page, query, grouped, seq) in requests {
+            let library = Arc::clone(&library);
             background(
                 &self.state,
-                move |state| {
+                move |_| {
                     if grouped {
-                        crate::list_series_groups(state, query).map(Loaded::Groups)
+                        crate::list_series_groups_in(&library, query).map(Loaded::Groups)
                     } else {
-                        crate::list_books(state, query).map(Loaded::Books)
+                        crate::list_books_in(&library, query).map(Loaded::Books)
                     }
                 },
                 move |c, result| c.page_refetched(seq, page, result),
