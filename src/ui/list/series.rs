@@ -18,8 +18,12 @@ impl Controller {
             Book(i64),
             Series(Series),
         }
+        let current = self.state.library();
         let target = {
             let list = self.list.borrow();
+            if list.active_library(&current).is_none() {
+                return;
+            }
             let Some(item) = usize::try_from(index).ok().and_then(|i| list.items.get(i)) else {
                 return;
             };
@@ -62,6 +66,7 @@ impl Controller {
 
     pub(in crate::ui) fn close_series(self: &Rc<Self>) {
         self.clear_selection();
+        let current = self.state.library();
         let (parent, reload) = {
             let mut list = self.list.borrow_mut();
             if list.series.is_none() {
@@ -70,8 +75,12 @@ impl Controller {
             list.series = None;
             let parent = list.parent.take();
             // 「最近読んだ」順や読書状態・整理情報の絞り込みでは、シリーズを開いている間の変更で
-            // 並びや絞り込み結果が変わっていることがある。取っておいた一覧を戻さず読み直す
-            let reload = parent.is_none() || list.needs_reload_on_reading_change();
+            // 並びや絞り込み結果が変わっていることがある。また、退避した親一覧が別ライブラリの
+            // ものであれば復元せず現在のライブラリから読み直す
+            let reload = parent
+                .as_ref()
+                .is_none_or(|p| !ListState::can_restore_parent(p, &current))
+                || list.needs_reload_on_reading_change();
             (parent, reload)
         };
         self.update_series_continue();

@@ -121,6 +121,7 @@ struct Series {
 
 /// シリーズを開く前の一覧
 struct ParentView {
+    library: Option<Arc<crate::OpenLibrary>>,
     items: ItemPages,
     total: usize,
     content_y: f32,
@@ -179,6 +180,7 @@ pub struct ListState {
     /// 読み込み直したときに置き換わった前の一覧。読み込みの後の手続き (`then`) の間だけ持つ
     replaced: ItemPages,
     replaced_total: usize,
+    replaced_library: Option<Arc<crate::OpenLibrary>>,
     /// 読み込み直した後に呼ぶ手続きと、その読み込みの seq
     then: Option<(u64, Then)>,
 }
@@ -216,6 +218,7 @@ impl ListState {
             visible: (0, 0),
             replaced: ItemPages::default(),
             replaced_total: 0,
+            replaced_library: None,
             then: None,
         }
     }
@@ -344,12 +347,22 @@ impl ListState {
         let mut items = std::mem::take(&mut self.replaced);
         items.clear_loading();
         let total = self.replaced_total;
+        let library = self.replaced_library.take();
         self.parent = Some(ParentView {
+            library,
             items,
             total,
             content_y,
             selected,
         });
+    }
+
+    /// 退避した親一覧が現在のライブラリに属しており、そのまま復元してよいか
+    fn can_restore_parent(parent: &ParentView, current: &Arc<crate::OpenLibrary>) -> bool {
+        parent
+            .library
+            .as_ref()
+            .is_some_and(|lib| Arc::ptr_eq(lib, current))
     }
 
     /// 退避しておいた親一覧を復元する。世代を進めて古いシリーズ・ページ取得結果を無効にし、
@@ -358,6 +371,7 @@ impl ListState {
         self.seq += 1;
         self.loaded_seq = self.seq;
         parent.items.clear_loading();
+        self.library = parent.library;
         self.items = parent.items;
         self.total = parent.total;
     }
@@ -755,5 +769,31 @@ mod tests {
         assert!(list
             .active_library(&lib_b)
             .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_b)));
+    }
+
+    #[test]
+    fn parent_from_previous_library_is_not_restored_after_switch() {
+        use crate::test_support::{add_book, Env};
+
+        let env = Env::new();
+        let root_a = env.library("LibraryA");
+        add_book(&root_a, "Book A", None);
+        env.add_and_scan(&root_a);
+        let lib_a = env.state.library();
+
+        let root_b = env.library("LibraryB");
+        add_book(&root_b, "Book B", None);
+        env.add_and_scan(&root_b);
+        let lib_b = env.state.library();
+
+        let mut list = test_list();
+        list.replaced_library = Some(Arc::clone(&lib_a));
+        list.save_parent(0.0, 0);
+        let parent = list.parent.take().unwrap();
+
+        // 同じライブラリ A のままなら親一覧を復元してよい
+        assert!(ListState::can_restore_parent(&parent, &lib_a));
+        // ライブラリ B へ切り替わっている場合は親一覧を復元せず読み直す必要がある
+        assert!(!ListState::can_restore_parent(&parent, &lib_b));
     }
 }

@@ -194,10 +194,12 @@ impl Controller {
                 if then.is_some() {
                     list.replaced = std::mem::replace(&mut list.items, next);
                     list.replaced_total = list.total;
+                    list.replaced_library = list.library.clone();
                 } else {
                     list.items = next;
                     list.replaced = ItemPages::default();
                     list.replaced_total = 0;
+                    list.replaced_library = None;
                 }
                 cleared_selection = list.set_displayed_library(loaded_library);
                 list.loaded_seq = seq;
@@ -234,6 +236,7 @@ impl Controller {
             let mut list = self.list.borrow_mut();
             list.replaced = ItemPages::default();
             list.replaced_total = 0;
+            list.replaced_library = None;
         }
         self.maybe_load_more();
     }
