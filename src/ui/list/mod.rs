@@ -263,6 +263,25 @@ impl ListState {
         self.selection_mode && self.selected_keys.contains(&item.key())
     }
 
+    /// 表示中の一覧のライブラリを更新する。別のライブラリへ切り替わった場合は
+    /// 旧ライブラリの選択状態も同時に破棄し、画面の選択表示を直す必要があれば true を返す
+    pub(super) fn set_displayed_library(&mut self, next: Arc<crate::OpenLibrary>) -> bool {
+        let same = self
+            .library
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &next));
+        self.library = Some(next);
+        if !same {
+            let had = self.selection_mode || !self.selected_keys.is_empty() || self.batch_busy;
+            self.selection_mode = false;
+            self.selected_keys.clear();
+            self.select_all_seq += 1;
+            self.batch_busy = false;
+            return had;
+        }
+        false
+    }
+
     /// 表示中の一覧が現在のライブラリと一致するときだけ、そのライブラリを返す。
     /// 切り替えが裏で先に完了して一覧がまだ古い間は None を返し、別ライブラリの本への誤適用を防ぐ
     pub(super) fn active_library(
@@ -699,6 +718,40 @@ mod tests {
 
         // B の一覧を読み込み終えると B を返す
         list.library = Some(Arc::clone(&lib_b));
+        assert!(list
+            .active_library(&lib_b)
+            .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_b)));
+    }
+
+    #[test]
+    fn set_displayed_library_clears_selection_when_library_changes() {
+        use crate::test_support::{add_book, Env};
+
+        let env = Env::new();
+        let root_a = env.library("LibraryA");
+        add_book(&root_a, "Book A", None);
+        env.add_and_scan(&root_a);
+        let lib_a = env.state.library();
+
+        let mut list = test_list();
+        assert!(!list.set_displayed_library(Arc::clone(&lib_a)));
+        list.selection_mode = true;
+        list.selected_keys.insert(ItemKey::Book(1));
+
+        // 同じライブラリの再読み込み (検索や絞り込みなど) では選択を保つ
+        assert!(!list.set_displayed_library(Arc::clone(&lib_a)));
+        assert!(list.selection_mode);
+        assert!(list.selected_keys.contains(&ItemKey::Book(1)));
+
+        // 別のライブラリの一覧に差し替わるときは、旧ライブラリの選択を同時に破棄する
+        let root_b = env.library("LibraryB");
+        add_book(&root_b, "Book B", None);
+        env.add_and_scan(&root_b);
+        let lib_b = env.state.library();
+
+        assert!(list.set_displayed_library(Arc::clone(&lib_b)));
+        assert!(!list.selection_mode);
+        assert!(list.selected_keys.is_empty());
         assert!(list
             .active_library(&lib_b)
             .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_b)));

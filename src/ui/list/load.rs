@@ -95,23 +95,39 @@ impl Controller {
     /// 一覧を読み込み直す (`append` なら、表示中の一覧の続きを読んで末尾に加える)。
     /// 読み込み直したら `then` を呼ぶ
     pub(in crate::ui) fn load_books(self: &Rc<Self>, append: bool, then: Option<Then>) {
-        let (query, grouped, seq, library) = {
+        let (query, grouped, seq, library, cleared_selection) = {
             let mut list = self.list.borrow_mut();
+            let mut cleared_selection = false;
             let library = if !append {
                 list.seq += 1;
                 list.select_all_seq += 1;
                 list.parent = None;
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));
-                self.state.library()
+                let next_library = self.state.library();
+                if list
+                    .library
+                    .as_ref()
+                    .is_some_and(|prev| !Arc::ptr_eq(prev, &next_library))
+                {
+                    cleared_selection =
+                        list.selection_mode || !list.selected_keys.is_empty() || list.batch_busy;
+                    list.selection_mode = false;
+                    list.selected_keys.clear();
+                    list.batch_busy = false;
+                }
+                next_library
             } else {
                 list.loading_more = true;
                 list.library.clone().unwrap_or_else(|| self.state.library())
             };
             let offset = if append { list.items.len() as i64 } else { 0 };
             let (query, grouped, seq) = query_for(&list, offset);
-            (query, grouped, seq, library)
+            (query, grouped, seq, library, cleared_selection)
         };
+        if cleared_selection {
+            self.sync_selection_ui();
+        }
         background(
             &self.state,
             move |_| {
@@ -134,6 +150,7 @@ impl Controller {
     ) {
         let mut appended_from = 0;
         let mut evicted = false;
+        let mut cleared_selection = false;
         let then = {
             let mut list = self.list.borrow_mut();
             if append {
@@ -182,7 +199,7 @@ impl Controller {
                     list.replaced = ItemPages::default();
                     list.replaced_total = 0;
                 }
-                list.library = Some(loaded_library);
+                cleared_selection = list.set_displayed_library(loaded_library);
                 list.loaded_seq = seq;
             }
             if let Some(total) = total {
@@ -190,6 +207,9 @@ impl Controller {
             }
             then
         };
+        if cleared_selection {
+            self.sync_selection_ui();
+        }
         if evicted {
             crate::memory::release_freed();
         }
