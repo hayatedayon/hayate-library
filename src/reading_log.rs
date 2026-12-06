@@ -316,11 +316,23 @@ impl<'a> Merger<'a> {
         }
     }
 
-    /// この端末の記録を足す。読み終えた日時が先すぎるものは、外さず、日時を今に直して足す
+    /// この端末の記録を足す。まず元の日時で同日の最古 1 件へ整理し (Reader の保存時と同じ順)、
+    /// そのうえで読み終えた日時が先すぎるものは外さず今の日時に直して足す
     pub fn add_local(&mut self, mut log: LogFile) {
         for book in log.books.values_mut() {
-            for finish in &mut book.finishes {
+            let mut per_device: Vec<(i64, Finish)> = std::mem::take(&mut book.finishes)
+                .into_iter()
+                .filter(|finish| is_day(&finish.day))
+                .filter_map(|finish| parse_iso(&finish.at).map(|ms| (ms, finish)))
+                .collect();
+            per_device.sort_by(|(a_ms, a), (b_ms, b)| (a_ms, &a.at).cmp(&(b_ms, &b.at)));
+            let mut seen_days = HashSet::new();
+            for (_, mut finish) in per_device {
+                if !seen_days.insert(finish.day.clone()) {
+                    continue;
+                }
                 self.limit.clamp(&mut finish.at);
+                book.finishes.push(finish);
             }
         }
         self.add(log);
@@ -870,6 +882,56 @@ mod tests {
         assert_eq!(finished, vec![("2026-03-01", "猫"), ("2026-03-20", "猫")]);
         assert!(summary.finished_in(2024, 1).is_empty());
         assert_eq!(Summary::default().years(), vec![]);
+    }
+
+    #[test]
+    fn local_same_day_finishes_pick_the_earliest_original_time_before_clamping_future() {
+        // now = 2026-03-02T00:00:00Z (limit = 2026-03-03T00:00:00Z)
+        let limit = Limit::from_now_text("2026-03-02T00:00:00.000Z").unwrap();
+        // 端末 A: 3/1 12:00
+        let remote = source(
+            "a",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![finish("2026-03-01T12:00:00.000Z", "2026-03-01")],
+                ..BookLog::default()
+            },
+        );
+        // ローカル端末の旧版ログ: 3/2 に通常の 13:00 と時計が進んでいたときの未来日時 3/5 00:00 が混在
+        // Reader の保存時整理と同じく元の日時で 3/2 13:00 が選ばれるため、A (3/1 12:00) から 25 時間後となり
+        // 保存前後で変わらず 3/2 の読了が残る
+        let local_before_save = source(
+            "local",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![
+                    finish("2026-03-02T13:00:00.000Z", "2026-03-02"),
+                    finish("2026-03-05T00:00:00.000Z", "2026-03-02"),
+                ],
+                ..BookLog::default()
+            },
+        );
+        let local_after_save = source(
+            "local",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![finish("2026-03-02T13:00:00.000Z", "2026-03-02")],
+                ..BookLog::default()
+            },
+        );
+        let before = merge_at(&[remote.clone(), local_before_save], &[], None, &limit);
+        let after = merge_at(&[remote, local_after_save], &[], None, &limit);
+        assert_eq!(before[FP1].finishes, after[FP1].finishes);
+        assert_eq!(
+            before[FP1].finishes,
+            vec![
+                finish("2026-03-01T12:00:00.000Z", "2026-03-01"),
+                finish("2026-03-02T13:00:00.000Z", "2026-03-02"),
+            ]
+        );
     }
 }
 
