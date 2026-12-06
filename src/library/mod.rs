@@ -305,6 +305,25 @@ pub(crate) fn list_item_keys(
         .collect()
 }
 
+/// 現在の検索・絞り込み条件に一致する本の `epub_path` 一覧をページ上限なしで返す
+pub(crate) fn list_book_paths(
+    conn: &Connection,
+    query: &ListQuery,
+) -> rusqlite::Result<Vec<String>> {
+    let filter = query.filter();
+    let Filter {
+        count_from,
+        where_clause,
+        ..
+    } = &filter;
+    let sql =
+        format!("SELECT books.epub_path FROM {count_from} {where_clause} ORDER BY books.epub_path");
+    let params = filter.params();
+    conn.prepare(&sql)?
+        .query_map(params.as_slice(), |row| row.get(0))?
+        .collect()
+}
+
 /// 絞り込みの候補 1 件
 #[derive(Debug)]
 pub struct Facet {

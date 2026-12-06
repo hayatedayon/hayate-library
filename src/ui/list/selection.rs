@@ -13,11 +13,18 @@ use crate::organization::{BatchTarget, Edit};
 use crate::reading_marks::Status as MarkStatus;
 
 fn to_batch_targets(list: &ListState) -> Vec<BatchTarget> {
+    let narrowed_query = list.narrowed().then(|| super::load::query_for(list, 0).0);
     list.selected_keys
         .iter()
         .map(|key| match key {
             ItemKey::Book(id) => BatchTarget::Book(*id),
-            ItemKey::Series(series) => BatchTarget::Series(series.clone()),
+            ItemKey::Series(series) => match &narrowed_query {
+                Some(query) => BatchTarget::FilteredSeries {
+                    series_key: series.clone(),
+                    query: Box::new(query.clone()),
+                },
+                None => BatchTarget::Series(series.clone()),
+            },
         })
         .collect()
 }
@@ -25,7 +32,10 @@ fn to_batch_targets(list: &ListState) -> Vec<BatchTarget> {
 fn from_batch_target(target: BatchTarget) -> ItemKey {
     match target {
         BatchTarget::Book(id) => ItemKey::Book(id),
-        BatchTarget::Series(series) => ItemKey::Series(series),
+        BatchTarget::Series(series)
+        | BatchTarget::FilteredSeries {
+            series_key: series, ..
+        } => ItemKey::Series(series),
     }
 }
 

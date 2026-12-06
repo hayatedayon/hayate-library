@@ -24,10 +24,15 @@ pub(crate) struct BookOrganization {
     pub memberships: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BatchTarget {
     Book(i64),
     Series(String),
+    /// 検索・絞り込み中のシリーズカード。現在の条件に一致する巻だけを展開対象にする
+    FilteredSeries {
+        series_key: String,
+        query: Box<crate::library::QueryParams>,
+    },
 }
 
 pub(crate) enum Edit {
@@ -302,7 +307,15 @@ pub(crate) fn resolve_target_paths(
                     out.push(row.map_err(internal)?);
                 }
             }
-            BatchTarget::Series(_) => {}
+            BatchTarget::FilteredSeries { series_key, query } if !series_key.is_empty() => {
+                let mut params = query.as_ref().clone();
+                params.series_key = Some(series_key.clone());
+                let list_query = crate::library::ListQuery::new(params);
+                for path in library::list_book_paths(conn, &list_query).map_err(internal)? {
+                    out.push(path);
+                }
+            }
+            BatchTarget::Series(_) | BatchTarget::FilteredSeries { .. } => {}
         }
     }
     out.sort();

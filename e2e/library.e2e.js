@@ -1481,6 +1481,36 @@ describe("unshelved, duplicates filters and batch operations", () => {
       await app.click({ type: "AppButton", label: "絞り込み (1)" });
       await app.click({ type: "AppButton", label: "条件をすべて解除" });
       await app.click(filters);
+
+      // シリーズ表示で「風の旅人 2」を検索 (1 冊表示) して「すべて選択」→読了にしても、
+      // 一致しない 3 巻は読了にならないことを確かめる
+      await app.fill({ id: "Header::search" }, "風の旅人 2");
+      await app.waitFor(async () => (await cards()).length === 1 && (await cards())[0] === "シリーズ 風の旅人 (1 冊)");
+      await app.click({ type: "AppButton", label: "選択" });
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 1);
+      await app.click({ type: "AppButton", label: "すべて選択" });
+      await app.waitFor(async () => (await app.texts("SelectionBar")).includes("1 件を選択中"));
+      await app.pick("読書状態", "読了");
+      await app.click({ type: "AppButton", label: "状態を変更" });
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 0);
+      await app.fill({ id: "Header::search" }, "");
+      await app.waitFor(async () => (await app.findAll({ type: "BookCard", label: /^シリーズ 風の旅人 \(3 冊\)/ })).length === 1);
+      await app.click({ type: "BookCard", label: /^シリーズ 風の旅人 \(3 冊\)/ });
+      await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 1);
+      await app.waitFor(async () => (await cardLabel("風の旅人 2"))?.includes("(読了)"));
+      assert.ok(!(await cardLabel("風の旅人 3"))?.includes("(読了)"));
+      // 2 巻を自動へ戻して後片付けする
+      await app.click({ type: "AppButton", label: "選択" });
+      await app.click({ type: "BookCard", label: /^風の旅人 2 の詳細/ });
+      await app.pick("読書状態", "自動");
+      await app.click({ type: "AppButton", label: "状態を変更" });
+      await app.waitFor(async () => !(await cardLabel("風の旅人 2"))?.includes("(読了)"));
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SelectionBar" })).length === 0);
+      await app.press("Escape");
+      await app.waitFor(async () => (await app.findAll({ type: "SeriesBar" })).length === 0);
+
       await app.click({ type: "AppButton", label: "シリーズでまとめる" });
       await waitForCards(FIXTURE_BOOKS.length);
     } finally {

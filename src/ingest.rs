@@ -636,4 +636,39 @@ mod tests {
             .as_ref()
             .is_some_and(|r| r.finished));
     }
+
+    #[test]
+    fn filtered_series_batch_target_updates_only_matching_volumes() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Wind 1", Some(("Wind", 1.0)));
+        add_book(&root, "Wind 2", Some(("Wind", 2.0)));
+        add_book(&root, "Wind 3", Some(("Wind", 3.0)));
+        env.add_and_scan(&root);
+
+        let library = env.state.library();
+        let series_key: String = library
+            .reader()
+            .unwrap()
+            .query_row(
+                "SELECT group_key FROM books WHERE title = 'Wind 2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let target = crate::organization::BatchTarget::FilteredSeries {
+            series_key,
+            query: Box::new(library::QueryParams {
+                q: Some("Wind 2".into()),
+                ..Default::default()
+            }),
+        };
+
+        let updated =
+            set_reading_marks(&env.state, &library, &[target], Some(Mark::Finished)).unwrap();
+        assert_eq!(updated, 1);
+        assert!(env.reading("Wind 1").is_none());
+        assert!(env.reading("Wind 2").is_some_and(|r| r.finished));
+        assert!(env.reading("Wind 3").is_none());
+    }
 }

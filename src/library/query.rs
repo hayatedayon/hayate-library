@@ -32,7 +32,7 @@ const SORT_COLUMNS: [&str; 5] = [
 ];
 
 /// 画面から渡される検索条件。そのまま使わず、[`ListQuery::new`] で範囲に収める
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct QueryParams {
     pub q: Option<String>,
