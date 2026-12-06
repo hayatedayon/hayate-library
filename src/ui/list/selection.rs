@@ -9,33 +9,36 @@ use super::super::shelf::NOTICE_LINGER;
 use super::super::{background, background_long, error_status, Controller, Library, Organization};
 use super::{ItemKey, ListState};
 use crate::library::{ListQuery, QueryParams};
-use crate::organization::{BatchTarget, Edit};
+use crate::organization::{BatchSelection, BatchTarget, Edit};
 use crate::reading_marks::Status as MarkStatus;
 
-fn to_batch_targets(list: &ListState) -> Vec<BatchTarget> {
-    let narrowed_query = list.narrowed().then(|| super::load::query_for(list, 0).0);
-    list.selected_keys
-        .iter()
-        .map(|key| match key {
-            ItemKey::Book(id) => BatchTarget::Book(*id),
-            ItemKey::Series(series) => match &narrowed_query {
-                Some(query) => BatchTarget::FilteredSeries {
-                    series_key: series.clone(),
-                    query: Box::new(query.clone()),
-                },
-                None => BatchTarget::Series(series.clone()),
-            },
-        })
-        .collect()
+pub(super) fn to_batch_selection(list: &ListState) -> BatchSelection {
+    let mut books = Vec::new();
+    let mut series = Vec::new();
+    for key in &list.selected_keys {
+        match key {
+            ItemKey::Book(id) => books.push(*id),
+            ItemKey::Series(key) => series.push(key.clone()),
+        }
+    }
+    let series_filter = (!series.is_empty() && list.narrowed()).then(|| {
+        let mut query = super::load::query_for(list, 0).0;
+        query.series_key = None;
+        query.limit = None;
+        query.offset = None;
+        Box::new(query)
+    });
+    BatchSelection {
+        books,
+        series,
+        series_filter,
+    }
 }
 
 fn from_batch_target(target: BatchTarget) -> ItemKey {
     match target {
         BatchTarget::Book(id) => ItemKey::Book(id),
-        BatchTarget::Series(series)
-        | BatchTarget::FilteredSeries {
-            series_key: series, ..
-        } => ItemKey::Series(series),
+        BatchTarget::Series(series) => ItemKey::Series(series),
     }
 }
 
@@ -108,7 +111,7 @@ impl Controller {
         let current = self.state.library();
         let toggled = {
             let mut list = self.list.borrow_mut();
-            if list.active_library(&current).is_none() {
+            if !list.can_select_displayed_cards(&current) {
                 return;
             }
             let Some(key) = list.items.get(index).map(super::Item::key) else {
@@ -129,10 +132,14 @@ impl Controller {
     /// 現在の検索・絞り込み条件 (シリーズ内ならそのシリーズ内の絞り込み結果) に一致する
     /// 全項目をページキャッシュの上限に関わらず DB から取得して選択する
     pub(super) fn select_all_items(self: &Rc<Self>) {
-        let (query, grouped) = {
+        let Some((query, grouped)) = ({
             let list = self.list.borrow();
-            let (query, grouped, _) = super::load::query_for(&list, 0);
-            (query, grouped)
+            (!list.is_duplicates_pending()).then(|| {
+                let (query, grouped, _) = super::load::query_for(&list, 0);
+                (query, grouped)
+            })
+        }) else {
+            return;
         };
         self.select_items_matching(query, grouped);
     }
@@ -209,11 +216,7 @@ impl Controller {
     }
 
     pub(super) fn deselect_all_items(self: &Rc<Self>) {
-        {
-            let mut list = self.list.borrow_mut();
-            list.select_all_seq += 1;
-            list.selected_keys.clear();
-        }
+        self.list.borrow_mut().clear_selected_items();
         self.sync_selection_ui();
         self.grid.borrow().refresh_materialized_rows();
     }
@@ -232,7 +235,7 @@ impl Controller {
             let Some(library) = list.active_library(&current) else {
                 return;
             };
-            (library, to_batch_targets(&list))
+            (library, to_batch_selection(&list))
         };
         if targets.is_empty() {
             return;
@@ -257,7 +260,7 @@ impl Controller {
             }
             list.active_library(&current).map(|library| {
                 list.batch_busy = true;
-                (library, to_batch_targets(&list))
+                (library, to_batch_selection(&list))
             })
         }) else {
             return;

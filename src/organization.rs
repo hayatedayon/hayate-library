@@ -1,6 +1,6 @@
 //! 画面からの操作と、正本から SQLite に作る一覧用のキャッシュ。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -24,15 +24,24 @@ pub(crate) struct BookOrganization {
     pub memberships: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BatchTarget {
     Book(i64),
     Series(String),
-    /// 検索・絞り込み中のシリーズカード。現在の条件に一致する巻だけを展開対象にする
-    FilteredSeries {
-        series_key: String,
-        query: Box<crate::library::QueryParams>,
-    },
+}
+
+/// 複数選択の一括操作対象。絞り込み条件はシリーズごとではなく選択全体で 1 つだけ共有する
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchSelection {
+    pub books: Vec<i64>,
+    pub series: Vec<String>,
+    pub series_filter: Option<Box<crate::library::QueryParams>>,
+}
+
+impl BatchSelection {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.books.is_empty() && self.series.is_empty()
+    }
 }
 
 pub(crate) enum Edit {
@@ -44,7 +53,7 @@ pub(crate) enum Edit {
         series: bool,
     },
     BatchMembership {
-        targets: Vec<BatchTarget>,
+        targets: BatchSelection,
         collection: String,
         add: bool,
     },
@@ -283,23 +292,49 @@ fn paths(conn: &Connection, id: i64, series: bool) -> CommandResult<Vec<String>>
     Ok(paths)
 }
 
-/// 複数の本・シリーズの指定を、重複のない `epub_path` 一覧へ展開する
+/// 複数の本・シリーズの選択を、選択全体でまとめて重複のない `epub_path` 一覧へ展開する
 pub(crate) fn resolve_target_paths(
     conn: &Connection,
-    targets: &[BatchTarget],
+    selection: &BatchSelection,
 ) -> CommandResult<Vec<String>> {
     let mut out = Vec::new();
-    let mut series_stmt = conn
-        .prepare_cached("SELECT epub_path FROM books WHERE group_key = ?1 ORDER BY epub_path")
-        .map_err(internal)?;
-    for target in targets {
-        match target {
-            BatchTarget::Book(id) => {
-                if let Some(path) = library::epub_path(conn, *id).map_err(internal)? {
-                    out.push(path);
-                }
+    if !selection.books.is_empty() {
+        let mut book_stmt = conn
+            .prepare_cached("SELECT epub_path FROM books WHERE id = ?1")
+            .map_err(internal)?;
+        for &id in &selection.books {
+            if let Some(path) = book_stmt
+                .query_row([id], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(internal)?
+            {
+                out.push(path);
             }
-            BatchTarget::Series(key) if !key.is_empty() => {
+        }
+    }
+
+    let series_keys: HashSet<&str> = selection
+        .series
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !key.is_empty())
+        .collect();
+    if !series_keys.is_empty() {
+        if let Some(query) = &selection.series_filter {
+            let mut params = query.as_ref().clone();
+            params.series_key = None;
+            let list_query = crate::library::ListQuery::new(params);
+            out.extend(
+                library::list_series_book_paths(conn, &list_query, &series_keys)
+                    .map_err(internal)?,
+            );
+        } else if series_keys.len() <= 64 {
+            let mut series_stmt = conn
+                .prepare_cached(
+                    "SELECT epub_path FROM books WHERE group_key = ?1 ORDER BY epub_path",
+                )
+                .map_err(internal)?;
+            for key in series_keys {
                 let rows = series_stmt
                     .query_map([key], |row| row.get::<_, String>(0))
                     .map_err(internal)?;
@@ -307,17 +342,24 @@ pub(crate) fn resolve_target_paths(
                     out.push(row.map_err(internal)?);
                 }
             }
-            BatchTarget::FilteredSeries { series_key, query } if !series_key.is_empty() => {
-                let mut params = query.as_ref().clone();
-                params.series_key = Some(series_key.clone());
-                let list_query = crate::library::ListQuery::new(params);
-                for path in library::list_book_paths(conn, &list_query).map_err(internal)? {
+        } else {
+            let mut stmt = conn
+                .prepare_cached("SELECT group_key, epub_path FROM books WHERE group_key <> ''")
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(internal)?;
+            for row in rows {
+                let (group_key, path) = row.map_err(internal)?;
+                if series_keys.contains(group_key.as_str()) {
                     out.push(path);
                 }
             }
-            BatchTarget::Series(_) | BatchTarget::FilteredSeries { .. } => {}
         }
     }
+
     out.sort();
     out.dedup();
     if out.is_empty() {
@@ -791,10 +833,11 @@ mod sync_tests {
             &env.state,
             &lib,
             Edit::BatchMembership {
-                targets: vec![
-                    BatchTarget::Series(series_key.clone()),
-                    BatchTarget::Book(solo),
-                ],
+                targets: BatchSelection {
+                    books: vec![solo],
+                    series: vec![series_key.clone()],
+                    series_filter: None,
+                },
                 collection: col_id.clone(),
                 add: true,
             },
@@ -816,7 +859,10 @@ mod sync_tests {
             &env.state,
             &lib,
             Edit::BatchMembership {
-                targets: vec![BatchTarget::Series(series_key)],
+                targets: BatchSelection {
+                    series: vec![series_key],
+                    ..Default::default()
+                },
                 collection: col_id,
                 add: false,
             },
@@ -831,5 +877,63 @@ mod sync_tests {
         )
         .unwrap();
         assert_eq!(unorganized.books.len(), 3);
+    }
+
+    #[test]
+    fn resolve_target_paths_resolves_multiple_filtered_series_with_shared_query() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha 1", Some(("Alpha", 1.0)));
+        add_book(&root, "Alpha 2", Some(("Alpha", 2.0)));
+        add_book(&root, "Beta 1", Some(("Beta", 1.0)));
+        add_book(&root, "Beta 2", Some(("Beta", 2.0)));
+        add_book(&root, "Gamma 2", Some(("Gamma", 2.0)));
+        env.add_and_scan(&root);
+
+        let alpha_2 = env.id("Alpha 2");
+        let beta_1 = env.id("Beta 1");
+        let gamma_2 = env.id("Gamma 2");
+        let lib = env.state.library();
+        let conn = lib.reader().unwrap();
+        let group_of = |title: &str| -> String {
+            conn.query_row(
+                "SELECT group_key FROM books WHERE title = ?1",
+                [title],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let alpha_key = group_of("Alpha 1");
+        let beta_key = group_of("Beta 1");
+
+        // 複数シリーズに対して 1 つの絞り込み条件 (重複候補 ID) を共有してまとめて解決する。
+        // 選択していない Gamma や、条件に含まれない Alpha 1 / Beta 2 は含まれない
+        let selection = BatchSelection {
+            books: Vec::new(),
+            series: vec![alpha_key.clone(), beta_key],
+            series_filter: Some(Box::new(crate::library::QueryParams {
+                book_ids: Some(vec![alpha_2, beta_1, gamma_2]),
+                ..Default::default()
+            })),
+        };
+        let paths = resolve_target_paths(&conn, &selection).unwrap();
+        let expected_a2 = library::epub_path(&conn, alpha_2).unwrap().unwrap();
+        let expected_b1 = library::epub_path(&conn, beta_1).unwrap().unwrap();
+        let mut expected = vec![expected_a2, expected_b1];
+        expected.sort();
+        assert_eq!(paths, expected);
+
+        // 絞り込みなしで大量のシリーズキーが渡された場合も 1 回の走査で正しく解決できる
+        let mut many_series: Vec<String> = (0..70).map(|i| format!("missing-series-{i}")).collect();
+        many_series.push(alpha_key);
+        let bulk = resolve_target_paths(
+            &conn,
+            &BatchSelection {
+                series: many_series,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bulk.len(), 2);
     }
 }

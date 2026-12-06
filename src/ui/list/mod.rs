@@ -82,7 +82,7 @@ impl Item {
 }
 
 /// 絞り込み
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Filters {
     /// すべて持つ本だけを出す (AND)
     tags: Vec<String>,
@@ -266,6 +266,67 @@ impl ListState {
         self.selection_mode && self.selected_keys.contains(&item.key())
     }
 
+    /// 選択中の項目だけを解除し、進行中の全件選択を無効化する (選択モード自体は保つ)
+    pub(super) fn clear_selected_items(&mut self) -> bool {
+        let had = !self.selected_keys.is_empty();
+        self.selected_keys.clear();
+        self.select_all_seq += 1;
+        had
+    }
+
+    /// 検索語を更新する。変化が無ければ None、変わったときは直前に選択項目があったかを返す
+    pub(super) fn set_query(&mut self, query: String) -> Option<bool> {
+        if self.query == query {
+            return None;
+        }
+        self.query = query;
+        Some(self.clear_selected_items())
+    }
+
+    /// 絞り込み条件を更新する。条件もシリーズ開閉も変わらなければ None、変わったときは
+    /// 直前に選択項目があったかを返す
+    pub(super) fn update_filters(&mut self, change: impl FnOnce(&mut Filters)) -> Option<bool> {
+        let prev = self.filters.clone();
+        let had_series = self.series.is_some();
+        change(&mut self.filters);
+        if !self.filters.duplicates {
+            self.drop_incomplete_duplicates();
+        }
+        // シリーズの中を見ているときは、絞り込みは一覧全体に掛ける
+        self.series = None;
+        if self.filters == prev && !had_series {
+            return None;
+        }
+        Some(self.clear_selected_items())
+    }
+
+    /// 重複候補の絞り込みを切り替え、選択中の項目を解除する
+    pub(super) fn toggle_duplicates(&mut self) -> (bool, bool, bool) {
+        self.filters.duplicates = !self.filters.duplicates;
+        self.series = None;
+        if !self.filters.duplicates {
+            self.drop_incomplete_duplicates();
+        }
+        let had_selection = self.clear_selected_items();
+        (
+            self.filters.duplicates,
+            self.duplicate_ids.is_some(),
+            had_selection,
+        )
+    }
+
+    pub(super) fn is_duplicates_pending(&self) -> bool {
+        self.filters.duplicates && self.duplicate_ids.is_none()
+    }
+
+    /// 表示中の一覧が現在のライブラリと検索・絞り込み条件に追いついており、
+    /// カードの選択を受け付けてよいか
+    pub(super) fn can_select_displayed_cards(&self, current: &Arc<crate::OpenLibrary>) -> bool {
+        self.active_library(current).is_some()
+            && self.loaded_seq == self.seq
+            && !self.is_duplicates_pending()
+    }
+
     /// 表示中の一覧のライブラリを更新する。別のライブラリへ切り替わった場合は
     /// 旧ライブラリの選択状態も同時に破棄し、画面の選択表示を直す必要があれば true を返す
     pub(super) fn set_displayed_library(&mut self, next: Arc<crate::OpenLibrary>) -> bool {
@@ -320,13 +381,16 @@ impl ListState {
                     ids: found.ids,
                     incomplete: found.unreadable > 0,
                 });
-                DuplicateLoadOutcome::Loaded {
-                    reload: self.filters.duplicates,
+                let reload = self.filters.duplicates;
+                if reload {
+                    self.clear_selected_items();
                 }
+                DuplicateLoadOutcome::Loaded { reload }
             }
             Err(error) => {
                 self.duplicate_ids = None;
                 self.filters.duplicates = false;
+                self.clear_selected_items();
                 DuplicateLoadOutcome::Failed { error }
             }
         }
@@ -795,5 +859,92 @@ mod tests {
         assert!(ListState::can_restore_parent(&parent, &lib_a));
         // ライブラリ B へ切り替わっている場合は親一覧を復元せず読み直す必要がある
         assert!(!ListState::can_restore_parent(&parent, &lib_b));
+    }
+
+    #[test]
+    fn search_and_filter_changes_clear_selection_and_share_single_series_filter() {
+        let mut list = test_list();
+        list.selection_mode = true;
+        list.query = "風の旅人 2".into();
+        list.filters.duplicates = true;
+        list.duplicate_ids = Some(DuplicateCache {
+            ids: vec![10, 20, 30],
+            incomplete: false,
+        });
+        list.selected_keys.insert(ItemKey::Series("s1".into()));
+        list.selected_keys.insert(ItemKey::Series("s2".into()));
+        list.selected_keys.insert(ItemKey::Book(99));
+
+        // 複数シリーズを選んでも絞り込み条件は 1 つだけ共有される
+        let batch = selection::to_batch_selection(&list);
+        assert_eq!(batch.books, vec![99]);
+        assert_eq!(batch.series.len(), 2);
+        let filter = batch.series_filter.expect("絞り込み条件が付く");
+        assert_eq!(filter.q.as_deref(), Some("風の旅人 2"));
+        assert_eq!(filter.book_ids, Some(vec![10, 20, 30]));
+        assert!(filter.series_key.is_none());
+
+        // 検索語を解除すると選択がクリアされ、進行中の全件選択も無効化される
+        let seq_before = list.select_all_seq;
+        assert_eq!(list.set_query(String::new()), Some(true));
+        assert!(list.selection_mode, "選択モード自体は維持する");
+        assert!(list.selected_keys.is_empty());
+        assert_eq!(list.select_all_seq, seq_before + 1);
+        assert_eq!(list.set_query(String::new()), None);
+
+        // 本だけを選んでいるときは重複候補 ID を含む series_filter を複製しない
+        list.selected_keys.insert(ItemKey::Book(99));
+        let books_only = selection::to_batch_selection(&list);
+        assert!(books_only.series_filter.is_none());
+
+        // 絞り込み変更・重複候補切替でも選択が解除される
+        let seq_before = list.select_all_seq;
+        assert_eq!(list.update_filters(|f| f.unorganized = true), Some(true));
+        assert!(list.selected_keys.is_empty());
+        assert_eq!(list.select_all_seq, seq_before + 1);
+        assert_eq!(list.update_filters(|f| f.unorganized = true), None);
+
+        list.selected_keys.insert(ItemKey::Series("s1".into()));
+        let seq_before = list.select_all_seq;
+        let (enabled, _, had) = list.toggle_duplicates();
+        assert!(!enabled);
+        assert!(had);
+        assert!(list.selected_keys.is_empty());
+        assert_eq!(list.select_all_seq, seq_before + 1);
+    }
+
+    #[test]
+    fn can_select_displayed_cards_rejects_pending_reload_and_duplicate_load() {
+        use crate::test_support::{add_book, Env};
+
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let lib = env.state.library();
+
+        let mut list = test_list();
+        list.library = Some(Arc::clone(&lib));
+        list.seq = 2;
+        list.loaded_seq = 2;
+        assert!(list.can_select_displayed_cards(&lib));
+
+        // 検索変更などで再読み込み中は古い一覧のカード選択を拒否する
+        list.seq = 3;
+        assert!(!list.can_select_displayed_cards(&lib));
+        list.loaded_seq = 3;
+        assert!(list.can_select_displayed_cards(&lib));
+
+        // 重複候補の取得完了前も選択を拒否する
+        list.filters.duplicates = true;
+        assert!(list.is_duplicates_pending());
+        assert!(!list.can_select_displayed_cards(&lib));
+
+        list.duplicate_ids = Some(DuplicateCache {
+            ids: vec![1],
+            incomplete: false,
+        });
+        assert!(!list.is_duplicates_pending());
+        assert!(list.can_select_displayed_cards(&lib));
     }
 }

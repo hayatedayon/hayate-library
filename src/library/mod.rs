@@ -305,23 +305,41 @@ pub(crate) fn list_item_keys(
         .collect()
 }
 
-/// 現在の検索・絞り込み条件に一致する本の `epub_path` 一覧をページ上限なしで返す
-pub(crate) fn list_book_paths(
+/// 現在の検索・絞り込み条件に一致し、指定したシリーズキー群に属する本の `epub_path` 一覧を
+/// 1 回の問い合わせでまとめて返す
+pub(crate) fn list_series_book_paths(
     conn: &Connection,
     query: &ListQuery,
+    series_keys: &HashSet<&str>,
 ) -> rusqlite::Result<Vec<String>> {
+    if series_keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let filter = query.filter();
     let Filter {
         count_from,
         where_clause,
         ..
     } = &filter;
-    let sql =
-        format!("SELECT books.epub_path FROM {count_from} {where_clause} ORDER BY books.epub_path");
+    let condition = if where_clause.is_empty() {
+        "WHERE books.group_key <> ''".to_string()
+    } else {
+        format!("{where_clause} AND books.group_key <> ''")
+    };
+    let sql = format!("SELECT books.group_key, books.epub_path FROM {count_from} {condition}");
     let params = filter.params();
-    conn.prepare(&sql)?
-        .query_map(params.as_slice(), |row| row.get(0))?
-        .collect()
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params.as_slice(), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (group_key, path) = row?;
+        if series_keys.contains(group_key.as_str()) {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// 絞り込みの候補 1 件

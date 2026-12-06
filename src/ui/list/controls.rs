@@ -57,13 +57,12 @@ impl Controller {
 
     /// 検索欄の文字を、本の一覧の検索語にする。変わっていなければ読み込み直さない
     pub(in crate::ui) fn apply_book_query(self: &Rc<Self>, text: String) {
-        let query = text.trim().to_string();
-        {
-            let mut list = self.list.borrow_mut();
-            if list.query == query {
-                return;
-            }
-            list.query = query;
+        let Some(had_selection) = self.list.borrow_mut().set_query(text.trim().to_string()) else {
+            return;
+        };
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
         }
         self.scroll_to_top();
         self.reload();
@@ -182,15 +181,11 @@ impl Controller {
     }
 
     pub(super) fn toggle_duplicates_filter(self: &Rc<Self>) {
-        let (enable, cached) = {
-            let mut list = self.list.borrow_mut();
-            list.filters.duplicates = !list.filters.duplicates;
-            list.series = None;
-            if !list.filters.duplicates {
-                list.drop_incomplete_duplicates();
-            }
-            (list.filters.duplicates, list.duplicate_ids.is_some())
-        };
+        let (enable, cached, had_selection) = self.list.borrow_mut().toggle_duplicates();
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
+        }
         self.render_filters();
         self.scroll_to_top();
         if !enable || cached {
@@ -221,11 +216,13 @@ impl Controller {
                     DuplicateLoadOutcome::Ignored => {}
                     DuplicateLoadOutcome::Loaded { reload } => {
                         if reload {
+                            c.sync_selection_ui();
                             c.reload();
                         }
                     }
                     DuplicateLoadOutcome::Failed { error } => {
                         eprintln!("hayate-library: 重複候補を探せません: {error}");
+                        c.sync_selection_ui();
                         c.render_filters();
                         c.show_open_status(error_status(&error), Some(NOTICE_LINGER));
                         c.reload();
@@ -365,18 +362,17 @@ impl Controller {
             .map(|facet| facet.name.clone())
     }
 
-    /// 条件が変わったら、パネルの見た目を直して一覧を読み直す
+    /// 条件が変わったら、選択を解除してパネルの見た目を直し、一覧を読み直す
     pub(super) fn change_filters(self: &Rc<Self>, change: impl FnOnce(&mut Filters)) {
-        {
-            let mut list = self.list.borrow_mut();
-            change(&mut list.filters);
-            if !list.filters.duplicates {
-                list.drop_incomplete_duplicates();
-            }
-            // シリーズの中を見ているときは、絞り込みは一覧全体に掛ける
-            list.series = None;
-        }
+        let changed = self.list.borrow_mut().update_filters(change);
         self.render_filters();
+        let Some(had_selection) = changed else {
+            return;
+        };
+        if had_selection {
+            self.sync_selection_ui();
+            self.grid.borrow().refresh_materialized_rows();
+        }
         self.scroll_to_top();
         self.reload();
     }

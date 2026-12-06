@@ -240,13 +240,13 @@ pub(crate) fn set_reading_mark(
 pub(crate) fn set_reading_marks(
     state: &AppState,
     library: &crate::OpenLibrary,
-    targets: &[crate::organization::BatchTarget],
+    selection: &crate::organization::BatchSelection,
     status: Option<reading_marks::Status>,
 ) -> CommandResult<usize> {
     let count = {
         let updates: Vec<(String, Option<reading_marks::Status>, String, String)> = {
             let conn = library.reader()?;
-            let paths = crate::organization::resolve_target_paths(&conn, targets)?;
+            let paths = crate::organization::resolve_target_paths(&conn, selection)?;
             let now = reading_marks::now_iso();
             let mut list = Vec::with_capacity(paths.len());
             for epub in paths {
@@ -579,20 +579,21 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let targets = vec![
-            crate::organization::BatchTarget::Series(series_key),
-            crate::organization::BatchTarget::Book(standalone),
-        ];
+        let selection = crate::organization::BatchSelection {
+            books: vec![standalone],
+            series: vec![series_key],
+            series_filter: None,
+        };
 
         let library = env.state.library();
         let updated =
-            set_reading_marks(&env.state, &library, &targets, Some(Mark::Finished)).unwrap();
+            set_reading_marks(&env.state, &library, &selection, Some(Mark::Finished)).unwrap();
         assert_eq!(updated, 3);
         assert!(env.reading("Vol 1").is_some_and(|r| r.finished));
         assert!(env.reading("Vol 2").is_some_and(|r| r.finished));
         assert!(env.reading("Standalone").is_some_and(|r| r.finished));
 
-        set_reading_marks(&env.state, &library, &targets, None).unwrap();
+        set_reading_marks(&env.state, &library, &selection, None).unwrap();
         assert!(env.reading("Vol 1").is_none());
         assert!(env.reading("Vol 2").is_none());
         assert!(env.reading("Standalone").is_none());
@@ -618,7 +619,10 @@ mod tests {
         let updated = set_reading_marks(
             &env.state,
             &library_a,
-            &[crate::organization::BatchTarget::Book(id_in_a)],
+            &crate::organization::BatchSelection {
+                books: vec![id_in_a],
+                ..Default::default()
+            },
             Some(Mark::Finished),
         )
         .unwrap();
@@ -656,16 +660,17 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let target = crate::organization::BatchTarget::FilteredSeries {
-            series_key,
-            query: Box::new(library::QueryParams {
+        let selection = crate::organization::BatchSelection {
+            series: vec![series_key],
+            series_filter: Some(Box::new(library::QueryParams {
                 q: Some("Wind 2".into()),
                 ..Default::default()
-            }),
+            })),
+            ..Default::default()
         };
 
         let updated =
-            set_reading_marks(&env.state, &library, &[target], Some(Mark::Finished)).unwrap();
+            set_reading_marks(&env.state, &library, &selection, Some(Mark::Finished)).unwrap();
         assert_eq!(updated, 1);
         assert!(env.reading("Wind 1").is_none());
         assert!(env.reading("Wind 2").is_some_and(|r| r.finished));
