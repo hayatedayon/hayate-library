@@ -1,0 +1,52 @@
+name: rc を試した報告 / Release candidate feedback
+description: プレリリースを試した結果の報告 / Report what happened when testing a release candidate
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        日本語・英語のどちらでも構いません。 / Japanese or English is fine.
+
+  - type: input
+    id: version
+    attributes:
+      label: 試した版 / Version tested
+      placeholder: "0.2.0-rc.1"
+    validations:
+      required: true
+
+  - type: input
+    id: os-cpu
+    attributes:
+      label: OS と CPU / OS and CPU
+      placeholder: Windows 11 (x64), macOS (Apple Silicon), Ubuntu 26.04 (x86_64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 何を試しましたか / What did you try
+      description: 使った配布ファイルと、試した手順を書いてください。 / Name the download you used and describe the steps you tried.
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 何が起きましたか / What happened
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動作 / Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs-screenshots
+    attributes:
+      label: ログ・スクリーンショット（任意） / Logs and screenshots (optional)
+      description: 公開してよいログやスクリーンショットがあれば添付してください。 / Attach any logs or screenshots you can share publicly.
