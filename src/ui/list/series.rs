@@ -46,17 +46,11 @@ impl Controller {
             false,
             Some(Box::new(move |c: &Rc<Controller>| {
                 {
-                    let mut list = c.list.borrow_mut();
-                    let items = std::mem::take(&mut list.replaced);
-                    let total = list.replaced_total;
-                    list.parent = Some(ParentView {
-                        items,
-                        total,
-                        content_y,
-                        selected: index,
-                    });
+                    c.list.borrow_mut().save_parent(content_y, index);
                 }
                 c.scroll_to_top();
+                c.sync_visible_rows();
+                c.update_covers();
             })),
         );
     }
@@ -69,9 +63,10 @@ impl Controller {
             }
             list.series = None;
             let parent = list.parent.take();
-            // 「最近読んだ」順のときは、シリーズを開いている間に読んだ本で並びが変わっている
-            // ことがある。取っておいた一覧をそのまま戻すと古い並びのままなので、読み込み直す
-            let reload = parent.is_none() || list.sort.0 == "last_read_at";
+            // 「最近読んだ」順や読書状態の絞り込みでは、シリーズを開いている間に読んだ本で
+            // 並びや絞り込み結果が変わっていることがある。取っておいた一覧を戻さず読み直す
+            let reload =
+                parent.is_none() || list.sort.0 == "last_read_at" || list.filters.status != 0;
             (parent, reload)
         };
         self.update_series_continue();
@@ -81,28 +76,24 @@ impl Controller {
             return;
         }
         let Some(parent) = parent else { return };
+        let (content_y, selected) = (parent.content_y, parent.selected);
         {
-            let mut list = self.list.borrow_mut();
-            // 読み込み中のシリーズの結果が届いても表示しない
-            list.seq += 1;
-            list.loaded_seq = list.seq;
-            list.items = parent.items;
-            list.total = parent.total;
+            self.list.borrow_mut().restore_parent(parent);
         }
         self.reset_rows();
         let library = self.window.global::<Library>();
         library.set_empty(0);
         self.update_list_bar();
-        library.set_content_y(parent.content_y);
-        library.set_selected_index(parent.selected);
+        library.set_content_y(content_y);
+        library.set_selected_index(selected);
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
         self.maybe_load_more();
         // ListView は、覚えている位置 (シリーズの先頭) から 1 行より遠いスクロール位置を、
         // 並べ始める行の境目にそろえてしまう。並べた後にもう一度同じ位置を入れると、
         // そこからは近いので、そのままの位置に並ぶ
         let weak = Rc::downgrade(self);
-        let content_y = parent.content_y;
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             let Some(controller) = weak.upgrade() else {
                 return;

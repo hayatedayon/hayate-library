@@ -48,6 +48,9 @@ impl Wanted {
     }
 }
 
+/// 読めなかった表紙の記録の上限。壊れた表紙が多い大規模ライブラリでもメモリが際限なく増えないようにする
+const MAX_FAILED_COVERS: usize = 4096;
+
 #[derive(Default)]
 pub struct CoverImages {
     /// 今の枠の大きさ
@@ -101,6 +104,16 @@ impl CoverImages {
     pub fn keep_only(&mut self, keep: HashSet<i64>, want: &[i64]) -> Vec<i64> {
         self.images.retain(|id, _| keep.contains(id));
         self.pending.retain(|id, _| keep.contains(id));
+        if self.images.capacity() > 256
+            && self.images.capacity() > self.images.len().saturating_mul(4)
+        {
+            self.images.shrink_to_fit();
+        }
+        if self.pending.capacity() > 256
+            && self.pending.capacity() > self.pending.len().saturating_mul(4)
+        {
+            self.pending.shrink_to_fit();
+        }
         let size = self.size;
         let missing: Vec<i64> = want
             .iter()
@@ -131,6 +144,9 @@ impl CoverImages {
             }
             Some(_) => false,
             None => {
+                if self.failed.len() >= MAX_FAILED_COVERS {
+                    self.failed.clear();
+                }
                 self.failed.insert(id);
                 false
             }
@@ -150,6 +166,21 @@ pub fn to_buffer(image: &image::RgbImage) -> Pixels {
         *to = Rgba8Pixel::new(r, g, b, 255);
     }
     pixels
+}
+
+/// 展開済みの表紙を、枠 (`width`×`height`) に合わせて直接 RGBA の `Pixels` に書き出す
+pub fn fit_pixels(source: &crate::covers::Source, width: u32, height: u32) -> Pixels {
+    let (width, height) = (width.max(1), height.max(1));
+    let mut pixels = Pixels::new(width, height);
+    crate::covers::fit_rgba_into(source, width, height, pixels.make_mut_bytes());
+    pixels
+}
+
+/// 表紙のバイト列を、枠 (`width`×`height`) に合わせて直接 RGBA の `Pixels` へ展開する
+pub fn decode_to_fit_pixels(bytes: &[u8], width: u32, height: u32) -> Option<Pixels> {
+    let (decode_width, decode_height) = crate::covers::decode_size_for_fit(width, height);
+    let source = crate::covers::decode_for(bytes, decode_width, decode_height)?;
+    Some(fit_pixels(&source, width, height))
 }
 
 #[cfg(test)]

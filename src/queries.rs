@@ -32,25 +32,97 @@ pub(crate) fn list_filters(state: &AppState) -> CommandResult<library::Facets> {
     library::list_filters(&*state.library().reader()?).map_err(internal)
 }
 
+/// 詳細の画面に並べる情報を 1 度の読み込みでまとめて返す。
+/// `epub_path`・指紋・`reading-marks.json`・同期の設定を 1 回ずつしか読まない
+pub(crate) struct BookDetailView {
+    pub book: library::BookDetail,
+    pub reader_available: bool,
+    pub marks: Vec<annotations::Mark>,
+    pub reading: BookReading,
+}
+
+pub(crate) fn get_book_view(state: &AppState, id: i64) -> CommandResult<BookDetailView> {
+    let library = state.library();
+    let (mut book, epub, fingerprint) = {
+        let conn = library.reader()?;
+        let mut book = library::get_book(&conn, id)
+            .map_err(internal)?
+            .ok_or(UserError::new("bookNotFound"))?;
+        let epub = library::epub_path(&conn, id).map_err(internal)?;
+        book.organization =
+            crate::organization::for_book_path(&conn, epub.as_deref()).map_err(internal)?;
+        book.next_volume = library::next_volume(&conn, id).map_err(internal)?;
+        let fingerprint = epub
+            .as_deref()
+            .and_then(|path| moved_books::fingerprint_of(&conn, library.path(), path));
+        (book, epub, fingerprint)
+    };
+    let reading_marks = reading_marks::load(&state.reading_marks_file);
+    let book_mark = epub.as_deref().and_then(|path| reading_marks.get(path));
+    book.reading_mark = book_mark.and_then(|mark| mark.status);
+    let sync = state.current_sync();
+
+    let marks = match epub.as_deref() {
+        Some(epub) => load_marks_for(state, sync.as_ref(), epub, fingerprint.as_deref()),
+        None => Vec::new(),
+    };
+    let reading = match epub.as_deref() {
+        Some(epub) => {
+            let key = fingerprint.clone().unwrap_or_else(|| manual_key(epub));
+            let mut manual = Vec::new();
+            if let Some(mark) = book_mark {
+                if mark.status == Some(reading_marks::Status::Finished) {
+                    if let Some(day) = reading_log::local_day_of(&mark.set_at, &chrono::Local) {
+                        manual.push(reading_log::Manual {
+                            fingerprint: key.clone(),
+                            title: book.summary.title.clone(),
+                            at: mark.set_at.clone(),
+                            day,
+                        });
+                    }
+                }
+            }
+            let merged = merged_reading_with_sync(state, sync.as_ref(), &manual, Some(&key));
+            merged
+                .get(&key)
+                .map(|totals| BookReading {
+                    seconds: totals.seconds,
+                    finishes: totals.finishes.clone(),
+                })
+                .unwrap_or_default()
+        }
+        None => BookReading::default(),
+    };
+    Ok(BookDetailView {
+        book,
+        reader_available: crate::reader_app_available(state),
+        marks,
+        reading,
+    })
+}
+
 pub(crate) fn get_book(state: &AppState, id: i64) -> CommandResult<library::BookDetail> {
     let library = state.library();
     let conn = library.reader()?;
     let mut book = library::get_book(&conn, id)
         .map_err(internal)?
         .ok_or(UserError::new("bookNotFound"))?;
-    if let Some(epub) = library::epub_path(&conn, id).map_err(internal)? {
+    let epub = library::epub_path(&conn, id).map_err(internal)?;
+    if let Some(epub) = &epub {
         // 表示のためだけに読む (ファイルは丸ごと置き換えて書くので、書きかけは読まない)
         book.reading_mark = reading_marks::load(&state.reading_marks_file)
-            .get(&epub)
+            .get(epub)
             .and_then(|mark| mark.status);
     }
-    book.organization = crate::organization::for_book(&conn, id).map_err(internal)?;
+    book.organization =
+        crate::organization::for_book_path(&conn, epub.as_deref()).map_err(internal)?;
     book.next_volume = library::next_volume(&conn, id).map_err(internal)?;
     Ok(book)
 }
 
 /// Hayate Reader でこの本に付けたしおり・メモ・マーカー。Reader の共有ファイルから、
 /// この本の分だけを、本の中の位置の順に読む。Reader を使っていなければ空
+#[cfg(test)]
 pub(crate) fn get_marks(state: &AppState, id: i64) -> CommandResult<Vec<annotations::Mark>> {
     let library = state.library();
     let (epub, fingerprint) = {
@@ -62,26 +134,35 @@ pub(crate) fn get_marks(state: &AppState, id: i64) -> CommandResult<Vec<annotati
         let fingerprint = moved_books::fingerprint_of(&conn, library.path(), &epub);
         (epub, fingerprint)
     };
+    let sync = state.current_sync();
+    Ok(load_marks_for(
+        state,
+        sync.as_ref(),
+        &epub,
+        fingerprint.as_deref(),
+    ))
+}
+
+fn load_marks_for(
+    state: &AppState,
+    sync: Option<&crate::sync::Sync>,
+    epub: &str,
+    fingerprint: Option<&str>,
+) -> Vec<annotations::Mark> {
     // Reader が記録するのは、渡されたパスとシンボリックリンクを解決したパス
-    let mut paths = vec![epub.clone()];
-    if let Ok(real) = std::fs::canonicalize(&epub) {
+    let mut paths = vec![epub.to_string()];
+    if let Ok(real) = std::fs::canonicalize(epub) {
         let real = real.to_string_lossy().into_owned();
         if real != epub {
             paths.push(real);
         }
     }
     // ほかの端末の Reader で付けたものも並べる
-    let sync = state.current_sync();
-    Ok(annotations::load_with(
-        &state.shared_dir,
-        &paths,
-        fingerprint.as_deref(),
-        |merger| {
-            if let (Some(sync), Some(fingerprint)) = (&sync, fingerprint.as_deref()) {
-                sync.for_each_reader_marks(fingerprint, |marks| merger.add(marks));
-            }
-        },
-    ))
+    annotations::load_with(&state.shared_dir, &paths, fingerprint, |merger| {
+        if let (Some(sync), Some(fingerprint)) = (sync, fingerprint) {
+            sync.for_each_reader_marks(fingerprint, |marks| merger.add(marks));
+        }
+    })
 }
 
 /// 本 1 冊の、読んだ時間の合計と、読み終えた日 (日付の古い順)
@@ -101,14 +182,27 @@ fn merged_reading(
     manual: &[reading_log::Manual],
     only: Option<&str>,
 ) -> std::collections::BTreeMap<String, reading_log::Totals> {
+    let sync = state.current_sync();
+    merged_reading_with_sync(state, sync.as_ref(), manual, only)
+}
+
+fn merged_reading_with_sync(
+    state: &AppState,
+    sync: Option<&crate::sync::Sync>,
+    manual: &[reading_log::Manual],
+    only: Option<&str>,
+) -> std::collections::BTreeMap<String, reading_log::Totals> {
     let limit = reading_marks::Limit::now();
     let mut merger = reading_log::Merger::new(only, &limit);
-    if let Some(sync) = state.current_sync() {
-        sync.for_each_reading_log(|_, log| merger.add(log));
+    if let Some(sync) = sync {
+        sync.for_each_reading_log_for(only, |_, log| merger.add(log));
     }
-    merger.add_local(reading_log::load(
-        &state.shared_dir.join(reading_log::FILE_NAME),
-    ));
+    let local_file = state.shared_dir.join(reading_log::FILE_NAME);
+    let local = match only {
+        Some(target) => reading_log::load_book(&local_file, target),
+        None => reading_log::load(&local_file),
+    };
+    merger.add_local(local);
     merger.finish(manual)
 }
 
@@ -120,6 +214,11 @@ fn manual_finishes(
     only_path: Option<&str>,
 ) -> Vec<reading_log::Manual> {
     use rusqlite::OptionalExtension;
+    let Ok(mut select) =
+        conn.prepare_cached("SELECT title, fingerprint FROM books WHERE epub_path = ?1")
+    else {
+        return Vec::new();
+    };
     reading_marks::load(&state.reading_marks_file)
         .into_iter()
         .filter(|(path, mark)| {
@@ -127,12 +226,8 @@ fn manual_finishes(
                 && only_path.is_none_or(|only| only == path)
         })
         .filter_map(|(path, mark)| {
-            let (title, stored): (String, Option<String>) = conn
-                .query_row(
-                    "SELECT title, fingerprint FROM books WHERE epub_path = ?1",
-                    [&path],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+            let (title, stored): (String, Option<String>) = select
+                .query_row([&path], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()
                 .ok()??;
             let day = reading_log::local_day_of(&mark.set_at, &chrono::Local)?;
@@ -157,6 +252,7 @@ fn manual_key(path: &str) -> String {
 
 /// 詳細に出す、この本を読んだ時間の合計と読み終えた日。Reader の記録 (この端末とほかの端末) と、
 /// 本棚で手で付けた『読了』から
+#[cfg(test)]
 pub(crate) fn get_book_reading(state: &AppState, id: i64) -> CommandResult<BookReading> {
     let library = state.library();
     let conn = library.reader()?;
@@ -466,6 +562,38 @@ mod tests {
         assert!(get_marks(&env.state, env.id("Alpha")).unwrap().is_empty());
         assert_eq!(
             get_marks(&env.state, 999_999).err().unwrap().code,
+            "bookNotFound"
+        );
+    }
+
+    #[test]
+    fn book_view_matches_individual_queries() {
+        use crate::reading_marks::Status;
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Saga 1", Some(("Saga", 1.0)));
+        add_book(&root, "Saga 2", Some(("Saga", 2.0)));
+        env.add_and_scan(&root);
+        write_reading_log(
+            &env,
+            "Saga 1",
+            &[("2026-01-02T03:04:05.678Z", "2026-01-02")],
+            &[("2026-01-01", 900)],
+        );
+        let id = env.id("Saga 1");
+        crate::set_reading_mark(&env.state, id, Some(Status::Finished)).unwrap();
+
+        let view = get_book_view(&env.state, id).unwrap();
+        let book = get_book(&env.state, id).unwrap();
+        let marks = get_marks(&env.state, id).unwrap();
+        let reading = get_book_reading(&env.state, id).unwrap();
+        assert_eq!(view.book.summary.id, book.summary.id);
+        assert_eq!(view.book.reading_mark, book.reading_mark);
+        assert_eq!(view.book.next_volume, book.next_volume);
+        assert_eq!(view.marks, marks);
+        assert_eq!(view.reading, reading);
+        assert_eq!(
+            get_book_view(&env.state, 999_999).err().unwrap().code,
             "bookNotFound"
         );
     }

@@ -270,11 +270,9 @@ impl<'a> Shelf<'a> {
 /// 1 冊の分だけを引く (詳細を開いたときなど)。本棚のパスをすべて読む [`Shelf`] は要らない
 pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<String> {
     let (id, stored): (i64, Option<String>) = conn
-        .query_row(
-            "SELECT id, fingerprint FROM books WHERE epub_path = ?1",
-            [path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT id, fingerprint FROM books WHERE epub_path = ?1")
+        .ok()?
+        .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
         .ok()??;
     stored.or_else(|| compute(conn, root, id, path))
@@ -284,10 +282,9 @@ pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<Stri
 fn compute(conn: &Connection, root: &Path, id: i64, path: &str) -> Option<String> {
     let real = files::resolve_library_file(root, Path::new(path))?;
     let value = fingerprint::of_file(&real)?;
-    let _ = conn.execute(
-        "UPDATE books SET fingerprint = ?1 WHERE id = ?2",
-        rusqlite::params![value, id],
-    );
+    if let Ok(mut stmt) = conn.prepare_cached("UPDATE books SET fingerprint = ?1 WHERE id = ?2") {
+        let _ = stmt.execute(rusqlite::params![value, id]);
+    }
     Some(value)
 }
 

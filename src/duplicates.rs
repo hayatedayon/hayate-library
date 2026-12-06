@@ -60,28 +60,46 @@ pub struct Duplicates {
 
 /// 本の題名・著者を比べるためのキー。全角英数字は半角に、大文字は小文字にし、空白を除く
 fn comparison_key(text: &str) -> String {
-    text.chars()
-        .filter_map(|ch| {
-            let ch = match ch {
-                '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
-                _ => ch,
-            };
-            (!ch.is_whitespace()).then(|| ch.to_lowercase().collect::<String>())
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let ch = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        if !ch.is_whitespace() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
 }
 
 /// 題名と著者のキーの 64 ビットの値 (FNV-1a)。全冊のキーの文字列を持たずに、同じものを探す
 fn key_hash(title: &str, authors: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
+    fn feed_bytes(hash: &mut u64, bytes: &[u8]) {
         for &byte in bytes {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
-    };
-    feed(comparison_key(title).as_bytes());
-    feed(&[0x1f]);
-    feed(comparison_key(authors).as_bytes());
+    }
+    fn feed_key(hash: &mut u64, text: &str) {
+        let mut buf = [0u8; 4];
+        for ch in text.chars() {
+            let ch = match ch {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+                _ => ch,
+            };
+            if !ch.is_whitespace() {
+                for lower in ch.to_lowercase() {
+                    feed_bytes(hash, lower.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    feed_key(&mut hash, title);
+    feed_bytes(&mut hash, &[0x1f]);
+    feed_key(&mut hash, authors);
     hash
 }
 
@@ -136,17 +154,18 @@ pub(crate) fn find_duplicates(state: &AppState) -> CommandResult<Duplicates> {
         let mut select = conn
             .prepare("SELECT id, title, authors FROM books WHERE authors <> '' AND title <> ''")
             .map_err(internal)?;
-        let rows = select
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(internal)?;
-        for (id, title, authors) in rows.flatten() {
-            hashed.push((key_hash(&title, &authors), id));
+        let mut rows = select.query([]).map_err(internal)?;
+        while let Some(row) = rows.next().map_err(internal)? {
+            let Ok(id) = row.get::<_, i64>(0) else {
+                continue;
+            };
+            let (Ok(title), Ok(authors)) = (
+                row.get_ref(1).and_then(|v| v.as_str().map_err(Into::into)),
+                row.get_ref(2).and_then(|v| v.as_str().map_err(Into::into)),
+            ) else {
+                continue;
+            };
+            hashed.push((key_hash(title, authors), id));
         }
     }
     hashed.sort_unstable();
@@ -198,17 +217,12 @@ pub(crate) fn find_duplicates(state: &AppState) -> CommandResult<Duplicates> {
             });
         }
     }
-    groups.sort_by(|a, b| {
+    groups.sort_by_cached_key(|group| {
         (
-            a.kind as u8,
-            comparison_key(&a.members[0].title),
-            &a.members[0].path,
+            group.kind as u8,
+            comparison_key(&group.members[0].title),
+            group.members[0].path.clone(),
         )
-            .cmp(&(
-                b.kind as u8,
-                comparison_key(&b.members[0].title),
-                &b.members[0].path,
-            ))
     });
     Ok(Duplicates { groups, unreadable })
 }

@@ -138,9 +138,8 @@ impl Controller {
                             .then(|| cover_store::grid_cover(&library, book.id))
                             .flatten()
                             .and_then(|cover| {
-                                crate::covers::decode_to_fit(&cover.bytes, size.0, size.1)
-                            })
-                            .map(|image| images::to_buffer(&image));
+                                images::decode_to_fit_pixels(&cover.bytes, size.0, size.1)
+                            });
                         Loaded {
                             id: book.id,
                             percent: reading_of(&book).1,

@@ -7,10 +7,10 @@
 //!
 //! - **時間**: 端末をまたいで、本ごと・日ごとに足す。端末は自分の分だけを書き、ほかの端末の分を
 //!   取り込んで書き直すことはしないので、同じ時間が二重に足されることはない
-//! - **読み終えた日**: 別々の端末が同じ読み通しを二重に数えないよう、日時の古い方から順に見て、
-//!   `WINDOW_MS` (24 時間) より近くに、別の出どころの残した日時があれば落とす。同じ端末どうしは、
-//!   近くても落とさない (短い話を読み直した)。日付 (`day`) は書かれたまま (その端末のローカルの日付)
-//!   で、日時から計算し直さない
+//! - **読み終えた日**: まず端末ごとの記録で同じ本・同じ日付 (`day`) の重複を最も古い 1 件へ
+//!   整理し (Reader の保存時と同じ順)、そのうえで端末をまたいで 1 冊 1 日 1 回まで・別々の端末で
+//!   `WINDOW_MS` (24 時間) より近い記録は古い方だけを残す。同じ端末で別の日なら 24 時間以内でも
+//!   残す。日付 (`day`) は書かれたまま (その端末のローカルの日付) で、日時から計算し直さない
 //! - **本棚で手で付けた『読了』**: 付けた日時 (`set_at`) の、この端末のローカルの日付を、読み終えた
 //!   日として足す。Reader の記録と 24 時間以内に重なれば、Reader の記録だけを数える (本棚で付けた
 //!   だけなので)。手で付けた状態は 1 冊に 1 つ (付け直すと日時が変わる) なので、1 冊につき 1 回まで
@@ -18,9 +18,11 @@
 //! Reader の記録は、そのまま読み込む。大きさに上限を設け、日付と日時の形、数の範囲を確かめ、
 //! 本を指していない鍵は捨てる。新しい版のファイルは使わない。
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::fingerprint;
@@ -172,6 +174,100 @@ pub fn load(file: &Path) -> LogFile {
         .unwrap_or_default()
 }
 
+/// 1 端末の記録から `only` (本の指紋) の 1 冊ぶんだけを読む。
+/// ほかの本の項目は `IgnoredAny` で読み飛ばし、図書館全体の `BookLog` をメモリに作らない
+pub fn load_book(file: &Path, only: &str) -> LogFile {
+    if !fingerprint::is_valid(only) {
+        return LogFile::default();
+    }
+    private_file::read_versioned_seed(
+        file,
+        MAX_FILE_BYTES,
+        READER_FORMAT_VERSION,
+        OnlyBookFileSeed { only },
+    )
+    .map(clean)
+    .unwrap_or_default()
+}
+
+struct OnlyBookFileSeed<'a> {
+    only: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OnlyBookFileSeed<'_> {
+    type Value = LogFile;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(OnlyBookFileVisitor { only: self.only })
+    }
+}
+
+struct OnlyBookFileVisitor<'a> {
+    only: &'a str,
+}
+
+impl<'de> Visitor<'de> for OnlyBookFileVisitor<'_> {
+    type Value = LogFile;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a reading log object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut version = 0u32;
+        let mut books = BTreeMap::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "version" => version = map.next_value()?,
+                "books" => {
+                    books = map.next_value_seed(OnlyBookMapSeed { only: self.only })?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(LogFile { version, books })
+    }
+}
+
+struct OnlyBookMapSeed<'a> {
+    only: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OnlyBookMapSeed<'_> {
+    type Value = BTreeMap<String, BookLog>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(OnlyBookMapVisitor { only: self.only })
+    }
+}
+
+struct OnlyBookMapVisitor<'a> {
+    only: &'a str,
+}
+
+impl<'de> Visitor<'de> for OnlyBookMapVisitor<'_> {
+    type Value = BTreeMap<String, BookLog>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a map of book reading logs")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = BTreeMap::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == self.only {
+                let book: BookLog = map.next_value()?;
+                found.insert(key.into_owned(), book);
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// ある日時を、ローカルの日付にする。読めなければ None。手で付けた『読了』の日付に使う
 pub fn local_day_of<Tz: chrono::TimeZone>(at: &str, zone: &Tz) -> Option<String> {
     use chrono::{DateTime, Datelike};
@@ -220,11 +316,23 @@ impl<'a> Merger<'a> {
         }
     }
 
-    /// この端末の記録を足す。読み終えた日時が先すぎるものは、外さず、日時を今に直して足す
+    /// この端末の記録を足す。まず元の日時で同日の最古 1 件へ整理し (Reader の保存時と同じ順)、
+    /// そのうえで読み終えた日時が先すぎるものは外さず今の日時に直して足す
     pub fn add_local(&mut self, mut log: LogFile) {
         for book in log.books.values_mut() {
-            for finish in &mut book.finishes {
+            let mut per_device: Vec<(i64, Finish)> = std::mem::take(&mut book.finishes)
+                .into_iter()
+                .filter(|finish| is_day(&finish.day))
+                .filter_map(|finish| parse_iso(&finish.at).map(|ms| (ms, finish)))
+                .collect();
+            per_device.sort_by(|(a_ms, a), (b_ms, b)| (a_ms, &a.at).cmp(&(b_ms, &b.at)));
+            let mut seen_days = HashSet::new();
+            for (_, mut finish) in per_device {
+                if !seen_days.insert(finish.day.clone()) {
+                    continue;
+                }
                 self.limit.clamp(&mut finish.at);
+                book.finishes.push(finish);
             }
         }
         self.add(log);
@@ -250,20 +358,28 @@ impl<'a> Merger<'a> {
                 entry.seconds += log.seconds;
                 entry.chars += log.chars;
             }
-            for finish in book.finishes {
-                if self.limit.is_future(&finish.at) {
+            let mut per_device: Vec<(i64, Finish)> = book
+                .finishes
+                .into_iter()
+                .filter(|finish| is_day(&finish.day) && !self.limit.is_future(&finish.at))
+                .filter_map(|finish| parse_iso(&finish.at).map(|ms| (ms, finish)))
+                .collect();
+            // 端末ごとの同日重複は Reader の整理と同じく最も古い 1 件だけを残してから
+            // 端末間の 24 時間ルールを当てる
+            per_device.sort_by(|(a_ms, a), (b_ms, b)| (a_ms, &a.at).cmp(&(b_ms, &b.at)));
+            let mut seen_days = HashSet::new();
+            for (ms, finish) in per_device {
+                if !seen_days.insert(finish.day.clone()) {
                     continue;
                 }
-                if let Some(ms) = parse_iso(&finish.at) {
-                    self.candidates
-                        .entry(fingerprint.clone())
-                        .or_default()
-                        .push(Candidate {
-                            ms,
-                            origin: Origin::Device(index),
-                            finish,
-                        });
-                }
+                self.candidates
+                    .entry(fingerprint.clone())
+                    .or_default()
+                    .push(Candidate {
+                        ms,
+                        origin: Origin::Device(index),
+                        finish,
+                    });
             }
         }
     }
@@ -307,10 +423,11 @@ impl<'a> Merger<'a> {
             });
             let mut kept: Vec<&Candidate> = Vec::new();
             for candidate in &list {
+                let same_day = kept.iter().any(|k| k.finish.day == candidate.finish.day);
                 let same_read = kept
                     .iter()
                     .any(|k| k.origin != candidate.origin && candidate.ms - k.ms < WINDOW_MS);
-                if !same_read {
+                if !same_day && !same_read {
                     kept.push(candidate);
                 }
             }
@@ -578,6 +695,44 @@ mod tests {
     }
 
     #[test]
+    fn load_book_reads_only_the_requested_book_and_respects_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        fs::write(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "books": {
+                    FP1: {
+                        "title": "猫",
+                        "finishes": [{ "at": "2026-02-01T00:00:00.000Z", "day": "2026-02-01" }],
+                        "days": { "2026-02-01": { "seconds": 120, "chars": 500 } }
+                    },
+                    FP2: {
+                        "title": "犬",
+                        "days": { "2026-02-02": { "seconds": 300, "chars": 900 } }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let one = load_book(&file, FP2);
+        assert_eq!(one.books.len(), 1);
+        assert_eq!(one.books[FP2].title, "犬");
+        assert_eq!(one.books[FP2].days["2026-02-02"].seconds, 300);
+        assert!(load_book(&file, "not a fingerprint").books.is_empty());
+        assert!(load_book(&file, "v1:9:0000000000000000").books.is_empty());
+
+        // 新しい版のファイルは 1 冊だけ読む経路でも使わない
+        fs::write(&file, r#"{"version":99,"books":"a new shape"}"#).unwrap();
+        assert!(load_book(&file, FP1).books.is_empty());
+        // 壊れたファイルも空
+        fs::write(&file, "{ broken").unwrap();
+        assert!(load_book(&file, FP1).books.is_empty());
+    }
+
+    #[test]
     fn time_from_two_devices_is_added_once_each() {
         let a = source(
             "a",
@@ -727,6 +882,56 @@ mod tests {
         assert_eq!(finished, vec![("2026-03-01", "猫"), ("2026-03-20", "猫")]);
         assert!(summary.finished_in(2024, 1).is_empty());
         assert_eq!(Summary::default().years(), vec![]);
+    }
+
+    #[test]
+    fn local_same_day_finishes_pick_the_earliest_original_time_before_clamping_future() {
+        // now = 2026-03-02T00:00:00Z (limit = 2026-03-03T00:00:00Z)
+        let limit = Limit::from_now_text("2026-03-02T00:00:00.000Z").unwrap();
+        // 端末 A: 3/1 12:00
+        let remote = source(
+            "a",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![finish("2026-03-01T12:00:00.000Z", "2026-03-01")],
+                ..BookLog::default()
+            },
+        );
+        // ローカル端末の旧版ログ: 3/2 に通常の 13:00 と時計が進んでいたときの未来日時 3/5 00:00 が混在
+        // Reader の保存時整理と同じく元の日時で 3/2 13:00 が選ばれるため、A (3/1 12:00) から 25 時間後となり
+        // 保存前後で変わらず 3/2 の読了が残る
+        let local_before_save = source(
+            "local",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![
+                    finish("2026-03-02T13:00:00.000Z", "2026-03-02"),
+                    finish("2026-03-05T00:00:00.000Z", "2026-03-02"),
+                ],
+                ..BookLog::default()
+            },
+        );
+        let local_after_save = source(
+            "local",
+            FP1,
+            BookLog {
+                title: "猫".into(),
+                finishes: vec![finish("2026-03-02T13:00:00.000Z", "2026-03-02")],
+                ..BookLog::default()
+            },
+        );
+        let before = merge_at(&[remote.clone(), local_before_save], &[], None, &limit);
+        let after = merge_at(&[remote, local_after_save], &[], None, &limit);
+        assert_eq!(before[FP1].finishes, after[FP1].finishes);
+        assert_eq!(
+            before[FP1].finishes,
+            vec![
+                finish("2026-03-01T12:00:00.000Z", "2026-03-01"),
+                finish("2026-03-02T13:00:00.000Z", "2026-03-02"),
+            ]
+        );
     }
 }
 

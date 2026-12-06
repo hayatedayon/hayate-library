@@ -182,7 +182,7 @@ fn read_text(archive: &mut Archive, index: usize, budget: &mut u64) -> Result<Te
     // 宣言された大きさは信じず、読み出した量で止める
     let mut entry = entry.take(MAX_TEXT_BYTES.min(*budget) + 1);
     let mut head: Vec<u8> = Vec::new();
-    let mut recent: Vec<u8> = Vec::new();
+    let mut recent: Vec<u8> = Vec::with_capacity(aozora::TAIL_KEEP_BYTES * 2);
     let mut total: u64 = 0;
     let mut chunk = vec![0u8; CHUNK_BYTES];
     loop {
@@ -206,14 +206,25 @@ fn read_text(archive: &mut Archive, index: usize, budget: &mut u64) -> Result<Te
             let take = (aozora::HEAD_KEEP_BYTES - head.len()).min(read);
             head.extend_from_slice(&fresh[..take]);
         }
-        recent.extend_from_slice(fresh);
-        if recent.len() > aozora::TAIL_KEEP_BYTES {
-            recent.drain(..recent.len() - aozora::TAIL_KEEP_BYTES);
+        // チャンクごとに 64 KiB を詰める memmove を避け、末尾分が 1 チャンクに収まるなら
+        // 後ろだけを上書きし、小さいチャンクは 2 倍に達したときだけ詰める
+        if fresh.len() >= aozora::TAIL_KEEP_BYTES {
+            recent.clear();
+            recent.extend_from_slice(&fresh[fresh.len() - aozora::TAIL_KEEP_BYTES..]);
+        } else {
+            if recent.len() + fresh.len() > aozora::TAIL_KEEP_BYTES * 2 {
+                let keep = aozora::TAIL_KEEP_BYTES - fresh.len();
+                let drop_len = recent.len() - keep;
+                recent.drain(..drop_len);
+            }
+            recent.extend_from_slice(fresh);
         }
     }
+    let keep = recent.len().min(aozora::TAIL_KEEP_BYTES);
+    let recent_tail = &recent[recent.len() - keep..];
     let tail = aozora::tail_start(total).map_or(&[][..], |start| {
-        let from = recent.len() - usize::try_from(total - start).unwrap_or(recent.len());
-        &recent[from..]
+        let from = recent_tail.len() - usize::try_from(total - start).unwrap_or(recent_tail.len());
+        &recent_tail[from..]
     });
     let tail = &tail[..tail.len().min(aozora::TAIL_KEEP_BYTES - 1)];
     *budget -= total;

@@ -7,9 +7,9 @@
 //! ここが返すのはキャッシュに入っている値だけ。パスを実際のファイルとして使う前の
 //! 確認は [`crate::files`] にある。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{types::Type, Connection, OptionalExtension, Row};
 
 use crate::db::{self, GROUP_COUNT};
 
@@ -118,22 +118,26 @@ const SUMMARY_COLUMNS: &str = "books.id, books.cover_path, books.title, books.au
 const AFTER_SUMMARY: usize = 14;
 
 fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<BookSummary> {
-    let cover_path: Option<String> = row.get(1)?;
-    let tags: String = row.get(7)?;
+    let has_cover = row.get_ref(1)?.data_type() != Type::Null;
+    let tags = row.get_ref(7)?.as_str()?;
+    let creators = row.get_ref(13)?.as_str()?;
     Ok(BookSummary {
         id: row.get(0)?,
-        has_cover: cover_path.is_some(),
+        has_cover,
         title: row.get(2)?,
         authors: row.get(3)?,
-        creators: crate::creators::from_column(&row.get::<_, String>(13)?),
+        creators: crate::creators::from_column(creators),
         publisher: row.get(4)?,
         series: row.get(5)?,
         series_index: row.get(6)?,
-        tags: tags
-            .split(", ")
-            .filter(|t| !t.is_empty())
-            .map(String::from)
-            .collect(),
+        tags: if tags.is_empty() {
+            Vec::new()
+        } else {
+            tags.split(", ")
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect()
+        },
         published_date: row.get(8)?,
         format: row.get(12)?,
         // 読んだことのない本は LEFT JOIN で NULL になる
@@ -200,14 +204,14 @@ fn count_first_page(
 pub fn list_series_groups(conn: &Connection, query: &ListQuery) -> rusqlite::Result<GroupList> {
     let filter = query.filter();
     let Filter {
-        from,
         count_from,
         where_clause,
         ..
     } = &filter;
 
     // 絞り込みが無ければ、スキャンのときにまとめておいた book_groups を索引の順に読む。
-    // 検索しているときは、一致した本だけをその場でまとめる
+    // 検索しているときは、一致した本だけをその場でまとめる。まとまりを作る段階では
+    // 読書位置での並べ替えを行わないので (外側の group_joins で結ぶ)、count_from を使う
     let (groups, count_sql) = if where_clause.is_empty() {
         (
             "book_groups".to_string(),
@@ -215,7 +219,7 @@ pub fn list_series_groups(conn: &Connection, query: &ListQuery) -> rusqlite::Res
         )
     } else {
         (
-            format!("({})", db::group_rows_sql(from, where_clause)),
+            format!("({})", db::group_rows_sql(count_from, where_clause)),
             format!("SELECT {GROUP_COUNT} FROM {count_from} {where_clause}"),
         )
     };
@@ -341,25 +345,38 @@ pub fn get_stats(conn: &Connection) -> rusqlite::Result<Stats> {
 /// 本ごとの読書の進み具合 (読んだことがなければ None)。キャッシュに無い本は含めない。
 /// 読書位置を取り込み直したとき、一覧に並べた本のカードを、一覧を読み込み直さずに直すため
 pub fn readings(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64, Option<Reading>)>> {
-    let mut select = conn.prepare(&format!(
-        "SELECT rs.progress, rs.finished FROM books {READING_JOIN} WHERE books.id = ?1"
-    ))?;
+    const CHUNK_SIZE: usize = 256;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut readings = Vec::with_capacity(ids.len());
-    for &id in ids {
-        let found = select
-            .query_row([id], |row| {
-                Ok(row.get::<_, Option<f64>>(0)?.map(|progress| Reading {
-                    progress,
-                    finished: row
-                        .get::<_, Option<bool>>(1)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false),
-                }))
-            })
-            .optional()?;
-        if let Some(reading) = found {
-            readings.push((id, reading));
+    let mut found: HashMap<i64, Option<Reading>> =
+        HashMap::with_capacity(ids.len().min(CHUNK_SIZE));
+    for chunk in ids.chunks(CHUNK_SIZE) {
+        found.clear();
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT books.id, rs.progress, rs.finished FROM books {READING_JOIN} \
+             WHERE books.id IN ({placeholders})"
+        );
+        let mut select = conn.prepare_cached(&sql)?;
+        let mut rows = select.query(rusqlite::params_from_iter(chunk))?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let reading = row.get::<_, Option<f64>>(1)?.map(|progress| Reading {
+                progress,
+                finished: row
+                    .get::<_, Option<bool>>(2)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
+            });
+            found.insert(id, reading);
+        }
+        for &id in chunk {
+            if let Some(reading) = found.get(&id) {
+                readings.push((id, reading.clone()));
+            }
         }
     }
     Ok(readings)
@@ -992,5 +1009,111 @@ mod tests {
             book_file(&conn, id).unwrap(),
             Some(("/lib/0/b.epub".to_string(), "txt".to_string()))
         );
+    }
+
+    #[test]
+    fn non_last_read_sorts_use_covering_index_for_pagination() {
+        let (_dir, conn) = db_with_books(&[("巻 1", "A"), ("巻 2", "B"), ("巻 3", "C")]);
+        // 読書状態で絞り込まず最近読んだ順でもないときは、内側のページ分けで reading_state を結ばず、
+        // 並べ替えの索引だけを読んで (テーブル行を引かず) ID を取る
+        for (sort, order, index) in [
+            ("title", "asc", "idx_books_title"),
+            ("authors", "asc", "idx_books_authors"),
+            ("authors", "desc", "idx_books_authors_desc"),
+            ("scanned_at", "desc", "idx_books_scanned"),
+        ] {
+            let query = sorted(sort, order);
+            let filter = query.filter();
+            assert!(
+                !filter.from.contains("reading_state"),
+                "{sort} {order}: 読書位置を結ばないはず: {}",
+                filter.from
+            );
+            let inner = format!(
+                "SELECT books.id AS id FROM {} {} ORDER BY {} LIMIT :limit OFFSET :offset",
+                filter.from,
+                filter.where_clause,
+                query.book_order()
+            );
+            let mut params = filter.params();
+            params.push((":limit", &query.limit));
+            params.push((":offset", &query.offset));
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {inner}"))
+                .unwrap()
+                .query_map(params.as_slice(), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let joined = plan.join("\n");
+            assert!(
+                joined.contains(index),
+                "{sort} {order}: 索引 {index} を使うはず:\n{joined}"
+            );
+            assert!(
+                !joined.contains("reading_state") && !joined.contains("USE TEMP B-TREE"),
+                "{sort} {order}: reading_state も一時 B-TREE も使わないはず:\n{joined}"
+            );
+            // 生成列を含む索引では SQLite が EXPLAIN QUERY PLAN に COVERING と出さないことがあるため、
+            // バイトコードでテーブル行の参照 (SeekRowid) が無いことも確かめる
+            let ops: Vec<String> = conn
+                .prepare(&format!("EXPLAIN {inner}"))
+                .unwrap()
+                .query_map(params.as_slice(), |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                ops.iter().any(|op| op == "IdxRowid") && !ops.iter().any(|op| op == "SeekRowid"),
+                "{sort} {order}: 索引だけで済むはず: {ops:?}"
+            );
+        }
+        // 最近読んだ順でも、シリーズの中は巻数順なので reading_state は結ばない
+        let inside_series = ListQuery::new(QueryParams {
+            series_key: Some("s:1".into()),
+            sort: Some("last_read_at".into()),
+            order: Some("desc".into()),
+            ..QueryParams::default()
+        });
+        assert!(!inside_series.filter().from.contains("reading_state"));
+        assert!(sorted("last_read_at", "desc")
+            .filter()
+            .from
+            .contains("reading_state"));
+    }
+
+    #[test]
+    fn batched_readings_preserves_order_and_handles_multiple_chunks() {
+        let titles: Vec<(String, &str)> = (0..300).map(|i| (format!("Book {i}"), "A")).collect();
+        let pairs: Vec<(&str, &str)> = titles.iter().map(|(t, a)| (t.as_str(), *a)).collect();
+        let (_dir, conn) = db_with_books(&pairs);
+        set_reading(&conn, "/lib/0/b.epub", 0.25, false, "2026-01-01T00:00:00Z");
+        set_reading(&conn, "/lib/299/b.epub", 1.0, true, "2026-01-02T00:00:00Z");
+
+        // 逆順・欠け・重複が混ざっていても、渡した順のまま返し、無い ID は除く
+        let mut requested: Vec<i64> = (1..=300).rev().collect();
+        requested.insert(10, 999_999);
+        requested.insert(260, 1);
+        let got = readings(&conn, &requested).unwrap();
+        assert_eq!(got.len(), 301);
+        assert_eq!(got[0].0, 300);
+        assert_eq!(
+            got[0].1,
+            Some(Reading {
+                progress: 1.0,
+                finished: true,
+            })
+        );
+        assert_eq!(got[259].0, 1);
+        assert_eq!(
+            got[259].1,
+            Some(Reading {
+                progress: 0.25,
+                finished: false,
+            })
+        );
+        assert_eq!(got.last().unwrap().0, 1);
+        assert!(!got.iter().any(|(id, _)| *id == 999_999));
+        assert!(readings(&conn, &[]).unwrap().is_empty());
     }
 }

@@ -261,10 +261,10 @@ impl Merger {
         let mut highlights = record.highlights;
         highlights.retain(|mark| !limit.is_future(&mark.updated_at));
         latest(&mut self.merged.bookmarks, bookmarks, |mark| {
-            (mark.id.clone(), mark.updated_at.clone())
+            (mark.id.as_str(), mark.updated_at.as_str())
         });
         latest(&mut self.merged.highlights, highlights, |mark| {
-            (mark.id.clone(), mark.updated_at.clone())
+            (mark.id.as_str(), mark.updated_at.as_str())
         });
     }
 
@@ -291,30 +291,34 @@ impl Merger {
 
     /// 詳細に並べる 1 つの並び
     pub fn marks(self) -> Vec<Mark> {
-        marks(&self.finish())
+        marks(self.finish())
     }
 }
 
 /// `into` に `from` の印を足す。同じ id がすでにあれば、後から変えた方を残す
-fn latest<T>(into: &mut Vec<T>, from: Vec<T>, key: impl Fn(&T) -> (String, String)) {
+fn latest<T>(into: &mut Vec<T>, from: Vec<T>, key: impl Fn(&T) -> (&str, &str)) {
     let mut at: HashMap<String, usize> = into
         .iter()
         .enumerate()
-        .map(|(i, mark)| (key(mark).0, i))
+        .map(|(i, mark)| (key(mark).0.to_string(), i))
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::with_capacity(from.len());
     for mark in from {
         let (id, updated_at) = key(&mark);
-        if !seen.insert(id.clone()) {
+        if seen.contains(id) {
             continue;
         }
-        match at.get(&id) {
-            Some(&i) if updated_at > key(&into[i]).1 => into[i] = mark,
-            Some(_) => {}
-            None => {
-                at.insert(id, into.len());
-                into.push(mark);
+        let id_owned = id.to_string();
+        if let Some(&i) = at.get(id) {
+            let newer = updated_at > key(&into[i]).1;
+            seen.insert(id_owned);
+            if newer {
+                into[i] = mark;
             }
+        } else {
+            seen.insert(id_owned.clone());
+            at.insert(id_owned, into.len());
+            into.push(mark);
         }
     }
 }
@@ -474,32 +478,32 @@ fn by_fingerprint(books: &Path, fingerprint: &str) -> Option<BookAnnotations> {
 }
 
 /// しおりとマーカーを 1 つの並びにする。本の中の位置の順
-fn marks(book: &BookAnnotations) -> Vec<Mark> {
+fn marks(book: BookAnnotations) -> Vec<Mark> {
     let bookmarks = book
         .bookmarks
-        .iter()
+        .into_iter()
         .filter(|bookmark| !bookmark.id.is_empty())
         .take(MAX_BOOKMARKS)
-        .map(|bookmark| from_bookmark(bookmark.clone()));
+        .map(from_bookmark);
     let highlights = book
         .highlights
-        .iter()
+        .into_iter()
         .filter(|highlight| !highlight.id.is_empty())
         .take(MAX_HIGHLIGHTS)
         .map(|highlight| Mark {
             kind: MarkKind::Highlight,
-            id: clamp_chars(highlight.id.clone(), 64),
-            label: clamp_chars(highlight.label.clone(), MAX_TEXT_CHARS),
-            excerpt: clamp_chars(highlight.text.clone(), MAX_TEXT_CHARS),
-            note: clamp_chars(highlight.note.clone(), MAX_TEXT_CHARS),
+            id: clamp_chars(highlight.id, 64),
+            label: clamp_chars(highlight.label, MAX_TEXT_CHARS),
+            excerpt: clamp_chars(highlight.text, MAX_TEXT_CHARS),
+            note: clamp_chars(highlight.note, MAX_TEXT_CHARS),
             color: if HIGHLIGHT_COLORS.contains(&highlight.color.as_str()) {
-                highlight.color.clone()
+                highlight.color
             } else {
                 HIGHLIGHT_COLORS[0].to_string()
             },
             page: highlight.page,
             progress: clamp_fraction(highlight.progress),
-            created_at: clamp_chars(highlight.created_at.clone(), 64),
+            created_at: clamp_chars(highlight.created_at, 64),
         });
     let mut all: Vec<Mark> = bookmarks.chain(highlights).collect();
     // 同じ位置なら、しおりを先に
@@ -981,7 +985,7 @@ mod shared_vectors_tests {
         let written: Vec<Value> = (0..count)
             .map(|i| json!({ "id": format!("b{i}"), "note": note, "color": color }))
             .collect();
-        marks(&serde_json::from_value(json!({ kind: written })).unwrap())
+        marks(serde_json::from_value(json!({ kind: written })).unwrap())
     }
 
     #[test]

@@ -15,10 +15,12 @@
 //!   フォルダとファイルは本人だけが読み書きできるようにする
 
 use std::fs;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::Serialize;
 
 /// ファイルを読めなかった理由
@@ -110,11 +112,465 @@ pub fn read_versioned_checked<T: DeserializeOwned>(
     read_checked(file, max_bytes, Some(known))
 }
 
-fn read_checked<T: DeserializeOwned>(
+/// 1 パスで `version` を確認しながらデシリアライズするときに見つけた最上位 `version` の状態
+#[derive(Clone, Copy)]
+enum SeenVersion {
+    None,
+    Valid(u64),
+    Invalid,
+}
+
+impl SeenVersion {
+    fn record_u64(&mut self, value: u64) {
+        *self = match *self {
+            Self::None => Self::Valid(value),
+            // 同じオブジェクトに `version` が複数あれば、VersionProbe と同じく新しい版とはみなさない
+            Self::Valid(_) | Self::Invalid => Self::Invalid,
+        };
+    }
+
+    fn record_other(&mut self) {
+        *self = Self::Invalid;
+    }
+}
+
+/// 最上位の JSON オブジェクトから `version` 欄の数値だけを覗き見る Deserializer ラッパ。
+/// 正常なファイルでは 1 パスでデシリアライズと版の確認を同時に済ませる
+struct VersionCheckingDeserializer<'a, D> {
+    inner: D,
+    seen: &'a mut SeenVersion,
+}
+
+impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for VersionCheckingDeserializer<'a, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(TopLevelVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_map(TopLevelVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            TopLevelVisitor {
+                inner: visitor,
+                seen: self.seen,
+            },
+        )
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct enum identifier ignored_any
+    }
+}
+
+struct TopLevelVisitor<'a, V> {
+    inner: V,
+    seen: &'a mut SeenVersion,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for TopLevelVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.inner.visit_bool(v)
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.inner.visit_i64(v)
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.inner.visit_u64(v)
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.inner.visit_f64(v)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.inner.visit_str(v)
+    }
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_str(v)
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.inner.visit_string(v)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_unit()
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_none()
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.inner.visit_some(deserializer)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_map(VersionCheckingMapAccess {
+            inner: map,
+            seen: self.seen,
+            key_is_version: false,
+        })
+    }
+}
+
+struct VersionCheckingMapAccess<'a, A> {
+    inner: A,
+    seen: &'a mut SeenVersion,
+    key_is_version: bool,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for VersionCheckingMapAccess<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.key_is_version = false;
+        self.inner.next_key_seed(KeySpySeed {
+            inner: seed,
+            is_version: &mut self.key_is_version,
+        })
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        if self.key_is_version {
+            self.key_is_version = false;
+            self.inner.next_value_seed(VersionSpySeed {
+                inner: seed,
+                seen: self.seen,
+            })
+        } else {
+            // `version` 以外の欄はラップせずそのまま渡す (入れ子の `version` には触れない)
+            self.inner.next_value_seed(seed)
+        }
+    }
+}
+
+struct KeySpySeed<'a, S> {
+    inner: S,
+    is_version: &'a mut bool,
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySpySeed<'_, S> {
+    type Value = S::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.inner.deserialize(KeySpyDeserializer {
+            inner: deserializer,
+            is_version: self.is_version,
+        })
+    }
+}
+
+struct KeySpyDeserializer<'a, D> {
+    inner: D,
+    is_version: &'a mut bool,
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for KeySpyDeserializer<'_, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(KeySpyVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_identifier(KeySpyVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_str(KeySpyVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_string(KeySpyVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum ignored_any
+    }
+}
+
+struct KeySpyVisitor<'a, V> {
+    inner: V,
+    is_version: &'a mut bool,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for KeySpyVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_byte_buf(v)
+    }
+}
+
+struct VersionSpySeed<'a, S> {
+    inner: S,
+    seen: &'a mut SeenVersion,
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for VersionSpySeed<'_, S> {
+    type Value = S::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.inner.deserialize(VersionSpyDeserializer {
+            inner: deserializer,
+            seen: self.seen,
+        })
+    }
+}
+
+struct VersionSpyDeserializer<'a, D> {
+    inner: D,
+    seen: &'a mut SeenVersion,
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for VersionSpyDeserializer<'_, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(VersionSpyVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        // `version` 欄を持たない型が `IgnoredAny` で読み飛ばす場合も、数値を確かめるため `deserialize_any` を通す
+        self.inner.deserialize_any(VersionSpyVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_option(VersionSpyVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u32(VersionSpyVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u64(VersionSpyVisitor {
+            inner: visitor,
+            seen: self.seen,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier
+    }
+}
+
+struct VersionSpyVisitor<'a, V> {
+    inner: V,
+    seen: &'a mut SeenVersion,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for VersionSpyVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_u8<E: de::Error>(self, v: u8) -> Result<Self::Value, E> {
+        self.seen.record_u64(u64::from(v));
+        self.inner.visit_u8(v)
+    }
+    fn visit_u16<E: de::Error>(self, v: u16) -> Result<Self::Value, E> {
+        self.seen.record_u64(u64::from(v));
+        self.inner.visit_u16(v)
+    }
+    fn visit_u32<E: de::Error>(self, v: u32) -> Result<Self::Value, E> {
+        self.seen.record_u64(u64::from(v));
+        self.inner.visit_u32(v)
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.seen.record_u64(v);
+        self.inner.visit_u64(v)
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_i64(v)
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_f64(v)
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_bool(v)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_str(v)
+    }
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_borrowed_str(v)
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_string(v)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_unit()
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.seen.record_other();
+        self.inner.visit_none()
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.inner.visit_some(VersionSpyDeserializer {
+            inner: deserializer,
+            seen: self.seen,
+        })
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.seen.record_other();
+        self.inner.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.seen.record_other();
+        self.inner.visit_map(map)
+    }
+}
+
+/// 読み取りバイト数を上限までに制限するラッパ。ファイル全体をメモリに載せずに上限を守る
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.exceeded {
+            return Err(io::Error::other("file size exceeded limit while reading"));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            // 上限ぴったりで EOF なら正常。1 バイトでも残っていれば上限超過
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? > 0 {
+                self.exceeded = true;
+                return Err(io::Error::other("file size exceeded limit while reading"));
+            }
+            return Ok(0);
+        }
+        let max = (buf.len() as u64).min(self.remaining) as usize;
+        let read = self.inner.read(&mut buf[..max])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+/// ファイルを上限までストリームで読み、シード `seed` で 1 パスでデシリアライズする。
+/// ファイル全体のバイト列をメモリに載せないため、大きな記録ファイルでもピークメモリを抑えられる。
+/// `known` が指定されているときは、最上位の `version` が `known` より新しければ `ReadError::Newer`。
+/// 正常なファイルでは JSON を 1 度しか解析せず、型が合わずに失敗したときだけ `newer_version_in` に回す
+fn read_checked_with_seed<T, S>(
     file: &Path,
     max_bytes: u64,
     known: Option<u32>,
-) -> Result<Option<T>, ReadError> {
+    seed: S,
+) -> Result<Option<T>, ReadError>
+where
+    S: for<'de> DeserializeSeed<'de, Value = T>,
+{
     let meta = match fs::symlink_metadata(file) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -126,13 +582,86 @@ fn read_checked<T: DeserializeOwned>(
     if meta.len() > max_bytes {
         return Err(ReadError::Unusable(format!("{} bytes", meta.len())));
     }
-    let data = fs::read(file).map_err(ReadError::Io)?;
-    if let Some(found) = known.and_then(|known| newer_version(&data, known)) {
-        return Err(ReadError::Newer(found));
+    let mut handle = fs::File::open(file).map_err(ReadError::Io)?;
+    let opened_meta = handle.metadata().map_err(ReadError::Io)?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ReadError::Unusable("not a regular file".into()));
     }
-    serde_json::from_slice(&data)
-        .map(Some)
-        .map_err(|err| ReadError::Unusable(err.to_string()))
+    if opened_meta.len() > max_bytes {
+        return Err(ReadError::Unusable(format!("{} bytes", opened_meta.len())));
+    }
+
+    const READ_BUF_BYTES: usize = 64 * 1024;
+    let Some(known) = known else {
+        let mut reader =
+            BufReader::with_capacity(READ_BUF_BYTES, LimitedReader::new(&handle, max_bytes));
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        return match seed
+            .deserialize(&mut de)
+            .and_then(|value| de.end().map(|()| Some(value)))
+        {
+            Ok(value) => Ok(value),
+            Err(_) if reader.get_ref().exceeded => {
+                Err(ReadError::Unusable(format!("over {max_bytes} bytes")))
+            }
+            Err(err) if err.is_io() => Err(ReadError::Io(err.into())),
+            Err(err) => Err(ReadError::Unusable(err.to_string())),
+        };
+    };
+
+    let mut seen = SeenVersion::None;
+    let mut reader =
+        BufReader::with_capacity(READ_BUF_BYTES, LimitedReader::new(&handle, max_bytes));
+    let mut de = serde_json::Deserializer::from_reader(&mut reader);
+    let result = seed
+        .deserialize(VersionCheckingDeserializer {
+            inner: &mut de,
+            seen: &mut seen,
+        })
+        .and_then(|value| de.end().map(|()| value));
+    let exceeded = reader.get_ref().exceeded;
+    drop(reader);
+    match result {
+        Ok(value) => match seen {
+            SeenVersion::Valid(found) if found > u64::from(known) => Err(ReadError::Newer(found)),
+            _ => Ok(Some(value)),
+        },
+        Err(_) if exceeded => Err(ReadError::Unusable(format!("over {max_bytes} bytes"))),
+        Err(err) if err.is_io() => Err(ReadError::Io(err.into())),
+        Err(err) => {
+            // 未知の形や型違いの欄が `version` より前にあった場合でも、正しい JSON で新しい版なら
+            // `ReadError::Newer` として扱い、壊れたファイルと取り違えない
+            if handle.seek(SeekFrom::Start(0)).is_ok() {
+                let probe_reader = BufReader::with_capacity(
+                    READ_BUF_BYTES,
+                    LimitedReader::new(&handle, max_bytes),
+                );
+                if let Ok(Some(found)) = newer_version_in(probe_reader, known) {
+                    return Err(ReadError::Newer(found));
+                }
+            }
+            Err(ReadError::Unusable(err.to_string()))
+        }
+    }
+}
+
+fn read_checked<T: DeserializeOwned>(
+    file: &Path,
+    max_bytes: u64,
+    known: Option<u32>,
+) -> Result<Option<T>, ReadError> {
+    read_checked_with_seed(file, max_bytes, known, std::marker::PhantomData::<T>)
+}
+
+/// [`read_versioned`] の、カスタムの `DeserializeSeed` で必要な項目だけを読む版
+pub fn read_versioned_seed<T, S>(file: &Path, max_bytes: u64, known: u32, seed: S) -> Option<T>
+where
+    S: for<'de> DeserializeSeed<'de, Value = T>,
+{
+    show(
+        read_checked_with_seed(file, max_bytes, Some(known), seed),
+        file,
+    )
 }
 
 /// 表示のために読む。無い・通常のファイルでない・大きすぎる・解析できない・読めない
@@ -227,18 +756,14 @@ pub fn write_json_within<T: Serialize>(
     value: &T,
     max_bytes: u64,
 ) -> std::io::Result<()> {
-    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    if data.len() as u64 > max_bytes {
-        return Err(std::io::Error::other(format!(
-            "{} would be {} bytes, over its limit of {max_bytes}",
-            file.display(),
-            data.len()
-        )));
-    }
     if let Some(dir) = file.parent() {
         ensure_private_dir(dir)?;
     }
-    write_private_file_atomically(file, &data)
+    // 大きな記録を丸ごと Vec<u8> に載せず、一時ファイルへ直接ストリーミング書き出しする
+    replace_private_file(file, |temporary| {
+        write_json_to(temporary, value, max_bytes)?;
+        Ok(true)
+    })
 }
 
 /// 他の利用者に読まれないよう、本人だけが使えるディレクトリにする
@@ -565,5 +1090,64 @@ mod shared_vectors_tests {
             assert!(!file.exists(), "case {n}");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), n + 1, "case {n}");
         }
+    }
+
+    #[test]
+    fn single_pass_version_check_matches_newer_version_for_all_edge_cases() {
+        #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+        #[serde(default)]
+        struct WithVersion {
+            version: u32,
+            value: u32,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("edge.json");
+
+        // 新しい版でも型にそのまま収まるファイル (version 欄を持たない型・持つ型の両方)
+        fs::write(&file, br#"{"version": 9, "value": 3}"#).unwrap();
+        assert!(matches!(
+            read_versioned_checked::<Sample>(&file, 1024, 1),
+            Err(ReadError::Newer(9))
+        ));
+        assert!(matches!(
+            read_versioned_checked::<WithVersion>(&file, 1024, 1),
+            Err(ReadError::Newer(9))
+        ));
+
+        // 未知・型違いの欄が version より前にあっても Newer になる
+        fs::write(&file, br#"{"value": "bad", "version": 9}"#).unwrap();
+        assert!(matches!(
+            read_versioned_checked::<Sample>(&file, 1024, 1),
+            Err(ReadError::Newer(9))
+        ));
+
+        // 32 ビットを超える version でも Newer になる
+        fs::write(&file, br#"{"version": 4294967296, "value": 3}"#).unwrap();
+        assert!(matches!(
+            read_versioned_checked::<WithVersion>(&file, 1024, 1),
+            Err(ReadError::Newer(4294967296))
+        ));
+
+        // 入れ子の version は新しい版とみなさない
+        fs::write(&file, br#"{"nested": {"version": 99}, "value": 7}"#).unwrap();
+        assert_eq!(
+            read_versioned_checked::<Sample>(&file, 1024, 1).unwrap(),
+            Some(Sample { value: 7 })
+        );
+
+        // 途中で切れた JSON は version が新しくても Unusable (壊れたファイル)
+        fs::write(&file, br#"{"version": 9, "value": {"#).unwrap();
+        assert!(matches!(
+            read_versioned_checked::<Sample>(&file, 1024, 1),
+            Err(ReadError::Unusable(_))
+        ));
+
+        // 末尾にゴミが続く JSON は Unusable
+        fs::write(&file, br#"{"version": 1, "value": 3} trailing"#).unwrap();
+        assert!(matches!(
+            read_versioned_checked::<Sample>(&file, 1024, 1),
+            Err(ReadError::Unusable(_))
+        ));
     }
 }

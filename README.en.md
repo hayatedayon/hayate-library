@@ -145,6 +145,8 @@ Books open in [Hayate Reader](https://github.com/hayatedayon/hayate-reader) if i
 
 Books you read in Hayate Reader show how far you got on their cover, and their details offer to continue reading. The bookmarks, notes and highlights you made in Hayate Reader are listed there too, and open the book where they were made. When a book's folder is renamed (as e-book managers do when a title is corrected), its reading records follow it.
 
+Reading statistics count at most one completion per book per day.
+
 ### 🔒 Fully local, defense in depth
 
 The app makes no network connections and runs no HTTP server. It applies multiple checks to crafted book data. See [Security](docs/en/usage.md#-security).

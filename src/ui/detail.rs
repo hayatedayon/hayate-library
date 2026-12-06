@@ -14,13 +14,33 @@ use super::list::{format_index, reading_of};
 use super::{
     background, error_status, no_status, status, BookInfo, Controller, Detail, Mark, StatusKind,
 };
-use crate::annotations::{self, MarkKind};
+use crate::annotations::MarkKind;
 use crate::cover_store;
 use crate::library::{BookDetail, BookSummary};
 use crate::reading_marks;
 
 /// 詳細の表紙の幅 (論理ピクセル)。ui/book-dialog.slint と同じ
 const DETAIL_COVER_WIDTH: f32 = 180.0;
+
+/// 詳細の表紙をキャッシュから用意した結果
+enum InitialCover {
+    /// キャッシュから最終画質の表紙を作れた (バックグラウンドでの読み込みは不要)
+    Ready(slint::Image),
+    /// キャッシュから元の縦横比の表紙を作れたが、HiDPI のため原寸から作り直す
+    /// (差し替え時の丸め誤差による 1px ずれを防ぐため、表示した寸法を控える)
+    NeedsFull {
+        image: slint::Image,
+        size: (u32, u32),
+    },
+    /// キャッシュに無かった (バックグラウンドで読む)
+    Missing,
+}
+
+/// 仮表示した画像の縦横比 `(width, height)` から、幅 `target_width` に合わせた高さを見積もる
+fn hint_height_for(size: (u32, u32), target_width: u32) -> u32 {
+    let source_width = u64::from(size.0.max(1));
+    ((u64::from(size.1) * u64::from(target_width) + source_width / 2) / source_width).max(1) as u32
+}
 
 #[derive(Default)]
 pub struct DetailState {
@@ -32,15 +52,6 @@ pub struct DetailState {
     /// 次の巻
     next: Option<i64>,
     generation: i32,
-}
-
-/// 読み込んだ詳細
-struct Loaded {
-    book: BookDetail,
-    reader_available: bool,
-    marks: Vec<annotations::Mark>,
-    /// 読んだ時間の合計と読み終えた日 (Hayate Reader の記録)
-    reading: crate::BookReading,
 }
 
 impl Controller {
@@ -126,16 +137,8 @@ impl Controller {
         }
         background(
             &self.state,
-            move |state| {
-                let book = crate::get_book(state, id)?;
-                Ok(Loaded {
-                    book,
-                    reader_available: crate::reader_app_available(state),
-                    marks: crate::get_marks(state, id).unwrap_or_default(),
-                    reading: crate::get_book_reading(state, id).unwrap_or_default(),
-                })
-            },
-            move |c, loaded: Result<Loaded, crate::error::UserError>| {
+            move |state| crate::get_book_view(state, id),
+            move |c, loaded: Result<crate::BookDetailView, crate::error::UserError>| {
                 // 読み込んでいる間に別の本を開いたときは、後から届いたこちらを出さない
                 if c.detail.borrow().id != Some(id) {
                     return;
@@ -154,7 +157,7 @@ impl Controller {
         );
     }
 
-    fn show_detail(self: &Rc<Self>, loaded: Loaded) {
+    fn show_detail(self: &Rc<Self>, loaded: crate::BookDetailView) {
         let detail = self.window.global::<Detail>();
         let book = &loaded.book;
         let (generation, already_shown) = {
@@ -170,13 +173,21 @@ impl Controller {
         };
         detail.set_reader_available(loaded.reader_available);
         let mut info = book_info(book);
+        let mut cover_load = None;
         if already_shown {
             // 先に出した表紙 (くっきりしたものに差し替えてあることもある) をそのまま使う
             info.cover = detail.get_book().cover;
-        } else if let Some(image) = self.images.borrow().get(book.summary.id) {
-            // 一覧のカードに出ている表紙があれば、それをすぐに出す。くっきりしたものは後から
-            // 差し替える (load_detail_cover)
-            info.cover = image.clone();
+        } else if book.summary.has_cover {
+            match self.initial_detail_cover(book.summary.id) {
+                InitialCover::Ready(image) => info.cover = image,
+                InitialCover::NeedsFull { image, size } => {
+                    info.cover = image;
+                    cover_load = Some(Some(size));
+                }
+                InitialCover::Missing => {
+                    cover_load = Some(None);
+                }
+            }
         }
         detail.set_book(info);
         self.show_book_organization(&book.organization);
@@ -189,8 +200,8 @@ impl Controller {
         detail.set_opening(false);
         detail.set_generation(generation);
         detail.set_open(true);
-        if book.summary.has_cover && !already_shown {
-            self.load_detail_cover(book.summary.id);
+        if let Some(expected) = cover_load {
+            self.load_detail_cover(book.summary.id, expected);
         }
     }
 
@@ -205,8 +216,18 @@ impl Controller {
             (state.generation, state.reader_available)
         };
         let mut info = summary_info(summary);
-        if let Some(image) = self.images.borrow().get(summary.id) {
-            info.cover = image.clone();
+        let mut cover_load = None;
+        if summary.has_cover {
+            match self.initial_detail_cover(summary.id) {
+                InitialCover::Ready(image) => info.cover = image,
+                InitialCover::NeedsFull { image, size } => {
+                    info.cover = image;
+                    cover_load = Some(Some(size));
+                }
+                InitialCover::Missing => {
+                    cover_load = Some(None);
+                }
+            }
         }
         detail.set_reader_available(reader_available);
         detail.set_book(info);
@@ -219,8 +240,38 @@ impl Controller {
         detail.set_opening(false);
         detail.set_generation(generation);
         detail.set_open(true);
-        if summary.has_cover {
-            self.load_detail_cover(summary.id);
+        if let Some(expected) = cover_load {
+            self.load_detail_cover(summary.id, expected);
+        }
+    }
+
+    /// 詳細の表紙の幅 (物理ピクセル)
+    fn detail_cover_width(&self) -> u32 {
+        (DETAIL_COVER_WIDTH * self.scale()).round().max(1.0) as u32
+    }
+
+    /// メモリまたはローカルのディスクキャッシュにある、切り抜いていない表紙から詳細の表紙を作る。
+    ///
+    /// 一覧のカード用画像 (`self.images`) は 2:3 の枠に切り抜いてあるため流用しない (元の
+    /// 縦横比の画像へ差し替わる瞬間に表紙が縮んだり構図が変わって動いて見えるため)
+    fn initial_detail_cover(&self, id: i64) -> InitialCover {
+        let width = self.detail_cover_width();
+        let Some(cover) = cover_store::cached_grid_cover(&self.state.library(), id) else {
+            return InitialCover::Missing;
+        };
+        let Some(decoded) = crate::covers::decode_to_width(&cover.bytes, width) else {
+            return InitialCover::Missing;
+        };
+        let size = decoded.dimensions();
+        let image = super::images::to_image(super::images::to_buffer(&decoded));
+        // 縮めた表紙 (幅 400px) の半分以下の幅なら、原寸から作り直しても画質は変わらない。
+        // 元画像自体が 400px 未満のまま保存されている場合も、原寸と同じなので作り直さない
+        let sufficient = width.saturating_mul(2) <= crate::covers::COVER_WIDTH
+            || (size.0 < width && size.0 < crate::covers::COVER_WIDTH);
+        if sufficient {
+            InitialCover::Ready(image)
+        } else {
+            InitialCover::NeedsFull { image, size }
         }
     }
 
@@ -238,22 +289,25 @@ impl Controller {
     }
 
     /// 詳細の表紙を読む。切らずに元の縦横比のまま、幅 [`DETAIL_COVER_WIDTH`] (の画面の画素)
-    /// で展開する。ためておいた縮めた表紙 (幅 400px) で足りればそれから作り (ライブラリの
-    /// ファイルを読まないので速い)、足りなければ (拡大率 2 の画面など) 元の画像から縮める
-    fn load_detail_cover(self: &Rc<Self>, id: i64) {
-        let width = (DETAIL_COVER_WIDTH * self.scale()).round() as u32;
+    /// で展開する。`expected` が `Some` のときは、すでにキャッシュから同じ縦横比の仮表紙を
+    /// 出してあるため、原寸の画像だけから同じ高さにそろえて作り直す
+    fn load_detail_cover(self: &Rc<Self>, id: i64, expected: Option<(u32, u32)>) {
+        let width = self.detail_cover_width();
+        let hint_height = expected.map(|size| hint_height_for(size, width));
         background(
             &self.state,
             move |state| {
-                // 縮める割合が 2 倍に満たないと、画素がにじむ (covers::decode_size_for_fit)
-                let shrunk = (width.saturating_mul(2) <= crate::covers::COVER_WIDTH)
+                // 仮表示が無いときだけ、ためておいた縮めた表紙 (幅 400px) を試す
+                let shrunk = (expected.is_none()
+                    && width.saturating_mul(2) <= crate::covers::COVER_WIDTH)
                     .then(|| cover_store::grid_cover(&state.library(), id))
                     .flatten()
                     .and_then(|cover| crate::covers::decode_to_width(&cover.bytes, width));
                 shrunk
                     .or_else(|| {
-                        cover_store::full_cover(&state.library(), id)
-                            .and_then(|bytes| crate::covers::decode_to_width(&bytes, width))
+                        cover_store::full_cover(&state.library(), id).and_then(|bytes| {
+                            crate::covers::decode_to_width_aligned(&bytes, width, hint_height)
+                        })
                     })
                     .map(|image| super::images::to_buffer(&image))
             },
@@ -288,14 +342,7 @@ impl Controller {
         };
         background(
             &self.state,
-            move |state| {
-                Ok::<_, crate::error::UserError>(Loaded {
-                    book: crate::get_book(state, id)?,
-                    reader_available: crate::reader_app_available(state),
-                    marks: crate::get_marks(state, id).unwrap_or_default(),
-                    reading: crate::get_book_reading(state, id).unwrap_or_default(),
-                })
-            },
+            move |state| crate::get_book_view(state, id),
             move |c, loaded| {
                 // 読み直している間に閉じた・別の本にした・まだ最初の読み込みが届いていない
                 let current = {
@@ -440,7 +487,10 @@ impl Controller {
                             info.cover = cover;
                             detail.set_book(info);
                         }
-                        c.refresh_book(book.summary);
+                        if !c.reload_for_reading_change() {
+                            c.refresh_book(book.summary);
+                        }
+                        c.load_shelf();
                     }
                     Err(err) => {
                         // 選択を、保存されている状態に戻す
@@ -519,7 +569,7 @@ fn book_info(book: &BookDetail) -> BookInfo {
 /// マーカーの色 (Reader の HIGHLIGHT_COLORS)。ほかの値は色にしない
 const HIGHLIGHT_COLORS: [&str; 4] = ["yellow", "green", "blue", "pink"];
 
-fn mark_row(mark: &annotations::Mark) -> Mark {
+fn mark_row(mark: &crate::annotations::Mark) -> Mark {
     // 付けた日を、手元のタイムゾーンで表示言語の書き方にする
     let date = local_date(&mark.created_at, &chrono::Local)
         .map(|(year, month, day)| super::i18n::format_date(year, month, day))
@@ -603,5 +653,11 @@ mod tests {
         assert_eq!(local_date("", &tokyo), None);
         assert_eq!(local_date("yesterday", &tokyo), None);
         assert_eq!(local_date("2026-13-01T00:00:00Z", &tokyo), None);
+    }
+
+    #[test]
+    fn hints_height_from_initial_cover_aspect_ratio() {
+        assert_eq!(hint_height_for((360, 512), 360), 512);
+        assert_eq!(hint_height_for((400, 569), 450), 640);
     }
 }

@@ -104,7 +104,7 @@ pub(crate) fn ingest_reading_state(state: &AppState) -> CommandResult<bool> {
             let relinked = moved_books::relink_keys(&shelf, &mut marks);
             let merged = sync::merge_marks(&mut marks, &elsewhere, find, &limit);
             if relinked || merged {
-                if let Err(err) = reading_marks::save(marks_file, marks.clone()) {
+                if let Err(err) = reading_marks::save(marks_file, &marks) {
                     eprintln!("hayate-library: 読書状態を保存できません: {err}");
                 }
             }
@@ -169,6 +169,14 @@ pub(crate) fn ingest_reading_state(state: &AppState) -> CommandResult<bool> {
         (true, None) => stamp,
     };
     db::refresh_reading_state(&conn, &stamp, &snapshot).map_err(internal)?;
+    db::shrink_memory(&conn);
+    drop(conn);
+    drop(snapshot);
+    drop(history);
+    drop(marks);
+    drop(loaded);
+    // 大規模ライブラリの取り込みで使った一時メモリを OS に返す
+    crate::memory::release_freed();
     Ok(reading_changed || organization_changed)
 }
 

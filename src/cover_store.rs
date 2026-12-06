@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, PoisonError};
 
+#[cfg(test)]
 use image::RgbImage;
 
 use crate::covers::{self, Cover};
@@ -195,18 +196,25 @@ impl Queue {
     }
 }
 
-/// 一覧の大きさまで縮めた表紙。メモリ → ディスク → ライブラリの順に探す
-pub fn grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
+/// メモリまたはローカルのディスクキャッシュに既にある、元の縦横比の縮めた表紙を返す。
+/// ライブラリのファイル (NAS や本のファイル) には触らない
+pub fn cached_grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
     if let Some(cover) = library.covers.get(id) {
         return Some(cover);
     }
     let source = source_of(library, id)?;
-    // 残してあれば、ライブラリには触らずに返す
-    if let Some(stored) = library.thumbnails.get(id, source.key) {
-        let stored = Arc::new(stored);
-        library.covers.insert(id, Arc::clone(&stored));
-        return Some(stored);
+    let stored = library.thumbnails.get(id, source.key)?;
+    let stored = Arc::new(stored);
+    library.covers.insert(id, Arc::clone(&stored));
+    Some(stored)
+}
+
+/// 一覧の大きさまで縮めた表紙。メモリ → ディスク → ライブラリの順に探す
+pub fn grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
+    if let Some(cover) = cached_grid_cover(library, id) {
+        return Some(cover);
     }
+    let source = source_of(library, id)?;
     let (bytes, content_type) = read_cover(library, &source)?;
     // 原寸のままためると、メモリもディスクも大きくなり、描くたびに展開するのも重い
     let cover = {
@@ -231,6 +239,7 @@ pub fn warm(library: &OpenLibrary, id: i64) {
 /// 縮めた表紙がメモリかディスクにあれば、そこから作る。無ければ元の画像を 1 度だけ展開して、
 /// 画面に描くものを先に渡してから、ためておく縮めた表紙を作る。初めての表紙が、縮めた表紙を
 /// JPEG に焼き直して展開し直すのを待たずに出る。元の画像から直接縮めるので、画質も落ちない
+#[cfg(test)]
 pub fn card_cover(
     library: &Arc<OpenLibrary>,
     id: i64,
@@ -238,9 +247,31 @@ pub fn card_cover(
     height: u32,
     deliver: impl FnOnce(Option<RgbImage>),
 ) {
+    card_cover_with(
+        library,
+        id,
+        width,
+        height,
+        covers::decode_to_fit,
+        covers::fit,
+        deliver,
+    );
+}
+
+/// [`card_cover`] の、出力の画素の形を呼び出し側で決められる版。
+/// 画面は `SharedPixelBuffer<Rgba8Pixel>` に直接書いて、`RgbImage` の途中コピーを省く
+pub fn card_cover_with<T>(
+    library: &Arc<OpenLibrary>,
+    id: i64,
+    width: u32,
+    height: u32,
+    from_bytes: impl FnOnce(&[u8], u32, u32) -> Option<T>,
+    from_source: impl FnOnce(&covers::Source, u32, u32) -> T,
+    deliver: impl FnOnce(Option<T>),
+) {
     if let Some(cover) = library.covers.get(id) {
         let _shrinking = SHRINKS.enter();
-        return deliver(covers::decode_to_fit(&cover.bytes, width, height));
+        return deliver(from_bytes(&cover.bytes, width, height));
     }
     let Some(source) = source_of(library, id) else {
         return deliver(None);
@@ -249,7 +280,7 @@ pub fn card_cover(
     if let Some(stored) = library.thumbnails.get(id, source.key) {
         let image = {
             let _shrinking = SHRINKS.enter();
-            covers::decode_to_fit(&stored.bytes, width, height)
+            from_bytes(&stored.bytes, width, height)
         };
         library.covers.insert(id, Arc::new(stored));
         return deliver(image);
@@ -269,7 +300,7 @@ pub fn card_cover(
         ) else {
             return deliver(None);
         };
-        deliver(Some(covers::fit(&decoded, width, height)));
+        deliver(Some(from_source(&decoded, width, height)));
         decoded
     };
     // ためておく縮めた表紙は後回しにする。展開したものを持っておける数を超えたら、
@@ -740,5 +771,26 @@ mod tests {
         finished
             .recv_timeout(Duration::from_secs(10))
             .expect("the cover threads stopped after a panic");
+    }
+
+    #[test]
+    fn cached_grid_cover_reads_only_memory_and_disk_caches() {
+        let env = Env::new();
+        let dir = env.opf_book("Alpha", Some(&image(1000, 1414, image::ImageFormat::Jpeg)));
+        let library = env.open();
+        let id = id_of(&library, "Alpha");
+
+        // まだキャッシュに無いときは、本のフォルダを読みに行かず None
+        assert!(cached_grid_cover(&library, id).is_none());
+
+        let cover = grid_cover(&library, id).unwrap();
+        // 元ファイルを消しても、メモリキャッシュとディスクキャッシュから元の縦横比で取れる
+        fs::remove_file(dir.join("cover.jpg")).unwrap();
+        assert_eq!(cached_grid_cover(&library, id).unwrap().bytes, cover.bytes);
+
+        let reopened = OpenLibrary::open(&env.data, "lib-1", env.root.clone(), None, true).unwrap();
+        let from_disk = cached_grid_cover(&reopened, id).unwrap();
+        assert_eq!(from_disk.bytes, cover.bytes);
+        assert_eq!(cover_size(&from_disk), (covers::COVER_WIDTH, 566));
     }
 }

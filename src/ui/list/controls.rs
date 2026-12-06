@@ -97,14 +97,17 @@ impl Controller {
         };
         library.set_view_index(index as i32);
         library.set_view(view_mode(index));
-        self.layout_changed();
+        // 行の高さが変わるので、スクロール位置を新しい行の境目に移してから表紙を 1 度だけ頼む
+        self.apply_layout();
         // 行の高さが変わった。ListView が覚えている位置は前の高さで数えたものなので、捨てさせる
         // (replace_rows)。この後のスクロール位置は行の境目なので、並べ直してもずれない
         self.replace_rows();
         let columns = self.list.borrow().columns.max(1);
         library.set_content_y(-((first / columns) as f32) * library.get_row_height());
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
+        self.maybe_load_more();
     }
 
     pub(super) fn toggle_group_series(self: &Rc<Self>) {
@@ -241,6 +244,43 @@ impl Controller {
         if reload {
             self.reload();
         }
+    }
+
+    /// 読書状態の取り込みで並びや絞り込み結果が変わりうる一覧なら、取得世代を進めて先頭から
+    /// 読み直す (読み直したら true)。選択中のカードがあれば本・シリーズの識別子で位置を復元する
+    pub(in crate::ui) fn reload_for_reading_change(self: &Rc<Self>) -> bool {
+        let selected = self.window.global::<Library>().get_selected_index();
+        let (needs_reload, selected_key) = {
+            let list = self.list.borrow();
+            let key = usize::try_from(selected)
+                .ok()
+                .and_then(|index| list.items.get(index))
+                .map(Item::key);
+            (list.needs_reload_on_reading_change(), key)
+        };
+        if !needs_reload {
+            return false;
+        }
+        self.load_books(
+            false,
+            Some(Box::new(move |c: &Rc<Controller>| {
+                let restored = selected_key
+                    .as_ref()
+                    .and_then(|key| c.list.borrow().items.find_index_by_key(key));
+                if let Some(index) = restored {
+                    c.window
+                        .global::<Library>()
+                        .set_selected_index(index as i32);
+                    c.scroll_into_view(index);
+                } else {
+                    c.scroll_to_top();
+                }
+                c.sync_visible_rows();
+                c.ensure_visible_pages();
+                c.update_covers();
+            })),
+        );
+        true
     }
 
     /// 選択肢の番号 (先頭は「すべて」) を名前にする

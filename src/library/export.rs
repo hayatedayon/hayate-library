@@ -1,7 +1,7 @@
 //! 書誌の書き出し (src/export.rs) のための読み出し。条件に合う本を、一覧と同じ並びで
 //! 1 冊ずつ渡す。全冊をメモリに持たない。
 
-use rusqlite::Connection;
+use rusqlite::{types::ValueRef, Connection};
 
 use super::query::READING_JOIN;
 use super::{ListQuery, QueryParams};
@@ -76,14 +76,24 @@ pub fn export_books<E: From<rusqlite::Error>>(
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query(params.as_slice())?;
     while let Some(row) = rows.next()? {
-        let tags: String = row.get(6)?;
-        let collections: Option<String> = row.get(14)?;
+        let creators = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+        let tags = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
+        let collections = match row.get_ref(14)? {
+            ValueRef::Null => Vec::new(),
+            other => other
+                .as_str()
+                .map_err(rusqlite::Error::from)?
+                .split(SEPARATOR)
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect(),
+        };
         let progress: Option<f64> = row.get(10)?;
         let finished: Option<bool> = row.get(11)?;
         visit(BookExport {
             title: row.get(0)?,
             authors: row.get(1)?,
-            creators: creators::from_column(&row.get::<_, String>(2)?),
+            creators: creators::from_column(creators),
             series: row.get(3)?,
             series_index: row.get(4)?,
             publisher: row.get(5)?,
@@ -105,15 +115,7 @@ pub fn export_books<E: From<rusqlite::Error>>(
                 .get::<_, Option<i64>>(13)?
                 .and_then(|rating| u8::try_from(rating).ok())
                 .filter(|rating| (1..=5).contains(rating)),
-            collections: collections
-                .map(|names| {
-                    names
-                        .split(SEPARATOR)
-                        .filter(|name| !name.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            collections,
         })?;
     }
     Ok(())

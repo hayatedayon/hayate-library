@@ -11,7 +11,7 @@ use crate::library::BookSummary;
 
 impl Controller {
     /// 矢印キーなどで選ぶカードを移る。移ったら true
-    pub(super) fn navigate(&self, key: &str) -> bool {
+    pub(super) fn navigate(self: &Rc<Self>, key: &str) -> bool {
         let library = self.window.global::<Library>();
         let (count, columns) = {
             let list = self.list.borrow();
@@ -32,13 +32,15 @@ impl Controller {
             Some(next) => {
                 library.set_selected_index(next as i32);
                 self.scroll_into_view(next as usize);
+                self.sync_visible_rows();
+                self.ensure_visible_pages();
                 true
             }
         }
     }
 
     /// `index` 番目のカードが見えるようにスクロールする
-    fn scroll_into_view(&self, index: usize) {
+    pub(super) fn scroll_into_view(&self, index: usize) {
         let library = self.window.global::<Library>();
         let columns = self.list.borrow().columns.max(1);
         let row_height = library.get_row_height();
@@ -57,13 +59,14 @@ impl Controller {
     /// 属さない本がまとまり 1 つとして並んでいる
     pub(in crate::ui) fn book_summary(&self, id: i64) -> Option<BookSummary> {
         let list = self.list.borrow();
-        list.items.iter().find_map(|item| match item {
+        let found = list.items.iter_loaded().find_map(|(_, item)| match item {
             Item::Book(book) if book.id == id => Some(book.clone()),
             Item::Group(group) if group.series.is_none() && group.book.id == id => {
                 Some(group.book.clone())
             }
             _ => None,
-        })
+        });
+        found
     }
 
     /// 読書位置を取り込み直したとき、一覧に並べた本のカードの読書状態を直す。変わった
@@ -71,10 +74,11 @@ impl Controller {
     pub(in crate::ui) fn refresh_readings(self: &Rc<Self>) {
         let (seq, ids) = {
             let list = self.list.borrow();
+            // メモリに保持しているページの分だけ直す (追い出したページは再表示時に DB から最新を読む)
             let ids: Vec<i64> = list
                 .items
-                .iter()
-                .map(|item| match item {
+                .iter_loaded()
+                .map(|(_, item)| match item {
                     Item::Book(book) => book.id,
                     // まとまりのカードは、代わりに出している本の進み具合を描く
                     Item::Group(group) => group.book.id,
@@ -104,8 +108,7 @@ impl Controller {
                     }
                     let readings: HashMap<i64, _> = readings.into_iter().collect();
                     list.items
-                        .iter_mut()
-                        .enumerate()
+                        .iter_loaded_mut()
                         .filter_map(|(index, item)| {
                             let book = match item {
                                 Item::Book(book) => book,
@@ -130,26 +133,23 @@ impl Controller {
     /// 表示言語を替えたとき、並んでいるカードを今の言語で作り直す (著者の欄の役割の言葉)。一覧を
     /// 読み込み直さないので、スクロール位置と並びはそのまま
     pub(in crate::ui) fn relabel_cards(&self) {
-        let count = self.list.borrow().items.len();
         let grid = Rc::clone(&self.grid.borrow());
-        for index in 0..count {
-            grid.card_changed(index);
-        }
+        grid.refresh_materialized_rows();
     }
 
-    /// 1 冊の読書状態が変わったとき、その本のカードだけを差し替える。一覧を読み込み直すと
-    /// スクロール位置が失われるので、並びや絞り込みは次に読み込み直すまでそのままにする
+    /// 1 冊の読書状態が変わったとき、その本のカードだけを差し替える (並びや絞り込みが
+    /// 読書状態に依存しない一覧で、スクロール位置を保ったまま更新するときに使う)
     pub(in crate::ui) fn refresh_book(&self, book: BookSummary) {
         let index = {
             let mut list = self.list.borrow_mut();
-            let Some(index) = list.items.iter().position(|item| match item {
+            let Some((index, item)) = list.items.iter_loaded_mut().find(|(_, item)| match item {
                 Item::Book(b) => b.id == book.id,
                 // シリーズでまとめた一覧では、シリーズに属さない本がまとまり 1 つとして並んでいる
                 Item::Group(group) => group.series.is_none() && group.book.id == book.id,
             }) else {
                 return;
             };
-            match &mut list.items[index] {
+            match item {
                 Item::Book(b) => *b = book,
                 Item::Group(group) => group.book = book,
             }

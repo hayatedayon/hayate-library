@@ -8,17 +8,16 @@ use slint::ComponentHandle;
 
 use super::super::images;
 use super::super::{Controller, Library};
-use super::*;
 use crate::cover_store;
 
 /// 見えている行の前後で、表紙を読んでおく行の数
 const PRELOAD_ROWS: usize = 2;
 /// 見えている行の前後で、表紙を手放さずに持っておく行の数
-const KEEP_ROWS: usize = 6;
+pub(super) const KEEP_ROWS: usize = 6;
 
 impl Controller {
-    /// 並べ方 (1 行の枚数・カードの幅) が変わった
-    pub(super) fn layout_changed(self: &Rc<Self>) {
+    /// 並べ方 (1 行の枚数・カードの幅) を状態と表紙キャッシュに映す。列数が変わったら true
+    pub(super) fn apply_layout(&self) -> bool {
         let library = self.window.global::<Library>();
         let columns = usize::try_from(library.get_columns()).unwrap_or(1).max(1);
         // 表紙の枠の大きさ (画面の画素)。この大きさちょうどで展開して、1 画素ずつ描く
@@ -40,10 +39,16 @@ impl Controller {
         // 枠の大きさだけが変わったときは、カードはそのまま (前の大きさの表紙を、今の大きさの
         // ものが届くまで出しておく)
         self.images.borrow_mut().set_size(size);
-        if reset {
+        reset
+    }
+
+    /// 並べ方 (1 行の枚数・カードの幅) が変わった
+    pub(super) fn layout_changed(self: &Rc<Self>) {
+        if self.apply_layout() {
             self.reset_rows();
         }
         self.sync_visible_rows();
+        self.ensure_visible_pages();
         self.update_covers();
         self.maybe_load_more();
     }
@@ -63,34 +68,43 @@ impl Controller {
 
     /// 見えている行と前後の少しの表紙を頼み、離れた行の表紙を手放す
     pub(in crate::ui) fn update_covers(&self) {
-        let (want, keep) = {
+        let (want, keep, keep_range) = {
             let list = self.list.borrow();
             let columns = list.columns.max(1);
             let (first, last) = list.visible;
             let len = list.items.len();
-            let rows =
-                |from: usize, to: usize| (from * columns).min(len)..((to + 1) * columns).min(len);
-            let ids = |range: std::ops::Range<usize>| {
-                list.items[range]
-                    .iter()
-                    .filter_map(Item::cover_id)
-                    .collect::<Vec<_>>()
+            let rows = |from: usize, to: usize| {
+                from.saturating_mul(columns).min(len)..(to + 1).saturating_mul(columns).min(len)
+            };
+            let push_ids = |range: std::ops::Range<usize>, out: &mut Vec<i64>| {
+                out.extend(
+                    list.items
+                        .range_loaded(range)
+                        .filter_map(|(_, item)| item.cover_id()),
+                );
             };
             // 見えている行を先に、次に下 (スクロールしていく先)、最後に上の先読みの行
-            let mut want = ids(rows(first, last));
-            want.extend(ids(rows(last + 1, last + PRELOAD_ROWS)));
+            let want_rows = (last - first + 1) + PRELOAD_ROWS * 2;
+            let mut want = Vec::with_capacity(want_rows.saturating_mul(columns).min(len));
+            push_ids(rows(first, last), &mut want);
+            push_ids(rows(last + 1, last + PRELOAD_ROWS), &mut want);
             if first > 0 {
-                want.extend(ids(rows(first.saturating_sub(PRELOAD_ROWS), first - 1)));
+                push_ids(
+                    rows(first.saturating_sub(PRELOAD_ROWS), first - 1),
+                    &mut want,
+                );
             }
-            let keep: HashSet<i64> = ids(rows(first.saturating_sub(KEEP_ROWS), last + KEEP_ROWS))
-                .into_iter()
+            let keep_range = first.saturating_sub(KEEP_ROWS)..=last + KEEP_ROWS;
+            let keep: HashSet<i64> = list
+                .items
+                .range_loaded(rows(*keep_range.start(), *keep_range.end()))
+                .filter_map(|(_, item)| item.cover_id())
                 .collect();
-            (want, keep)
+            (want, keep, keep_range)
         };
         {
-            let (first, last) = self.list.borrow().visible;
             let grid = Rc::clone(&self.grid.borrow());
-            grid.keep_rows(first.saturating_sub(KEEP_ROWS)..=last + KEEP_ROWS);
+            grid.keep_rows(keep_range);
         }
         let (missing, size, wanted) = {
             let mut images = self.images.borrow_mut();
@@ -105,15 +119,22 @@ impl Controller {
             let state = Arc::clone(&self.state);
             let wanted = wanted.clone();
             cover_store::submit(move || {
-                // 作る前に通り過ぎていれば、作らない
+                // 作る前に通り過ぎていれば、画面のスレッドも起こさずに終える
+                // (keep_only がすでに pending から落としている)
                 if !wanted.contains(id) {
-                    return deliver_cover(id, size, None);
+                    return;
                 }
                 // 作るときのライブラリで作る (頼んだ後で切り替えていれば、前のライブラリの
                 // 表紙を、同じ ID の本の表紙として出さない)
-                cover_store::card_cover(&state.library(), id, size.0, size.1, |image| {
-                    deliver_cover(id, size, image.as_ref().map(images::to_buffer));
-                });
+                cover_store::card_cover_with(
+                    &state.library(),
+                    id,
+                    size.0,
+                    size.1,
+                    images::decode_to_fit_pixels,
+                    images::fit_pixels,
+                    |pixels| deliver_cover(id, size, pixels),
+                );
             });
         }
     }
@@ -122,12 +143,20 @@ impl Controller {
         if !self.images.borrow_mut().arrived(id, size, pixels) {
             return;
         }
-        // その本のカードだけを差し替える
+        // 保持している行の範囲だけを走査して、その本のカードだけを差し替える
+        // (範囲外の行は GridModel::keep_rows が手放しており、次に表示するときに新しく作る)
         let indexes: Vec<usize> = {
             let list = self.list.borrow();
+            let columns = list.columns.max(1);
+            let (first, last) = list.visible;
+            let len = list.items.len();
+            let start = first
+                .saturating_sub(KEEP_ROWS)
+                .saturating_mul(columns)
+                .min(len);
+            let end = (last + KEEP_ROWS + 1).saturating_mul(columns).min(len);
             list.items
-                .iter()
-                .enumerate()
+                .range_loaded(start..end)
                 .filter(|(_, item)| item.cover_id() == Some(id))
                 .map(|(index, _)| index)
                 .collect()

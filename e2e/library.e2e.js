@@ -964,8 +964,23 @@ describe("controls", () => {
     // 表紙が届くたびに行のカードを作り直すと、押そうとしたカードが消え、マウスを乗せた強調も消える
     await app.pick("表示", "表紙 (小)");
     await app.pick("表示", "表紙 (中)");
-    const cards = await app.findAll({ type: "BookCard" });
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await waitForValue(async () => (await app.find({ type: "AppSelect", label: "表示" })).value, "表紙 (中)");
+    const { cards, covers } = await app.waitFor(async () => {
+      const cards = await app.findAll({ type: "BookCard" });
+      const covers = cards.flatMap((card) => {
+        const book = FIXTURE_BOOKS.find(({ title, color }) => color && card.label.startsWith(`${title} の詳細`));
+        return book ? [{ card, color: book.color }] : [];
+      });
+      return covers.length ? { cards, covers } : false;
+    });
+    const { scaleFactor: scale } = await app.windowProperties();
+    // 既知の色の表紙が画面に描かれてから、先に取得したカードを引けるか確かめる。
+    await app.waitFor(async () => {
+      const image = decodePng(await app.screenshot());
+      return covers.some(({ card, color }) => countColor(image, {
+        x: card.x + 8, y: card.y + 8, width: card.width - 16, height: card.height / 2 - 8,
+      }, [color], { scale, tolerance: 12 }) >= 64 * scale * scale);
+    });
     for (const card of cards) {
       await app.toolJson("get_element_properties", { elementHandle: card.handle });
     }
@@ -1176,6 +1191,24 @@ describe("sorting and filtering", () => {
     await waitForCards(FIXTURE_BOOKS.length);
     await app.find({ type: "AppButton", label: "絞り込み" });
     await app.click({ type: "AppButton", label: "絞り込み" });
+  });
+
+  test("reloads a status-filtered list when a book's reading mark is changed by hand", async () => {
+    await app.click({ type: "AppButton", label: "絞り込み" });
+    await app.click({ label: "未読", role: "Button" });
+    await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
+    await openDetails("春と修羅");
+    try {
+      await app.pick("読書状態", "読了");
+      await app.waitFor(async () => !(await cardTitles()).includes("春と修羅"));
+      await app.pick("読書状態", "自動 (Hayate Reader の記録)");
+      await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
+    } finally {
+      await closeDetails().catch(() => {});
+      await app.click({ type: "AppButton", label: "条件をすべて解除" }).catch(() => {});
+      await waitForCards(FIXTURE_BOOKS.length).catch(() => {});
+      await app.click({ type: "AppButton", label: "絞り込み" }).catch(() => {});
+    }
   });
 
   test("filters by a tag", async () => {

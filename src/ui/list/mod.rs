@@ -27,13 +27,22 @@ mod covers;
 mod libraries;
 mod load;
 mod model;
+mod pages;
 mod series;
 
 pub use libraries::library_short_names;
 pub use model::{format_index, reading_of, tint_for, GridModel};
+use pages::ItemPages;
 
 /// 読書状態の絞り込みの値。Rust の library::query の Status と同じ
 const STATUSES: [Option<&str>; 4] = [None, Some("unread"), Some("reading"), Some("finished")];
+
+/// 一覧の 1 件を識別する鍵 (並び替えや絞り込みの再読み込み後に選択・位置を復元するための基準)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ItemKey {
+    Book(i64),
+    Series(String),
+}
 
 /// 一覧の 1 件。本 1 冊か、シリーズでまとめたもの
 pub enum Item {
@@ -47,6 +56,18 @@ impl Item {
         match self {
             Item::Book(book) => book,
             Item::Group(group) => &group.book,
+        }
+    }
+
+    /// 本またはシリーズの識別子
+    pub(super) fn key(&self) -> ItemKey {
+        match self {
+            Item::Book(book) => ItemKey::Book(book.id),
+            Item::Group(SeriesGroup {
+                series_key: Some(key),
+                ..
+            }) => ItemKey::Series(key.clone()),
+            Item::Group(group) => ItemKey::Book(group.book.id),
         }
     }
 
@@ -91,14 +112,14 @@ struct Series {
 
 /// シリーズを開く前の一覧
 struct ParentView {
-    items: Vec<Item>,
+    items: ItemPages,
     total: usize,
     content_y: f32,
     selected: i32,
 }
 
 pub struct ListState {
-    items: Vec<Item>,
+    items: ItemPages,
     total: usize,
     query: String,
     sort: (&'static str, &'static str),
@@ -124,7 +145,7 @@ pub struct ListState {
     /// 見えている行 (最初と最後)
     visible: (usize, usize),
     /// 読み込み直したときに置き換わった前の一覧。読み込みの後の手続き (`then`) の間だけ持つ
-    replaced: Vec<Item>,
+    replaced: ItemPages,
     replaced_total: usize,
     /// 読み込み直した後に呼ぶ手続きと、その読み込みの seq
     then: Option<(u64, Then)>,
@@ -136,7 +157,7 @@ type Then = Box<dyn FnOnce(&Rc<Controller>)>;
 impl ListState {
     pub fn new(preferences: &Preferences) -> Self {
         ListState {
-            items: Vec::new(),
+            items: ItemPages::default(),
             total: 0,
             query: String::new(),
             sort: preferences.sort(),
@@ -154,7 +175,7 @@ impl ListState {
             columns: 1,
             deepest_row: 0,
             visible: (0, 0),
-            replaced: Vec::new(),
+            replaced: ItemPages::default(),
             replaced_total: 0,
             then: None,
         }
@@ -190,6 +211,38 @@ impl ListState {
     /// 検索か絞り込みで一覧を狭めているか
     fn narrowed(&self) -> bool {
         !self.query.is_empty() || self.filters.count() > 0
+    }
+
+    /// 読書状態・整理情報の取り込みで一覧の並びや所属が変わりうるか
+    pub(super) fn needs_reload_on_reading_change(&self) -> bool {
+        self.sort.0 == "last_read_at"
+            || self.filters.status != 0
+            || self.filters.favorite
+            || self.filters.min_rating.is_some()
+            || self.filters.collection.is_some()
+    }
+
+    /// 置き換えた親一覧を退避する。前の世代で残っていた再読み込み中の印は消しておく
+    pub(super) fn save_parent(&mut self, content_y: f32, selected: i32) {
+        let mut items = std::mem::take(&mut self.replaced);
+        items.clear_loading();
+        let total = self.replaced_total;
+        self.parent = Some(ParentView {
+            items,
+            total,
+            content_y,
+            selected,
+        });
+    }
+
+    /// 退避しておいた親一覧を復元する。世代を進めて古いシリーズ・ページ取得結果を無効にし、
+    /// 前の世代の取得中フラグを消して欠けたページを再要求できるようにする
+    fn restore_parent(&mut self, mut parent: ParentView) {
+        self.seq += 1;
+        self.loaded_seq = self.seq;
+        parent.items.clear_loading();
+        self.items = parent.items;
+        self.total = parent.total;
     }
 }
 
@@ -353,13 +406,18 @@ impl Controller {
             if let Some(controller) = c() {
                 let first = usize::try_from(first).unwrap_or(0);
                 let last = usize::try_from(last).unwrap_or(0).max(first);
-                {
+                let changed = {
                     let mut list = controller.list.borrow_mut();
+                    let changed = list.visible != (first, last);
                     list.visible = (first, last);
                     list.deepest_row = list.deepest_row.max(first);
+                    changed
+                };
+                if changed {
+                    controller.ensure_visible_pages();
+                    controller.update_covers();
+                    controller.maybe_load_more();
                 }
-                controller.update_covers();
-                controller.maybe_load_more();
             }
         });
         let c = this.clone();

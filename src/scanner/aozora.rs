@@ -45,11 +45,19 @@ pub fn read(path: &Path) -> Result<Option<OpfMetadata>, String> {
         .map_err(|err| format!("テキストを読めません: {err}"))?
         .len();
     let head = read_at(&mut file, 0, HEAD_BYTES)?;
-    let tail = match tail_start(size) {
-        Some(start) => read_at(&mut file, start, TAIL_BYTES)?,
-        None => Vec::new(),
-    };
-    Ok(classify(&head, &tail))
+    let (head, encoding) = decode_head(&head);
+    if !head.contains(LEGEND) && !has_colophon(&head) {
+        let Some(start) = tail_start(size) else {
+            return Ok(None);
+        };
+        let tail = read_at(&mut file, start, TAIL_BYTES)?;
+        // 先頭の BOM はもう読んだ。末尾は途中なので、符号化は先頭で決めたものを使う
+        let (tail, _) = encoding.decode_without_bom_handling(&tail);
+        if !has_colophon(&tail) {
+            return Ok(None);
+        }
+    }
+    Ok(parse_header(&head))
 }
 
 /// 末尾を読み始める位置。先頭の `HEAD_BYTES` 以内なら末尾は読まない (None)。
@@ -69,10 +77,16 @@ pub(super) const HEAD_KEEP_BYTES: usize = HEAD_BYTES as usize;
 /// 先頭に凡例があるか、先頭か末尾に底本の記載があるものだけを本とする
 pub(super) fn classify(head: &[u8], tail: &[u8]) -> Option<OpfMetadata> {
     let (head, encoding) = decode_head(head);
-    // 先頭の BOM はもう読んだ。末尾は途中なので、符号化は先頭で決めたものを使う
-    let tail = encoding.decode_without_bom_handling(tail).0.into_owned();
-    if !head.contains(LEGEND) && !has_colophon(&head) && !has_colophon(&tail) {
-        return None;
+    // 先頭だけで凡例か底本が見つかれば、末尾のデコードを省く
+    if !head.contains(LEGEND) && !has_colophon(&head) {
+        if tail.is_empty() {
+            return None;
+        }
+        // 先頭の BOM はもう読んだ。末尾は途中なので、符号化は先頭で決めたものを使う
+        let (tail, _) = encoding.decode_without_bom_handling(tail);
+        if !has_colophon(&tail) {
+            return None;
+        }
     }
     parse_header(&head)
 }
@@ -108,15 +122,36 @@ fn decode_head(bytes: &[u8]) -> (String, &'static Encoding) {
     }
 }
 
-/// 行の区切りを LF にそろえる。青空文庫は CRLF だが、古い Mac の形式は CR だけ
-/// (Hayate Reader と同じく、CRLF・LF・CR のどれでも行を分ける)
-fn normalize_line_breaks(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+/// CRLF・LF・CR のどれでも行に分けるイテレータ。青空文庫は CRLF だが、古い Mac の形式は CR だけ
+/// (Hayate Reader と同じく、CRLF・LF・CR のどれでも行を分ける)。文字列をコピーしない
+fn lines_any(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        match rest.find(['\r', '\n']) {
+            Some(pos) => {
+                let line = &rest[..pos];
+                let after = &rest[pos + 1..];
+                rest = if rest.as_bytes()[pos] == b'\r' && after.starts_with('\n') {
+                    &after[1..]
+                } else {
+                    after
+                };
+                Some(line)
+            }
+            None => {
+                let line = rest;
+                rest = "";
+                Some(line)
+            }
+        }
+    })
 }
 
 /// 行頭の「底本：」(字下げの全角空白は無視する)
 fn has_colophon(text: &str) -> bool {
-    normalize_line_breaks(text).lines().any(|line| {
+    lines_any(text).any(|line| {
         let line = line.trim_start_matches(['\u{3000}', ' ']);
         line.starts_with("底本：") || line.starts_with("底本:")
     })
@@ -143,9 +178,7 @@ fn is_blank(line: &str) -> bool {
 /// 翻訳者も書かれたまま著者に並べる。見出しが 9 行以上なら見出しではないので、著者は無い。
 /// 表題が無ければ None。Hayate Reader は著者を 1 つだけ持ち、最初の 1 つを取る
 fn parse_header(text: &str) -> Option<OpfMetadata> {
-    let text = normalize_line_breaks(text);
-    let header: Vec<&str> = text
-        .lines()
+    let header: Vec<&str> = lines_any(text)
         .map(str::trim)
         .take_while(|line| !is_blank(line) && !is_rule(line))
         .take(MAX_HEADER_LINES + 1)
