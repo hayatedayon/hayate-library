@@ -594,6 +594,7 @@ export component SeriesBar inherits Rectangle {
             if Library.series-total > 0: AppButton {
                 text: @tr("Batch edit");
                 active: Library.selection-mode;
+                enabled: !Library.batch-busy;
                 clicked => { Library.select-series-all(); }
             }
 

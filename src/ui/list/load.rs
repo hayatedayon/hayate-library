@@ -100,7 +100,7 @@ impl Controller {
             let mut cleared_selection = false;
             let library = if !append {
                 list.seq += 1;
-                list.select_all_seq += 1;
+                cleared_selection = list.cancel_select_all();
                 list.parent = None;
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));
@@ -110,8 +110,9 @@ impl Controller {
                     .as_ref()
                     .is_some_and(|prev| !Arc::ptr_eq(prev, &next_library))
                 {
-                    cleared_selection =
-                        list.selection_mode || !list.selected_keys.is_empty() || list.batch_busy;
+                    cleared_selection |= list.selection_mode
+                        || !list.selected_keys.is_empty()
+                        || list.selection_busy();
                     list.selection_mode = false;
                     list.selected_keys.clear();
                     list.batch_busy = false;

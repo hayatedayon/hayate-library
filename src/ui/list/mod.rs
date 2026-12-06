@@ -170,6 +170,8 @@ pub struct ListState {
     selection_mode: bool,
     selected_keys: HashSet<ItemKey>,
     select_all_seq: u64,
+    /// 進行中の全件選択の世代番号。確定またはキャンセルまで一括変更を無効にする
+    select_all_pending: Option<u64>,
     batch_busy: bool,
     columns: usize,
     /// 行のモデルを作ってから ListView が並べ始めた行 (見えている先頭の行) のうち、いちばん下の
@@ -212,6 +214,7 @@ impl ListState {
             selection_mode: false,
             selected_keys: HashSet::new(),
             select_all_seq: 0,
+            select_all_pending: None,
             batch_busy: false,
             columns: 1,
             deepest_row: 0,
@@ -266,12 +269,74 @@ impl ListState {
         self.selection_mode && self.selected_keys.contains(&item.key())
     }
 
+    /// 一括操作ボタンを無効にすべき状態 (読書状態の保存中、または全件選択の取得中)
+    pub(super) fn selection_busy(&self) -> bool {
+        self.batch_busy || self.select_all_pending.is_some()
+    }
+
+    /// 進行中の全件選択を無効化し、取得中だったかを返す
+    pub(super) fn cancel_select_all(&mut self) -> bool {
+        self.select_all_seq += 1;
+        self.select_all_pending.take().is_some()
+    }
+
+    /// 全件選択の開始を記録する。すでに一括保存や全件選択が進行中、または一覧のライブラリが
+    /// 現在のライブラリと一致しない場合は None を返す
+    pub(super) fn begin_select_all(
+        &mut self,
+        current: &Arc<crate::OpenLibrary>,
+    ) -> Option<(Arc<crate::OpenLibrary>, u64, u64)> {
+        if self.selection_busy() {
+            return None;
+        }
+        let library = self.active_library(current)?;
+        self.selection_mode = true;
+        self.select_all_seq += 1;
+        let select_seq = self.select_all_seq;
+        self.select_all_pending = Some(select_seq);
+        Some((library, self.seq, select_seq))
+    }
+
+    /// 全件選択の結果を反映する。選択表示の同期が必要か、カード行の再描画が必要かを返す
+    pub(super) fn finish_select_all(
+        &mut self,
+        current: &Arc<crate::OpenLibrary>,
+        expected: &Arc<crate::OpenLibrary>,
+        list_seq: u64,
+        select_seq: u64,
+        targets: Option<Vec<crate::organization::BatchTarget>>,
+    ) -> (bool, bool) {
+        let cleared_pending = self.select_all_pending == Some(select_seq);
+        if cleared_pending {
+            self.select_all_pending = None;
+        }
+        let Some(targets) = targets else {
+            return (cleared_pending, false);
+        };
+        if self.select_all_seq != select_seq
+            || self.seq != list_seq
+            || !self.selection_mode
+            || !Arc::ptr_eq(current, expected)
+            || self
+                .active_library(current)
+                .is_none_or(|active| !Arc::ptr_eq(&active, expected))
+        {
+            return (cleared_pending, false);
+        }
+        self.selected_keys.clear();
+        for target in targets {
+            self.selected_keys
+                .insert(selection::from_batch_target(target));
+        }
+        (true, true)
+    }
+
     /// 選択中の項目だけを解除し、進行中の全件選択を無効化する (選択モード自体は保つ)
     pub(super) fn clear_selected_items(&mut self) -> bool {
         let had = !self.selected_keys.is_empty();
         self.selected_keys.clear();
-        self.select_all_seq += 1;
-        had
+        let had_pending = self.cancel_select_all();
+        had || had_pending
     }
 
     /// 検索語を更新する。変化が無ければ None、変わったときは直前に選択項目があったかを返す
@@ -336,10 +401,11 @@ impl ListState {
             .is_some_and(|prev| Arc::ptr_eq(prev, &next));
         self.library = Some(next);
         if !same {
-            let had = self.selection_mode || !self.selected_keys.is_empty() || self.batch_busy;
+            let had =
+                self.selection_mode || !self.selected_keys.is_empty() || self.selection_busy();
             self.selection_mode = false;
             self.selected_keys.clear();
-            self.select_all_seq += 1;
+            self.cancel_select_all();
             self.batch_busy = false;
             return had;
         }
@@ -946,5 +1012,69 @@ mod tests {
         });
         assert!(!list.is_duplicates_pending());
         assert!(list.can_select_displayed_cards(&lib));
+    }
+
+    #[test]
+    fn select_all_marks_selection_busy_until_resolved_or_cancelled() {
+        use crate::organization::BatchTarget;
+        use crate::test_support::{add_book, Env};
+
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let lib = env.state.library();
+
+        let mut list = test_list();
+        list.library = Some(Arc::clone(&lib));
+        list.selection_mode = true;
+        list.selected_keys.insert(ItemKey::Book(1));
+        assert!(!list.selection_busy());
+
+        // 一部選択した状態で「すべて選択」を始めると、結果が確定するまで busy になる
+        let (started_lib, list_seq, select_seq) = list.begin_select_all(&lib).unwrap();
+        assert!(Arc::ptr_eq(&started_lib, &lib));
+        assert!(list.selection_busy());
+        assert!(list.begin_select_all(&lib).is_none());
+
+        // 結果が確定すると全件へ置き換わり busy が解除される
+        let (sync_ui, refresh_rows) = list.finish_select_all(
+            &lib,
+            &started_lib,
+            list_seq,
+            select_seq,
+            Some(vec![BatchTarget::Book(1), BatchTarget::Book(2)]),
+        );
+        assert!(sync_ui);
+        assert!(refresh_rows);
+        assert!(!list.selection_busy());
+        assert_eq!(list.selected_keys.len(), 2);
+
+        // 取得に失敗した場合も busy が残らない
+        let (started_lib, list_seq, select_seq) = list.begin_select_all(&lib).unwrap();
+        assert!(list.selection_busy());
+        let (sync_ui, refresh_rows) =
+            list.finish_select_all(&lib, &started_lib, list_seq, select_seq, None);
+        assert!(sync_ui);
+        assert!(!refresh_rows);
+        assert!(!list.selection_busy());
+
+        // 取得中に検索語を変えてキャンセルすると即座に busy が解け、古い結果も無視される
+        let (started_lib, list_seq, select_seq) = list.begin_select_all(&lib).unwrap();
+        assert!(list.selection_busy());
+        assert_eq!(list.set_query("Alpha".into()), Some(true));
+        assert!(!list.selection_busy());
+        assert!(list.selected_keys.is_empty());
+        let (sync_ui, refresh_rows) = list.finish_select_all(
+            &lib,
+            &started_lib,
+            list_seq,
+            select_seq,
+            Some(vec![BatchTarget::Book(1), BatchTarget::Book(2)]),
+        );
+        assert!(!sync_ui);
+        assert!(!refresh_rows);
+        assert!(list.selected_keys.is_empty());
     }
 }

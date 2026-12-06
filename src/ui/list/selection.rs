@@ -35,7 +35,7 @@ pub(super) fn to_batch_selection(list: &ListState) -> BatchSelection {
     }
 }
 
-fn from_batch_target(target: BatchTarget) -> ItemKey {
+pub(super) fn from_batch_target(target: BatchTarget) -> ItemKey {
     match target {
         BatchTarget::Book(id) => ItemKey::Book(id),
         BatchTarget::Series(series) => ItemKey::Series(series),
@@ -58,7 +58,7 @@ impl Controller {
             (
                 list.selection_mode,
                 list.selected_keys.len() as i32,
-                list.batch_busy,
+                list.selection_busy(),
             )
         };
         let library = self.window.global::<Library>();
@@ -70,10 +70,11 @@ impl Controller {
     pub(in crate::ui) fn clear_selection(self: &Rc<Self>) {
         let had = {
             let mut list = self.list.borrow_mut();
-            let had = list.selection_mode || !list.selected_keys.is_empty();
+            let had =
+                list.selection_mode || !list.selected_keys.is_empty() || list.selection_busy();
             list.selection_mode = false;
             list.selected_keys.clear();
-            list.select_all_seq += 1;
+            list.cancel_select_all();
             list.batch_busy = false;
             had
         };
@@ -91,7 +92,7 @@ impl Controller {
                 return;
             }
             list.selection_mode = !list.selection_mode;
-            list.select_all_seq += 1;
+            list.cancel_select_all();
             if !list.selection_mode {
                 list.selected_keys.clear();
             }
@@ -117,7 +118,7 @@ impl Controller {
             let Some(key) = list.items.get(index).map(super::Item::key) else {
                 return;
             };
-            list.select_all_seq += 1;
+            list.cancel_select_all();
             if !list.selected_keys.remove(&key) {
                 list.selected_keys.insert(key);
             }
@@ -163,17 +164,13 @@ impl Controller {
 
     fn select_items_matching(self: &Rc<Self>, query: QueryParams, grouped: bool) {
         let current = self.state.library();
-        let Some((library, list_seq, select_seq)) = ({
-            let mut list = self.list.borrow_mut();
-            list.active_library(&current).map(|library| {
-                list.selection_mode = true;
-                list.select_all_seq += 1;
-                (library, list.seq, list.select_all_seq)
-            })
-        }) else {
+        let Some((library, list_seq, select_seq)) =
+            self.list.borrow_mut().begin_select_all(&current)
+        else {
             return;
         };
         let expected = Arc::clone(&library);
+        self.sync_selection_ui();
         self.load_collections();
         background(
             &self.state,
@@ -183,34 +180,24 @@ impl Controller {
                 crate::library::list_item_keys(&conn, &list_query, grouped).map_err(crate::internal)
             },
             move |c, result| {
-                let current = c.state.library();
-                if !Arc::ptr_eq(&current, &expected) {
-                    return;
-                }
-                let Ok(targets) = result else {
-                    if let Err(err) = result {
+                let targets = match result {
+                    Ok(targets) => Some(targets),
+                    Err(err) => {
                         eprintln!("hayate-library: 全件選択の対象を取得できません: {err}");
+                        None
                     }
-                    return;
                 };
-                {
-                    let mut list = c.list.borrow_mut();
-                    if list.select_all_seq != select_seq
-                        || list.seq != list_seq
-                        || !list.selection_mode
-                        || list
-                            .active_library(&current)
-                            .is_none_or(|active| !Arc::ptr_eq(&active, &expected))
-                    {
-                        return;
-                    }
-                    list.selected_keys.clear();
-                    for target in targets {
-                        list.selected_keys.insert(from_batch_target(target));
-                    }
+                let current = c.state.library();
+                let (sync_ui, refresh_rows) = c
+                    .list
+                    .borrow_mut()
+                    .finish_select_all(&current, &expected, list_seq, select_seq, targets);
+                if sync_ui {
+                    c.sync_selection_ui();
                 }
-                c.sync_selection_ui();
-                c.grid.borrow().refresh_materialized_rows();
+                if refresh_rows {
+                    c.grid.borrow().refresh_materialized_rows();
+                }
             },
         );
     }
@@ -232,6 +219,9 @@ impl Controller {
         let current = self.state.library();
         let (library, targets) = {
             let list = self.list.borrow();
+            if list.selection_busy() || list.selected_keys.is_empty() {
+                return;
+            }
             let Some(library) = list.active_library(&current) else {
                 return;
             };
@@ -255,7 +245,7 @@ impl Controller {
         let current = self.state.library();
         let Some((library, targets)) = ({
             let mut list = self.list.borrow_mut();
-            if list.batch_busy || list.selected_keys.is_empty() {
+            if list.selection_busy() || list.selected_keys.is_empty() {
                 return;
             }
             list.active_library(&current).map(|library| {
