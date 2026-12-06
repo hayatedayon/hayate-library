@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use slint::{ComponentHandle, Model};
 
@@ -121,7 +121,7 @@ struct Series {
 
 /// シリーズを開く前の一覧
 struct ParentView {
-    library: Option<Arc<crate::OpenLibrary>>,
+    library: Option<Weak<crate::OpenLibrary>>,
     items: ItemPages,
     total: usize,
     content_y: f32,
@@ -142,8 +142,9 @@ pub(super) enum DuplicateLoadOutcome {
 }
 
 pub struct ListState {
-    /// いま表示している一覧を読み込んだライブラリ。切り替え途中の一覧に対する一括操作を防ぐ
-    library: Option<Arc<crate::OpenLibrary>>,
+    /// いま表示している一覧を読み込んだライブラリへの弱参照。
+    /// 切り替え途中の一覧に対する一括操作を防ぎつつ、ライブラリ削除時の DB クローズを妨げない
+    library: Option<Weak<crate::OpenLibrary>>,
     items: ItemPages,
     total: usize,
     query: String,
@@ -182,7 +183,7 @@ pub struct ListState {
     /// 読み込み直したときに置き換わった前の一覧。読み込みの後の手続き (`then`) の間だけ持つ
     replaced: ItemPages,
     replaced_total: usize,
-    replaced_library: Option<Arc<crate::OpenLibrary>>,
+    replaced_library: Option<Weak<crate::OpenLibrary>>,
     /// 読み込み直した後に呼ぶ手続きと、その読み込みの seq
     then: Option<(u64, Then)>,
 }
@@ -394,12 +395,13 @@ impl ListState {
 
     /// 表示中の一覧のライブラリを更新する。別のライブラリへ切り替わった場合は
     /// 旧ライブラリの選択状態も同時に破棄し、画面の選択表示を直す必要があれば true を返す
-    pub(super) fn set_displayed_library(&mut self, next: Arc<crate::OpenLibrary>) -> bool {
+    pub(super) fn set_displayed_library(&mut self, next: &Arc<crate::OpenLibrary>) -> bool {
         let same = self
             .library
             .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(prev, &next));
-        self.library = Some(next);
+            .and_then(Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, next));
+        self.library = Some(Arc::downgrade(next));
         if !same {
             let had =
                 self.selection_mode || !self.selected_keys.is_empty() || self.selection_busy();
@@ -418,8 +420,8 @@ impl ListState {
         &self,
         current: &Arc<crate::OpenLibrary>,
     ) -> Option<Arc<crate::OpenLibrary>> {
-        let displayed = self.library.as_ref()?;
-        Arc::ptr_eq(displayed, current).then(|| Arc::clone(displayed))
+        let displayed = self.library.as_ref()?.upgrade()?;
+        Arc::ptr_eq(&displayed, current).then_some(displayed)
     }
 
     pub(super) fn drop_incomplete_duplicates(&mut self) {
@@ -492,7 +494,8 @@ impl ListState {
         parent
             .library
             .as_ref()
-            .is_some_and(|lib| Arc::ptr_eq(lib, current))
+            .and_then(Weak::upgrade)
+            .is_some_and(|lib| Arc::ptr_eq(&lib, current))
     }
 
     /// 退避しておいた親一覧を復元する。世代を進めて古いシリーズ・ページ取得結果を無効にし、
@@ -848,7 +851,7 @@ mod tests {
         assert!(list.active_library(&lib_a).is_none());
 
         // ライブラリ A の一覧を表示した後は A を返す
-        list.library = Some(Arc::clone(&lib_a));
+        list.library = Some(Arc::downgrade(&lib_a));
         assert!(list
             .active_library(&lib_a)
             .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_a)));
@@ -861,7 +864,7 @@ mod tests {
         assert!(list.active_library(&lib_b).is_none());
 
         // B の一覧を読み込み終えると B を返す
-        list.library = Some(Arc::clone(&lib_b));
+        list.library = Some(Arc::downgrade(&lib_b));
         assert!(list
             .active_library(&lib_b)
             .is_some_and(|lib| Arc::ptr_eq(&lib, &lib_b)));
@@ -878,12 +881,14 @@ mod tests {
         let lib_a = env.state.library();
 
         let mut list = test_list();
-        assert!(!list.set_displayed_library(Arc::clone(&lib_a)));
+        assert!(!list.set_displayed_library(&lib_a));
+        // 弱参照で保持するため、ライブラリ削除時に DB 接続を閉じられる
+        assert_eq!(Arc::strong_count(&lib_a), 2);
         list.selection_mode = true;
         list.selected_keys.insert(ItemKey::Book(1));
 
         // 同じライブラリの再読み込み (検索や絞り込みなど) では選択を保つ
-        assert!(!list.set_displayed_library(Arc::clone(&lib_a)));
+        assert!(!list.set_displayed_library(&lib_a));
         assert!(list.selection_mode);
         assert!(list.selected_keys.contains(&ItemKey::Book(1)));
 
@@ -893,7 +898,7 @@ mod tests {
         env.add_and_scan(&root_b);
         let lib_b = env.state.library();
 
-        assert!(list.set_displayed_library(Arc::clone(&lib_b)));
+        assert!(list.set_displayed_library(&lib_b));
         assert!(!list.selection_mode);
         assert!(list.selected_keys.is_empty());
         assert!(list
@@ -917,7 +922,7 @@ mod tests {
         let lib_b = env.state.library();
 
         let mut list = test_list();
-        list.replaced_library = Some(Arc::clone(&lib_a));
+        list.replaced_library = Some(Arc::downgrade(&lib_a));
         list.save_parent(0.0, 0);
         let parent = list.parent.take().unwrap();
 
@@ -990,7 +995,7 @@ mod tests {
         let lib = env.state.library();
 
         let mut list = test_list();
-        list.library = Some(Arc::clone(&lib));
+        list.library = Some(Arc::downgrade(&lib));
         list.seq = 2;
         list.loaded_seq = 2;
         assert!(list.can_select_displayed_cards(&lib));
@@ -1027,7 +1032,7 @@ mod tests {
         let lib = env.state.library();
 
         let mut list = test_list();
-        list.library = Some(Arc::clone(&lib));
+        list.library = Some(Arc::downgrade(&lib));
         list.selection_mode = true;
         list.selected_keys.insert(ItemKey::Book(1));
         assert!(!list.selection_busy());

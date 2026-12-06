@@ -1,7 +1,7 @@
 //! 一覧の読み込み (ページごとの読み込み・続きの読み込み・入れ替え) と、一覧のまわりの表示。
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 
@@ -105,11 +105,10 @@ impl Controller {
                 let seq = list.seq;
                 list.then = then.map(|then| (seq, then));
                 let next_library = self.state.library();
-                if list
-                    .library
-                    .as_ref()
-                    .is_some_and(|prev| !Arc::ptr_eq(prev, &next_library))
-                {
+                if list.library.as_ref().is_some_and(|prev| {
+                    prev.upgrade()
+                        .is_none_or(|lib| !Arc::ptr_eq(&lib, &next_library))
+                }) {
                     cleared_selection |= list.selection_mode
                         || !list.selected_keys.is_empty()
                         || list.selection_busy();
@@ -119,8 +118,11 @@ impl Controller {
                 }
                 next_library
             } else {
+                let Some(library) = list.library.as_ref().and_then(Weak::upgrade) else {
+                    return;
+                };
                 list.loading_more = true;
-                list.library.clone().unwrap_or_else(|| self.state.library())
+                library
             };
             let offset = if append { list.items.len() as i64 } else { 0 };
             let (query, grouped, seq) = query_for(&list, offset);
@@ -202,7 +204,7 @@ impl Controller {
                     list.replaced_total = 0;
                     list.replaced_library = None;
                 }
-                cleared_selection = list.set_displayed_library(loaded_library);
+                cleared_selection = list.set_displayed_library(&loaded_library);
                 list.loaded_seq = seq;
             }
             if let Some(total) = total {
@@ -247,12 +249,15 @@ impl Controller {
         let (requests, evicted, library) = {
             let mut list = self.list.borrow_mut();
             let (requests, evicted) = list.plan_visible_page_refetches();
-            let library = list.library.clone().unwrap_or_else(|| self.state.library());
+            let library = list.library.as_ref().and_then(Weak::upgrade);
             (requests, evicted, library)
         };
         if evicted {
             crate::memory::release_freed();
         }
+        let Some(library) = library else {
+            return;
+        };
         for (page, query, grouped, seq) in requests {
             let library = Arc::clone(&library);
             background(
