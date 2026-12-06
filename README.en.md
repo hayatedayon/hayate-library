@@ -77,6 +77,8 @@ The app uses [Slint](https://slint.dev) to draw the interface and can use softwa
    - If Hayate Reader is available, the button changes to **Open in Hayate Reader**.
    - For books other than ZIP files, press **Open in another app** next to it to use your system’s default app.
 
+Find the app version in the **About** tab in Settings and use **Copy for report** to copy the details for a bug report.
+
 ### [User guide](docs/en/usage.md)
 
 <details>

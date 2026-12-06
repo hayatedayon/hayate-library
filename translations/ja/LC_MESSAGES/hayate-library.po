@@ -459,6 +459,12 @@ msgstr "保存してスキャン"
 msgid "Add library"
 msgstr "ライブラリを追加"
 
+msgid "Copy for report"
+msgstr "報告用にコピー"
+
+msgid "Copied to the clipboard."
+msgstr "コピーしました"
+
 msgid "Licenses"
 msgstr "ライセンス"
 

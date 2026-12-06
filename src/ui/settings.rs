@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use super::version_report;
 use super::{
     background, error_status, no_status, status, Controller, LibraryEntry, LicenseChunk, Messages,
     Prefs, StatusKind, Theme,
@@ -37,6 +38,19 @@ pub struct SettingsState {
 impl Controller {
     pub(super) fn wire_settings(self: &Rc<Self>) {
         let prefs = self.window.global::<Prefs>();
+        let label = concat!("Hayate Library ", env!("CARGO_PKG_VERSION"));
+        prefs.set_version_label(label.into());
+        background(
+            &self.state,
+            |_| {
+                version_report::report_line(
+                    label,
+                    &version_report::os_name(),
+                    std::env::consts::ARCH,
+                )
+            },
+            |c, report| c.window.global::<Prefs>().set_version_report(report.into()),
+        );
         let weak = Rc::downgrade(self);
         let this = move || weak.upgrade();
 

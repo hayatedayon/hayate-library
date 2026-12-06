@@ -1,5 +1,5 @@
 // 設定: 上のタブで区分に分ける。一般 (表示言語・テーマ)・ライブラリ (登録したライブラリ・追加・縮小した
-// 表紙を残すか)・同期 (端末間)・データ (本棚の管理・書き出し・重複の候補)・情報 (ライセンス)。
+// 表紙を残すか)・同期 (端末間)・データ (本棚の管理・書き出し・重複の候補)・情報 (版・ライセンス)。
 //
 // 表示言語と表紙の設定は、押した時点で効く (保存ボタンは、確かめてスキャンする要がある
 // ライブラリの場所のためのもの)。初回起動 (Prefs.first-run) は、ライブラリの場所を保存する
@@ -16,6 +16,50 @@ component Section inherits VerticalLayout {
     spacing: 8px;
     // 窓の高さは中身に合わせないので、余った高さを段の間に配らず、上に詰める
     alignment: start;
+}
+
+component AboutSection inherits Section {
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Label {
+            text: Prefs.version-label;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+        AppButton {
+            text: @tr("Copy for report");
+            enabled: Prefs.version-report != "";
+            clicked => {
+                report.select-all();
+                report.copy();
+                copied.running = false;
+                copied.running = true;
+            }
+
+            // Slint の入力欄が持つ、OS 共通のコピー操作を使う。
+            report := TextInput {
+                text: Prefs.version-report;
+                visible: false;
+            }
+        }
+    }
+    if copied.running: StatusText {
+        text: @tr("Copied to the clipboard.");
+        is-ok: true;
+    }
+    HorizontalLayout {
+        alignment: start;
+        AppButton {
+            text: @tr("Licenses");
+            clicked => { Prefs.open-licenses(); }
+        }
+    }
+    copied := Timer {
+        interval: 4s;
+        running: false;
+        triggered => { self.running = false; }
+    }
 }
 
 component LibraryRow inherits Rectangle {
@@ -433,15 +477,8 @@ export component SettingsDialog inherits Rectangle {
                     }
                 }
 
-                // ---- 情報: ライセンス ----
-                if root.tab == 4: HorizontalLayout {
-                    alignment: start;
-                    spacing: 8px;
-                    AppButton {
-                        text: @tr("Licenses");
-                        clicked => { Prefs.open-licenses(); }
-                    }
-                }
+                // ---- 情報: 版・ライセンス ----
+                if root.tab == 4: AboutSection {}
             }
         }
 

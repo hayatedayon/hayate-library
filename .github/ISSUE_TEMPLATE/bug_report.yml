@@ -50,6 +50,9 @@ body:
     id: version
     attributes:
       label: Hayate Library のバージョン / Version
+      description: |
+        設定の「情報」タブでバージョンを確認し、「報告用にコピー」でコピーした情報をこの欄に貼り付けられます。
+        Find the version in Settings under “About”, then click “Copy for report” and paste the result here.
       placeholder: "0.1.0"
     validations:
       required: true
