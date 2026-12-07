@@ -367,7 +367,10 @@ jobs:
           test -f "$dmg"
           mount="$RUNNER_TEMP/smoke/mount"
           mkdir -p "$mount" "$RUNNER_TEMP/out"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          # 配布用 dmg の使用許諾で入力を求められるため、起動確認用の一時イメージに変換する。
+          image="$RUNNER_TEMP/smoke/package.cdr"
+          hdiutil convert "$dmg" -format UDTO -o "$image"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$image"
           trap 'hdiutil detach "$mount"' EXIT
           app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print)
           test -d "$app"
