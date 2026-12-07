@@ -137,13 +137,14 @@ Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.
 
 For an agent-authored commit, leave one blank line before the co-author line at the end of the message and use the name of the model that actually wrote it.
 If several agents contributed, add a line for each.
+For Claude, use the model name as displayed, including its leading `Claude`, as in `Claude Opus 5.5`.
 
 | Agent | Co-author line | Example model name |
 | --- | --- | --- |
-| Claude (Claude Code) | `Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>` | `Claude Opus 5.5` |
-| Codex | `Co-Authored-By: <モデル名> (Codex) <noreply@openai.com>` | `GPT-6.2-Sol` |
-| Antigravity | `Co-Authored-By: <モデル名> (Antigravity) <noreply@google.com>` | `Gemini 4 Neon` |
-| OpenCode | `Co-Authored-By: <モデル名> (OpenCode) <noreply@opencode.ai>` | `Qwen3.8-Flash-Next` |
+| Claude (Claude Code) | `Co-Authored-By: <model> <noreply@anthropic.com>` | `Claude Opus 5.5` |
+| Codex | `Co-Authored-By: <model> (Codex) <noreply@openai.com>` | `GPT-6.2-Sol` |
+| Antigravity | `Co-Authored-By: <model> (Antigravity) <noreply@google.com>` | `Gemini 4 Neon` |
+| OpenCode | `Co-Authored-By: <model> (OpenCode) <noreply@opencode.ai>` | `Qwen3.8-Flash-Next` |
 
 ## Release notes
 
