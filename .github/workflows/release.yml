@@ -4,7 +4,7 @@ on:
   push:
     tags:
       - 'v*'
-  # 手で動かすと、リリースを公開せずに、インストーラをワークフローの成果物として作る。
+  # 手で動かすと、配布物を成果物として作り、macOS の起動を確かめる。リリースは公開しない。
   workflow_dispatch:
 
 # リリースの実行は取り消さない。成果物がそのままリリースになる。
@@ -20,7 +20,7 @@ env:
 
 jobs:
   # CI (e2e を含めて OS ごとに最長 35 分) とインストーラのビルドは並べて動かし、公開だけが
-  # 両方を待つ。main で CI を通ったコミットにタグを付けるので、ここで CI が落ちてビルドが
+  # 両方に加え、配布する dmg の起動確認を待つ。main で CI を通ったコミットにタグを付けるので、ここで CI が落ちてビルドが
   # 無駄になることは少なく、順に待つより早くリリースできる。
   #
   # リポジトリが非公開の間は、Actions の時間の枠を使わないよう、タグを push しても何も
@@ -121,12 +121,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev build-essential file
 
-      # インストーラを作る道具は、ビルドごとに固定した版をインストールする。
-      - name: Install packaging tools
+      - name: Select release package formats
+        id: packages
         shell: bash
         run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          rpm=false
+          case "$RUNNER_OS" in
+            Linux) formats=appimage ;;
+            Windows) formats= ;;
+            macOS) formats=dmg ;;
+          esac
+          # 試しのビルドでも、アプリの版にプレリリースの印があればインストーラを省く。
+          if [[ "$version" != *-* ]]; then
+            case "$RUNNER_OS" in
+              Linux) formats=deb,appimage; rpm=true ;;
+              Windows) formats=nsis,wix ;;
+            esac
+          fi
+          echo "formats=$formats" >> "$GITHUB_OUTPUT"
+          echo "rpm=$rpm" >> "$GITHUB_OUTPUT"
+
+      # インストーラを作る道具は、ビルドごとに固定した版をインストールする。
+      - name: Install packaging tools
+        if: steps.packages.outputs.formats != ''
+        shell: bash
+        env:
+          PACKAGE_RPM: ${{ steps.packages.outputs.rpm }}
+        run: |
           cargo install --locked cargo-packager@0.11.8
-          if [ "$RUNNER_OS" = Linux ]; then cargo install --locked cargo-generate-rpm@0.21.0; fi
+          if [ "$PACKAGE_RPM" = true ]; then cargo install --locked cargo-generate-rpm@0.21.0; fi
 
       - name: Build the app
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -145,20 +170,17 @@ jobs:
             sha256sum --check
           install -D -m 0755 "$apprun" "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
 
-      # Linux は deb と AppImage、Windows は NSIS (.exe) と WiX (.msi)、macOS は dmg。
       - name: Package the app
+        if: steps.packages.outputs.formats != ''
         shell: bash
+        env:
+          FORMATS: ${{ steps.packages.outputs.formats }}
         run: |
           set -euo pipefail
-          case "$RUNNER_OS" in
-            Linux) formats=deb,appimage ;;
-            Windows) formats=nsis,wix ;;
-            macOS) formats=dmg ;;
-          esac
-          cargo packager --release --target ${{ matrix.target }} --formats "$formats"
+          cargo packager --release --target ${{ matrix.target }} --formats "$FORMATS"
 
       - name: Package the rpm (Linux)
-        if: runner.os == 'Linux'
+        if: steps.packages.outputs.rpm == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -271,16 +293,20 @@ jobs:
           }
           case "$RUNNER_OS" in
             Linux)
-              add "$PACKAGES/*.deb" "$stem.deb"
-              add "$PACKAGES/*.rpm" "$stem.rpm"
+              if [[ "$version" != *-* ]]; then
+                add "$PACKAGES/*.deb" "$stem.deb"
+                add "$PACKAGES/*.rpm" "$stem.rpm"
+              fi
               add "$PACKAGES/*.AppImage" "$stem.AppImage"
               add "$PACKAGES/*-portable.tar.gz" "$stem-portable.tar.gz"
               add "$PACKAGES/licenses/BUNDLED_LIBRARIES.txt" "BUNDLED_LIBRARIES.txt"
               add "$PACKAGES/licenses/*-appimage-sources.tar" "$stem-appimage-sources.tar"
               ;;
             Windows)
-              add "$PACKAGES/*.msi" "$stem-setup.msi"
-              add "$PACKAGES/*.exe" "$stem-setup.exe"
+              if [[ "$version" != *-* ]]; then
+                add "$PACKAGES/*.msi" "$stem-setup.msi"
+                add "$PACKAGES/*.exe" "$stem-setup.exe"
+              fi
               add "$PACKAGES/*-portable.zip" "$stem-portable.zip"
               ;;
             macOS)
@@ -304,6 +330,95 @@ jobs:
           # 手で動かして作ったものは、その日のうちに確かめる (非公開の間は保存の枠を埋めない)
           retention-days: 1
           path: ${{ steps.assets.outputs.paths }}
+
+  macos-smoke:
+    name: macOS startup (${{ matrix.name }})
+    needs: build
+    if: ${{ !failure() && !cancelled() && needs.build.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-arm64
+          - os: macos-15-intel
+            name: macos-x64
+
+    steps:
+      - name: Checkout package version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Download the dmg from this build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hayate-library-${{ matrix.name }}
+          path: ${{ runner.temp }}/macos-package
+
+      - name: Copy the app out of the dmg
+        run: |
+          set -euo pipefail
+          dmg=$(find "$RUNNER_TEMP/macos-package" -type f -name '*.dmg' -print)
+          test -f "$dmg"
+          mount="$RUNNER_TEMP/smoke/mount"
+          mkdir -p "$mount" "$RUNNER_TEMP/out"
+          # 配布用 dmg の使用許諾で入力を求められるため、起動確認用の一時イメージに変換する。
+          image="$RUNNER_TEMP/smoke/package.cdr"
+          hdiutil convert "$dmg" -format UDTO -o "$image"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print)
+          test -d "$app"
+          target="$RUNNER_TEMP/smoke/$(basename "$app")"
+          ditto "$app" "$target"
+          printf 'APP=%s\n' "$target" >> "$GITHUB_ENV"
+
+      - name: Check the version in Info.plist
+        run: |
+          set -euo pipefail
+          plist="$APP/Contents/Info.plist"
+          for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
+            printf '%s = %s\n' "$key" "$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist" 2>/dev/null || echo '(none)')"
+          done
+          sw_vers
+          uname -m
+          expected=$(jq -er '.version' package.json)
+          actual=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::CFBundleShortVersionString ($actual) does not match package.json ($expected)"
+            exit 1
+          fi
+
+      - name: Launch the app and capture the screen
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          exe="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          "$exe" > "$out/app.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 20
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error::The app exited within 20 seconds"
+            cat "$out/app.log"
+            exit 1
+          fi
+          screencapture -x "$out/screen.png" || echo "::warning::screencapture failed"
+          osascript -e 'tell application "System Events" to get name of every window of (every process whose unix id is '"$pid"')' \
+            > "$out/windows.txt" 2>&1 || echo "::warning::Could not list app windows"
+
+      - name: Upload the screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-smoke-${{ matrix.name }}
+          retention-days: 3
+          path: ${{ runner.temp }}/out
 
   # 各プラットフォームの SBOM を、そのプラットフォームの成果物 (インストーラなど) に結び付けて、
   # GitHub の証明 (actions/attest) にする。確かめ方:
@@ -368,6 +483,7 @@ jobs:
       - ci
       - build
       - attest-sbom
+      - macos-smoke
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     # AppImage のソースパッケージだけで、動かすものが約 500 MB ある。

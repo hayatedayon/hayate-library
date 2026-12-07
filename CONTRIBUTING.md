@@ -347,17 +347,11 @@ python3 scripts/landing/build.py [--fonts DokushoUD の woff2 のあるフォル
 
 ## リリース / Releases
 
-メンテナー向けの手順です。 / For maintainers:
+Hayate Reader と Hayate Library は、同じ日に同じ版を公開します。
+公開前の確認と、メンテナーの確認を取ってマージ・タグ付けする手順は、[リリースの手順](docs/RELEASING.md) を参照してください。
+ワークフローが作る本文は仮のもので、公開直後に tsuzuri で書いたリリースノートへ差し替えます。
 
-1. `package.json`・`Cargo.toml` のバージョンを揃えて更新し、`main` にマージします。 / Bump the version in both files and merge to `main`.
-2. `git tag v0.2.0 && git push origin v0.2.0` でタグを push します。 / Push a `v*` tag.
-3. [Release ワークフロー](.github/workflows/release.yml) が CI を再実行し、5 ターゲット（Windows x64・x86、macOS Apple シリコン・Intel、Linux x64）のインストーラ・Windows と Linux の Portable 版（実行ファイルだけの書庫）・`SHA256SUMS.txt`・build provenance・プラットフォームごとの SBOM とその証明（`attest-sbom`）を添えた Release を公開します。タグとバージョンが一致しない場合は、ビルド前に失敗します。 / The Release workflow reruns CI, builds all five targets (Windows x64 and x86, macOS Apple silicon and Intel, Linux x64), and publishes the installers, the portable Windows and Linux archives, checksums and build provenance. It fails before building if the tag does not match the version.
-
-ランナーの `gh release` がタグと同名の下書きを作り、`dist/*` をすべて添付してから公開します。タグ名に `-` があればプレリリースになります。リリースノートは [`.github/release.yml`](.github/release.yml) に従って、Pull Request のラベルごとに自動で分類されます。
-The runner's `gh release` creates a draft titled with the tag, attaches all `dist/*` files, and then publishes it. A tag containing `-` creates a prerelease. Release notes are generated and grouped by pull request label using [`.github/release.yml`](.github/release.yml).
-
-同じタグに下書きや公開済みリリースがある場合は、既存のリリースを変更せずに失敗します。添付や公開の途中で失敗して下書きが残ったときは、内容を確認し、その下書きだけを削除してから再実行してください。
-If the tag already has a draft or published release, the job fails without modifying it. If an upload or publication failure leaves a draft, inspect and delete just that draft before rerunning.
+Hayate Reader and Hayate Library release the same version on the same day. See the [release guide](docs/en/RELEASING.md) for pre-release checks and for getting the maintainer’s confirmation before merging and tagging. The workflow generates a temporary description, which is replaced with the release notes written with tsuzuri immediately after publication.
 
 ## ライセンス / License
 

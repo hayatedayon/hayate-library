@@ -1,0 +1,54 @@
+name: rc を試した報告 / Release candidate feedback
+description: rc を使って気づいたことを知らせる / Share what you noticed while testing a release candidate
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        日本語か英語で書いてください。 / Write in Japanese or English.
+
+  - type: input
+    id: version
+    attributes:
+      label: 試した版 / Version tested
+      placeholder: "0.2.0-rc.1"
+    validations:
+      required: true
+
+  - type: input
+    id: os-cpu
+    attributes:
+      label: OS と CPU / OS and CPU
+      placeholder: Windows 11 (x64), macOS (Apple Silicon), Ubuntu 26.04 (x86_64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 試した手順 / Steps you tried
+      description: ダウンロードしたファイルの名前と、試した手順を書いてください。 / Enter the name of the file you downloaded and the steps you tried.
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 試した結果 / What happened
+      description: 問題が起きた場合は、どの手順で何が起きたかを書いてください。 / If you found a problem, describe what happened and at which step.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動作 / Expected behavior
+      description: その手順でどう動くと思ったかを書いてください。 / Describe what you expected the app to do at that step.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs-screenshots
+    attributes:
+      label: ログ・スクリーンショット（任意） / Logs and screenshots (optional)
+      description: 公開できるログやスクリーンショットがあれば添付してください。 / Attach logs or screenshots if you can share them publicly.
