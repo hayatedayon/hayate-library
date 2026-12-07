@@ -1,11 +1,11 @@
 name: rc を試した報告 / Release candidate feedback
-description: プレリリースを試した結果の報告 / Report what happened when testing a release candidate
+description: rc を使って気づいたことを知らせる / Share what you noticed while testing a release candidate
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        日本語・英語のどちらでも構いません。 / Japanese or English is fine.
+        日本語か英語で書いてください。 / Write in Japanese or English.
 
   - type: input
     id: version
@@ -26,15 +26,16 @@ body:
   - type: textarea
     id: steps
     attributes:
-      label: 何を試しましたか / What did you try
-      description: 使った配布ファイルと、試した手順を書いてください。 / Name the download you used and describe the steps you tried.
+      label: 試した手順 / Steps you tried
+      description: ダウンロードしたファイルの名前と、試した手順を書いてください。 / Enter the name of the file you downloaded and the steps you tried.
     validations:
       required: true
 
   - type: textarea
     id: what-happened
     attributes:
-      label: 何が起きましたか / What happened
+      label: 試した結果 / What happened
+      description: 問題が起きた場合は、どの手順で何が起きたかを書いてください。 / If you found a problem, describe what happened and at which step.
     validations:
       required: true
 
@@ -42,6 +43,7 @@ body:
     id: expected
     attributes:
       label: 期待した動作 / Expected behavior
+      description: その手順でどう動くと思ったかを書いてください。 / Describe what you expected the app to do at that step.
     validations:
       required: true
 
@@ -49,4 +51,4 @@ body:
     id: logs-screenshots
     attributes:
       label: ログ・スクリーンショット（任意） / Logs and screenshots (optional)
-      description: 公開してよいログやスクリーンショットがあれば添付してください。 / Attach any logs or screenshots you can share publicly.
+      description: 公開できるログやスクリーンショットがあれば添付してください。 / Attach logs or screenshots if you can share them publicly.
