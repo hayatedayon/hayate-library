@@ -334,6 +334,7 @@ jobs:
   macos-smoke:
     name: macOS startup (${{ matrix.name }})
     needs: build
+    if: ${{ !failure() && !cancelled() && needs.build.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
