@@ -1895,7 +1895,8 @@ describe("settings sections", () => {
     // OS のクリップボードから、別の入力欄に貼り付ける。
     const search = { label: "検索", role: "TextInput" };
     await app.click(search);
-    const modifier = process.platform === "darwin" ? { meta: true } : { control: true };
+    // Slint の control は macOS では Command に当たる。
+    const modifier = { control: true };
     try {
       await app.press("v", modifier);
       const clipboard = (await app.find(search)).value;
