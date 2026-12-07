@@ -182,12 +182,14 @@ node scripts/agent/app.js stop
 - テストは Rust が各モジュールの `#[cfg(test)]`、画面の通しの確認が `e2e/`。変更に合わせて追加・更新する。
 - `src/ui/` では、画面のスレッドの値（`RefCell`）を借りたまま Slint の値を触らない（`ListView` がモデルを読みに来て、二重に借りることになる）。借りる範囲をブロックで閉じてから `notify` や `set_*` を呼ぶ。
 - Rust 1.96（`Cargo.toml` の `rust-version` と CI の msrv ジョブを揃える）。Node.js 26 以上（道具と e2e のため。`.node-version` も 26）。
-- 日本語の文書（`README.md`・`CONTRIBUTING.md`・`docs/*.md`・紹介のページの文言など）を書く・直すときは [tsuzuri](https://github.com/MaryCache/tsuzuri)（スキル）で行う。新しく書く文章は「書く」、既存の文章の直しは「人の文を読む」の手順に従う。文をまとめて書いてから記録せず、一文ずつ執筆意図を先に決める。言い回しの硬さは読み手で決める（README のような利用者向けは「読める」「使える」のような平易な言い方、仕様や手順は正確さを優先。一律に「〜することができる」「使用できる」にそろえない）。言い回しの推敲（yomiyasu）は tsuzuri の手順の中で行い、yomiyasu だけで済ませない。tsuzuri の記録（`*.tsuzuri/`）はコミットしない。英語の文書は、日本語版の内容に合わせる。
-- `main` に入るコミット（作業ブランチをまとめたものと、`main` に直接積むもの）のメッセージは、リポジトリの外のフォルダに置いた下書きのファイル（例: `commit-msg.md`）を tsuzuri で書いて使い、tsuzuri がその隣に作る記録（`commit-msg.md.tsuzuri/`）もリポジトリの外に残す。
-- 作業ブランチの途中のコミット（後でまとめるもの）のメッセージは、tsuzuri で書かなくてよい。
+- 日本語の文書（`README.md`・`CONTRIBUTING.md`・`docs/*.md`・紹介のページの文言など）を書く・直すときは [tsuzuri](https://github.com/MaryCache/tsuzuri)（スキル）で行う。新しく書く文章は「書く」、既存の文章の直しは「人の文を読む」の手順に従う。文をまとめて書いてから記録せず、一文ずつ執筆意図を先に決める。言い回しの硬さは読み手で決める（README のような利用者向けは「読める」「使える」のような平易な言い方、仕様や手順は正確さを優先。一律に「〜することができる」「使用できる」にそろえない）。言い回しの推敲（yomiyasu）は tsuzuri の手順の中で行い、yomiyasu だけで済ませない。tsuzuri の記録（`*.tsuzuri/`）はコミットしない。
+- 英語の文書は日本語が固まってから書き、節・項目・条件をそろえ、両言語を同じ変更で更新する。突き合わせの手順は [リリースの手順](docs/RELEASING.md) の「英語の文書」に従う。
+- 利用者に見える変更を含む PR では、`README.md` と `README.en.md` の両方を更新する。
+- 開発の手順、アーキテクチャの図や表、CI のジョブの表は [CONTRIBUTING.md](CONTRIBUTING.md) に置く。
+- 構成、開発コマンド、CI のジョブを変えたら、[CONTRIBUTING.md](CONTRIBUTING.md) を更新する。
 
-## コミットと PR
+## リリースとコミット
 
-- [Conventional Commits](https://www.conventionalcommits.org/ja/v1.0.0/)（`feat:`・`fix:`・`docs:` …）。
-- 利用者に見える変更は `README.md` と `README.en.md` の**両方**を更新する。開発の手順・アーキテクチャの図とファイルの一覧・CI のジョブの表は `CONTRIBUTING.md` にある（README には置かない）。構成・コマンド・ジョブを変えたらそちらを直す。
-- バージョンを上げるときは `package.json`・`Cargo.toml` の 2 か所を揃える（ずれているとリリースがビルド前に失敗する。`package-lock.json` と `Cargo.lock` の自分の版も合わせる）。プレリリースの印は `0.1.0-1` のように数字だけにする（Hayate Reader の Windows の MSI が数字以外の印を受け付けないので、同じ版にそろえる）。
+- リリース、コミットメッセージ、リリースノートの作業の前に [リリースの手順](docs/RELEASING.md) を読む。
+- すべてのコミットメッセージを tsuzuri で書き、記録はリポジトリの外に残す。
+- プレリリースのタグは `vX.Y.Z-rc.N` とし、MSI・NSIS・deb・rpm インストーラは作らない。
