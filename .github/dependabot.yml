@@ -3,53 +3,92 @@ updates:
   # いつもの更新をまとめて、パッケージごとにプルリクエストを開かないようにする。
   # セキュリティの更新はクールダウンで遅らせない。npm の依存は無い (Node は道具と e2e だけ)。
   #
-  # メジャー更新と Slint の更新は、このプルリクエストに入れず、Dependabot にも任せない
-  # (ignore)。入れると 1 つずつプルリクエストが立ち、そのたびに CI が (Windows・macOS を含めて)
-  # まるごと動く。手元で 1 つずつ上げる: `npm run deps:update` が、範囲の外にある新しい版の
-  # 一覧を最後に出す (CONTRIBUTING.md の「依存の更新」)。
+  # 頻度は毎週 (月曜 9 時 JST)。minor と patch の更新は、CI success (e2e を含む) が通ったら
+  # .github/workflows/dependabot-auto-merge.yml が自動でマージする。落ちたものは自動では
+  # マージされず、人が直すか調べる (RELEASING.md の「Dependabot の PR」)。
+  #
+  # メジャー更新と Slint の minor 更新は、依存の種類ごとに 1 つの `<種類>-major-review` グループ
+  # (Slint は `slint-review`) にまとめて開かせる (まとめないと、1 つずつプルリクエストが立ち、
+  # そのたびに CI が Windows・macOS を含めてまるごと動く)。名前が `-review` で終わるグループは
+  # 確認の要るプルリクエストで、dependabot-auto-merge.yml は自動でマージしない。人が変更履歴と
+  # 破壊的変更を読み、作業ブランチで 1 つずつ上げて、プルリクエストは閉じる (`npm run deps:update`
+  # が、範囲の外にある新しい版の一覧を最後に出す。CONTRIBUTING.md の「依存の更新」)。
+  # グループの割り当ては、1 つの依存が複数のグループに当たると最初のグループに入り、`exclude-patterns`
+  # に当たる依存はそのグループから外れ、どのグループにも当たらない更新は個別のプルリクエストになる
+  # (GitHub の dependabot.yml の options reference の groups)。Slint の patch はどのグループにも
+  # 入れず、個別のプルリクエストとして自動でマージする。open-pull-requests-limit は、cargo の 3 つの
+  # グループと Slint の patch の個別のプルリクエストが同時に開けるように 4 にする (グループの
+  # プルリクエストを 1 つと数えるかは、文書に書かれていないので確かめていない)。
   #
   # Slint (slint・slint-build) は Cargo.toml で `=` に固定してある (winit のウィンドウを直接
   # 触るため。上げるときは画面を確かめる)。dependabot-core の cargo の requirements_updater.rb は、
   # `=` の固定を新しい版に書き換える (`=1.19.0` → `=1.20.0`) ので、何もしなければ Slint の
   # マイナー更新が、まとめのプルリクエストに混ざる。Slint のマイナー更新は rust-version を
-  # 上げることが多く (1.19 は 1.95)、msrv のジョブも落ちるので、マイナーとメジャーは ignore
-  # する (パッチは通す)。Dependabot が `=` の固定をどう解決するかは、実際に動かして確かめていない
+  # 上げることが多く (1.19 は 1.95)、msrv のジョブも落ちるので、`slint-review` に分ける
+  # (パッチは通す)。Dependabot が `=` の固定をどう解決するかは、実際に動かして確かめていない
   # (公開前で動かせない)。Slint の新しい版は `npm run deps:update` が出す。
-  # 脆弱性の警告 (Dependabot alerts) は、この設定に関係なく出る。セキュリティ更新のプルリクエストに
-  # ignore が効くかは、公式の文書に書かれていないので確かめていない。
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Tokyo
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 2
-    ignore:
-      - dependency-name: '*'
-        update-types:
-          - version-update:semver-major
-      - dependency-name: slint
-        update-types:
-          - version-update:semver-minor
-      - dependency-name: slint-build
-        update-types:
-          - version-update:semver-minor
+    commit-message:
+      prefix: build
+      include: scope
+    open-pull-requests-limit: 4
     groups:
       cargo:
         patterns:
           - '*'
+        exclude-patterns:
+          - slint
+          - slint-build
         update-types:
           - minor
           - patch
+      cargo-major-review:
+        patterns:
+          - '*'
+        exclude-patterns:
+          - slint
+          - slint-build
+        update-types:
+          - major
+      slint-review:
+        patterns:
+          - slint
+          - slint-build
+        update-types:
+          - minor
+          - major
+
 
   # Actions はコミットの SHA で固定してあるので、これが最新に保つ。
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Tokyo
     cooldown:
       default-days: 7
+    commit-message:
+      prefix: build
+      include: scope
     groups:
       github-actions:
         patterns:
           - '*'
+        update-types:
+          - minor
+          - patch
+      github-actions-major-review:
+        patterns:
+          - '*'
+        update-types:
+          - major
