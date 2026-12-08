@@ -114,7 +114,7 @@ npm run check   # cargo fmt --check → clippy → cargo test → 同梱のフ�
 - 変更したら `npm run check` を通すこと。個別には `npm run lint` / `npm test`（どちらも cargo を呼ぶ。npm の依存は無い）。
 - `npm run build`（`cargo build --release` の後に `cargo packager --release`。deb・AppImage・NSIS・WiX・dmg。rpm は `cargo generate-rpm`）はインストーラの作成。UI の確認に使わない。
 - 依存のライセンスと脆弱性は `cargo deny check`。
-- 依存の更新は `npm run deps:update`（`scripts/deps/update.js`。`cargo update` → `npm run licenses` → `npm run check` の後に、範囲の外にある新しい版（Slint は `=` で固定してあるので、ここで見る）と `cargo deny check` を表示する。`--no-check` で最後の `npm run check` を飛ばす）。メジャー更新と Slint は 1 つずつ別のコミットで（CONTRIBUTING.md の「依存の更新」）。
+- 依存の更新は `npm run deps:update`（`scripts/deps/update.js`。`cargo update` → `npm run licenses` → `npm run check` の後に、範囲の外にある新しい版（Slint は `=` で固定してあるので、ここで見る）と `cargo deny check` を表示する。`--no-check` で最後の `npm run check` を飛ばす）。メジャー更新と Slint は 1 つずつ別のコミットで（CONTRIBUTING.md の「依存の更新」）。Dependabot は毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新と Slint の minor 以上の更新は `-review` で終わるグループの確認用の PR（自動ではマージされない。Slint の patch は自動でマージされる）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。
 - 依存（`Cargo.lock`）を変えたら `npm run licenses` で `THIRD_PARTY_LICENSES.txt` を作り直してコミットする（インストーラに同梱する。CI の `npm run licenses:check` が照合する）。ライセンスのファイルを含まないクレートは `scripts/licenses/vendored/` と `generate.js` の `VENDORED_CRATE_LICENSES` に足す。
 - 初回起動の確認は `node scripts/agent/app.js start --first-run`（下の「動作確認」）。
 - 生成物には触らない: `THIRD_PARTY_LICENSES.txt`（`npm run licenses` で作る）・`target/`・`site/`（`scripts/landing/build.py` で作る）・`.agent-run/`（動作確認の道具が使う）。同梱のフォント（`ui/fonts/DokushoUD/`）も手で書き換えない（`scripts/fonts/dokusho-ud.js` が取る）。
@@ -191,5 +191,5 @@ node scripts/agent/app.js stop
 ## リリースとコミット
 
 - リリース、コミットメッセージ、リリースノートの作業の前に [リリースの手順](docs/RELEASING.md) を読む。
-- すべてのコミットメッセージを tsuzuri で書き、記録はリポジトリの外に残す。
+- すべてのコミットメッセージを tsuzuri で書き、記録はリポジトリの外に残す（Dependabot のコミットと自動マージのコミットは、docs/RELEASING.md の「Dependabot の PR」の例外）。
 - プレリリースのタグは `vX.Y.Z-rc.N` とし、MSI・NSIS・deb・rpm インストーラは作らない。
