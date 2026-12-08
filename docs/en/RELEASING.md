@@ -126,10 +126,10 @@ Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.
 | `chore` | Tools and templates that are part of neither the app nor CI, such as `chore(scripts)` for release verification and measurement scripts, and `chore(github)` for issue templates |
 
 - Use a scope such as `reader`, `library`, `reading-log`, `storage`, `webview`, `e2e`, or `release` to indicate the area changed, and omit it for broad changes.
-- Write the subject in the Japanese plain form (常体), end it with a verb such as “〜する” without a period, and follow the pattern in `fix(reader): ビューの描画完了まで移動先と到達位置を保持する`.
+- Write the subject in the Japanese plain form (常体), end it with a verb such as “〜する” without a period, and follow the pattern in `fix(reader): ビューの描画完了まで移動先と到達位置を保持する`. The subjects of Dependabot's commits and the auto-merge commits are the English ones that Dependabot writes (see “Dependabot PRs”).
 - Write the body in the Japanese plain form (常体) and explain the problem and its cause, how you changed it, and how you checked it, including test types and counts.
 - For a breaking change, such as an incompatible saved-file format, mark the type with `!` and include a `BREAKING CHANGE:` footer.
-- Write every commit message with tsuzuri and keep the records outside the repository, since a merge commit keeps work-branch commits in `main`.
+- Write every commit message with tsuzuri and keep the records outside the repository, since a merge commit keeps work-branch commits in `main`. Dependabot's commits and the auto-merge commits are the exception described in “Dependabot PRs.”
 - Fold temporary local commits such as fixups into their intended commits before pushing.
 - Use two paragraphs for the release merge commit body, with the main changes and their reasons first and the tested operating systems and test counts second.
 - Keep references to work-branch-only commits and private records out of public messages and documents.
@@ -218,9 +218,19 @@ These steps apply to the Japanese and English versions of the site's measured pe
 
 ## Dependabot PRs
 
-- Review the changelogs and breaking changes in the monthly Dependabot PRs, incorporate the updates into the next `work/release-X.Y.Z`, and close the PRs without merging them directly into `main`.
-- If the update includes a security fix, increment Z and release it without waiting.
-- Follow “Dependency updates” under “Release notes” when writing about the updates you incorporate.
+- Every Monday at 09:00 JST, Dependabot opens one PR per kind of dependency listed in `.github/dependabot.yml` that groups the minor and patch updates, and proposes only versions that have been published for 7 days.
+- Once `CI success` (including the E2E tests) passes, the auto-merge enabled by `dependabot-auto-merge.yml` brings the PR into `main` as a merge commit.
+- The merge commit's subject is the PR title (the English `build(deps): …` that Dependabot writes) and its body is empty.
+- Dependabot's commits and the auto-merge commits are exceptions to the Japanese subject rule and the tsuzuri rule in “Commit messages.”
+- Write the commits that a person adds to a Dependabot branch (for example, to regenerate the license list) under the same rules as any other commit.
+- A PR whose CI fails is not merged automatically.
+- If Third-party licenses fails, fix it by following [CONTRIBUTING.md](../../CONTRIBUTING.md#依存の更新--updating-dependencies) and push, and the auto-merge proceeds once CI passes; investigate any other failure by hand.
+- Updates that need review, such as major updates, arrive as one PR per kind of dependency, in a group whose name ends with `-review`, and are not merged automatically.
+- Read the changelogs and breaking changes, use the list from `npm run deps:update` too, apply the updates one at a time on a work branch, and close the PR when you are done.
+- Opening a PR per update would run the whole CI each time, so the updates are grouped per kind of dependency.
+- If an update includes a security fix, increment Z and release it without waiting.
+- An auto-merge commit is created with the workflow's token, so CI does not run automatically on `main` after the merge (a GitHub limitation); the PR's CI has already checked it, and the CI that runs for the release tag covers everything again.
+- Also list Dependabot's commits and the merge commits in the reconciliation table for the release notes, and follow “Dependency updates” under “Release notes” to decide whether to write about them.
 
 ## Where the rules live
 

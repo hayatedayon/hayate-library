@@ -1,0 +1,65 @@
+name: Dependabot auto-merge
+
+# Dependabot の minor と patch の PR に、自動マージを有効にする。マージそのものは、main の
+# ブランチ保護で必須にしてある CI success (e2e を含む) が通ってから GitHub が行う。
+# メジャー更新などの確認が要る更新は、dependabot.yml で名前が `-review` で終わるグループ
+# (`npm-major-review` など) にまとめて開かせる。`-review` を含むグループの PR は、人が変更履歴を読んで
+# 作業ブランチで上げるので、minor と patch だけでも自動ではマージしない。メジャーが混ざった PR も見送る。
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  enable:
+    name: Enable auto-merge
+    # github.actor ではなく、PR を開いた人で判定する (zizmor の bot-conditions)。
+    # 人が Dependabot のブランチに push しても、PR を開いた人は変わらないので、ライセンスの
+    # 一覧の作り直しなどの後も自動マージが続く。フォークの PR は除く。
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # 書き込みの権限を持つので、チェックアウトしない。更新したパッケージのコードを、この権限の
+    # あるジョブで動かさないため。API だけで読み、API だけでマージを予約する。
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Enable auto-merge for minor and patch updates
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          # 確認の要るグループ (名前が -review で終わる) の PR は、タイトルかブランチ名で見分けて見送る。
+          # ブランチ名は dependabot/<種類>/<グループ名>-<ハッシュ>、タイトルにもグループ名が入る。
+          if [[ "$TITLE" == *-review* || "$HEAD_REF" == *-review* ]]; then
+            echo "::notice::A -review group; leaving the PR for a human."
+            exit 0
+          fi
+          # Dependabot のコミットの本文には、更新した依存ごとに update-type が入る。
+          # fetch-metadata (第三者の Action) を使わず、ここで読む。
+          types=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" --jq '.[].commit.message' \
+            | grep -oE 'update-type: *version-update:semver-[a-z]+' | sed 's/.*semver-//' | sort -u || true)
+          # 1 つも読めないときは、Dependabot の形ではないので、人が見る。
+          if [ -z "$types" ]; then
+            echo "::notice::No update-type found in the commits; leaving the PR for a human."
+            exit 0
+          fi
+          # minor・patch 以外が 1 つでもあれば (major や、読めない値)、人が見る。
+          other=$(grep -vxE 'minor|patch' <<<"$types" || true)
+          if [ -n "$other" ]; then
+            echo "::notice::Not only minor and patch updates ($(tr '\n' ' ' <<<"$other")); leaving the PR for a human."
+            exit 0
+          fi
+          # マージは今までどおりマージコミット。件名は PR のタイトル、本文は空にする。
+          gh pr merge --auto --merge --subject "$TITLE" --body "" "$PR_URL"

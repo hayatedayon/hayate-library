@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// 依存を、手元で 1 回のコマンドで更新する。月に 1 度の更新の道具で、Dependabot の
-// プルリクエストを取り込めない月や、まだ公開していなくて Dependabot が今の依存を見られない間に使う。
+// 依存を、手元で 1 回のコマンドで更新する。Dependabot が毎週開く更新のほかに、CI の枠が無いときや、
+// まだ公開していなくて Dependabot が今の依存を見られない間に使う。
 //
 //   npm run deps:update                 cargo update → THIRD_PARTY_LICENSES.txt → npm run check
 //   npm run deps:update -- --no-check   最後の `npm run check` を飛ばす (先に確かめたいとき)
@@ -11,7 +11,7 @@
 // 3. `npm run check`
 // 4. 参考の表示 (失敗しても止まらず、確かめられなかったものは確かめられなかったと書く)
 //    - 範囲の外にある新しい版 (`cargo update --dry-run` の `available`)。Slint は Cargo.toml で
-//      `=` に固定してあり (winit を直接触るため)、Dependabot に任せていないので、ここで必ず見る
+//      `=` に固定してあり (winit を直接触るため)、自動でマージしないので、ここで必ず見る
 //    - `cargo deny check` (脆弱性・ライセンス・取得元)
 //
 // メジャー更新と Slint の更新は自動では行わない。進め方は CONTRIBUTING.md (依存の更新)。
