@@ -434,8 +434,39 @@ jobs:
       - dependency-review
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      # 同じ実行のジョブの一覧を読むため。このジョブにだけ付ける。
+      actions: read
 
     steps:
       - name: Fail if a required job failed
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+      # マトリクスのジョブ (rust) は、一部が cancelled でも needs.rust.result に出ないことがある
+      # (ランナーが割り当てられずに cancelled になった Rust (macOS) があっても、上の検査は飛ばされて
+      # CI success が success になった)。needs の結果だけを信じず、同じ実行のジョブを 1 つずつ見る。
+      # skipped (Dependency review など) と、まだ終わっていない自分は失敗にしない。release.yml から
+      # 呼ばれたときは、呼び出し側のジョブも同じ実行に並び、名前が "CI / ..." になる。自分の名前の
+      # 前置き ("CI / ") で、このワークフローのジョブだけに絞る。
+      - name: Fail if any job in this run did not succeed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[]' | jq -s '.')
+          bad=$(jq -r '
+            (map(select(.status == "in_progress" and (.name | test("(^| / )CI success$")))) | first.name // "CI success") as $me
+            | ($me | sub("CI success$"; "")) as $prefix
+            | map(select(.name != $me and (.name | startswith($prefix))
+                and (.conclusion | IN("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"))))
+            | .[] | "\(.name): \(.conclusion)"
+          ' <<<"$jobs")
+          if [ -n "$bad" ]; then
+            while IFS= read -r line; do echo "::error::$line"; done <<<"$bad"
+            exit 1
+          fi

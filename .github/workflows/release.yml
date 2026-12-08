@@ -29,6 +29,10 @@ jobs:
     name: CI
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      # CI success が同じ実行のジョブの一覧を読む
+      actions: read
     with:
       disable-cache: true
 
