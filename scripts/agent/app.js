@@ -58,6 +58,7 @@ const IS_WINDOWS = process.platform === "win32";
  * 64 ビットの Windows で 32 ビットの版も確かめるため
  */
 const TARGET = process.env.HAYATE_TARGET ?? "";
+const PROCESS_NAME = "hayate-library";
 const EXECUTABLE = path.join(ROOT, "target", TARGET, "debug", IS_WINDOWS ? "hayate-library.exe" : "hayate-library");
 
 // --------------------------------------------------
@@ -83,6 +84,18 @@ export async function startApp(options = {}) {
   const running = readState();
   if (running && isAlive(running.pid)) {
     throw new Error(`既に起動しています (pid ${running.pid})。止めるには: node scripts/agent/app.js stop`);
+  }
+  const others = await waitForOtherInstancesToGo();
+  if (others.length > 0) {
+    // 止めてよいのは、データフォルダで絞れる Linux だけ。Windows と macOS は名前だけで見ていて、
+    // 利用者が自分の Hayate Library (別のデータフォルダ) を開いているだけのこともあるので、
+    // 残った pid を標準エラーに残して起動を続ける (本当にぶつかるなら、アプリの単一インスタンスの検査で分かる)
+    if (process.platform === "linux") {
+      throw new Error(
+        `${PROCESS_NAME} が既に動いています (pid ${others.join(", ")})。単一インスタンスなので、先に閉じてください`,
+      );
+    }
+    console.error(`other-instances-remaining ${JSON.stringify({ remaining: others })}`);
   }
   mkdirSync(RUN_DIR, { recursive: true });
   build(options);
@@ -141,6 +154,86 @@ export async function startApp(options = {}) {
     timeoutMs: options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS,
   });
   return readState();
+}
+
+/**
+ * 前のアプリが消えるのを、最大 `timeoutMs` 待つ。残っているものの pid を返す (空なら無い)。
+ * `stopApp` は終了コードで生死を見るので、終わったと判定した後も、プロセスの一覧に少し残ることがある。
+ * そのまま起動すると、単一インスタンスの検査 (src/ui/single_instance.rs) で新しい方が落ちる。
+ * 待った分は標準エラーに残す。待つ上限は `stopApp` が終了を待つ時間と同じ 5 秒
+ */
+async function waitForOtherInstancesToGo(timeoutMs = 5_000) {
+  const started = Date.now();
+  let others = otherInstances();
+  const first = others;
+  while (others.length > 0 && Date.now() - started < timeoutMs) {
+    await sleep(100);
+    others = otherInstances();
+  }
+  if (first.length > 0) {
+    console.error(
+      `other-instances-wait ${JSON.stringify({ first, remaining: others, waitedMs: Date.now() - started })}`,
+    );
+  }
+  return others;
+}
+
+/**
+ * このスクリプトが起動していない、アプリと同じ名前のプロセス。ここへ来るのは、このスクリプトの
+ * アプリが動いていないとき (`startApp` が先に断る) なので、見つかったものはすべて別のもの。
+ * Linux では、終わって回収待ちのもの (ゾンビ) と、別のデータフォルダで動いているもの (利用者が開いている
+ * Hayate Library。単一インスタンスはデータフォルダごとなので、ぶつからない) は数えない。
+ * Windows と macOS は名前だけで見るので、別のデータフォルダのものも含む。そのため `startApp` は、
+ * 待っても残ったときに止まるのを Linux だけにしている
+ */
+function otherInstances() {
+  return processIdsByName().filter((pid) => {
+    if (process.platform !== "linux") return true;
+    const state = processState(pid);
+    if (state === null || state === "Z" || state === "X") return false;
+    const env = processEnvironment(pid);
+    return env === null || env.includes(`HAYATE_DEV_DATA_DIR=${DATA_HOME}`);
+  });
+}
+
+function processIdsByName() {
+  if (IS_WINDOWS) {
+    let out;
+    try {
+      out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${PROCESS_NAME}.exe`, "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+      });
+    } catch {
+      return [];
+    }
+    // 合うものが無いと、システムの言語で書かれたお知らせを 1 行だけ出す
+    return [...out.matchAll(/^"[^"]*","(\d+)"/gm)].map((m) => Number(m[1]));
+  }
+  try {
+    return execFileSync("pgrep", ["-x", PROCESS_NAME], { encoding: "utf8" }).split("\n").filter(Boolean).map(Number);
+  } catch {
+    return []; // pgrep は何も見つからないと 1 で終わる
+  }
+}
+
+/** /proc/<pid>/stat の状態の 1 文字。読めなければ (もう無ければ) null */
+function processState(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // 2 つ目のフィールド (コマンド名) は空白やかっこを含むことがあるので、最後の ")" から数える
+    return stat.slice(stat.lastIndexOf(")") + 2)[0];
+  } catch {
+    return null;
+  }
+}
+
+/** /proc/<pid>/environ の「名前=値」の並び。読めなければ null */
+function processEnvironment(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, "latin1").split("\0");
+  } catch {
+    return null;
+  }
 }
 
 /** 開発版を dev-tools (MCP) 付きでビルドする */

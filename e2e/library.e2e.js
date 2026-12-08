@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { after, afterEach, before, describe, test } from "node:test";
+import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 
 import { DATA_HOME, EXPORT_DIR, FAKE_FILE_MANAGER_LOG, FIXTURE_LIBRARY, RUN_DIR, connectApp, startApp, stopApp } from "../scripts/agent/app.js";
 import { countColor, decodePng } from "../scripts/agent/png.js";
@@ -147,6 +147,33 @@ before(async () => {
   const { rootElementHandle: _, ...properties } = await app.windowProperties();
   console.log(`window: ${JSON.stringify(properties)}`);
 }, { timeout: 20 * 60_000 });
+
+// 前のテストが再起動 (stopApp と startApp) の途中で落ちて、アプリが無い・つながっていないとき、
+// 後ろの全部のテストが接続の失敗で続けて落ちるのを止める。普段と同じく前のデータを残して起動し直す
+// (最初の失敗は、前のテストの失敗として残る)
+beforeEach(async () => {
+  if (await appAnswers()) return;
+  await stopApp();
+  await startApp({ keepData: true, timeoutMs: 120_000 });
+  app = await connectApp();
+}, { timeout: 180_000 });
+
+/** アプリが答えるか。再起動の前につないだままの `app` が古くなっていても、false になる */
+async function appAnswers() {
+  if (!app) return true; // before が失敗している。起動し直さず、その失敗をそのまま見せる
+  let timer;
+  try {
+    await Promise.race([
+      app.windowProperties(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("答えません")), 5_000); }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // 失敗したテストの画面を残す (.agent-run/screenshots/e2e-failed-*.png)
 afterEach(async (t) => {
