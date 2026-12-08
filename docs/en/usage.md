@@ -41,6 +41,8 @@ The controls are listed in the table below.
 | <kbd>I</kbd> | In **Books you are reading**, open the details of the selected book |
 | <kbd>Esc</kbd> / <kbd>Backspace</kbd> | Close the details or settings, close the filters, or go back from a series (<kbd>Backspace</kbd> only goes back from a series). In the search box, clears what you typed |
 
+The app version appears in the “About” tab in Settings. Click “Copy for report” to copy the app name, version, OS and CPU architecture together.
+
 ## 🗃️ Library layout
 
 Hayate Library reads both libraries of book folders with a `metadata.opf` each (as e-book managers such as calibre create them) and plain folders of books, even mixed in one library:

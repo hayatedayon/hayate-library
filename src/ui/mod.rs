@@ -41,6 +41,7 @@ mod shelf;
 mod single_instance;
 mod stats;
 mod text_scale;
+mod version_report;
 mod window_state;
 
 use std::cell::{Cell, RefCell};

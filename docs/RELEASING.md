@@ -137,10 +137,11 @@ Release ワークフローが成功した直後に、メンテナーが `gh rele
 
 エージェントが書いたコミットには、メッセージの最後に空行を 1 行挟んで共著者の行を付け、実際に使ったモデルの名前を入れます。
 複数のエージェントが関わった場合は、それぞれの行を並べます。
+Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` のモデル名をそのまま入れます。
 
 | エージェント | 共著者の行 | モデル名の例 |
 | --- | --- | --- |
-| Claude（Claude Code） | `Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>` | `Claude Opus 5.5` |
+| Claude（Claude Code） | `Co-Authored-By: <モデル名> <noreply@anthropic.com>` | `Claude Opus 5.5` |
 | Codex | `Co-Authored-By: <モデル名> (Codex) <noreply@openai.com>` | `GPT-6.2-Sol` |
 | Antigravity | `Co-Authored-By: <モデル名> (Antigravity) <noreply@google.com>` | `Gemini 4 Neon` |
 | OpenCode | `Co-Authored-By: <モデル名> (OpenCode) <noreply@opencode.ai>` | `Qwen3.8-Flash-Next` |

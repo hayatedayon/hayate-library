@@ -1860,6 +1860,7 @@ describe("settings sections", () => {
     await app.press("ArrowRight");
     await waitForTab("情報");
     await app.press("Tab");
+    await app.press("Tab");
     await app.press("Enter");
     await app.waitFor(async () => (await app.findAll({ type: "LicensesDialog" })).length === 1);
     await app.press("Escape");
@@ -1877,6 +1878,41 @@ describe("settings sections", () => {
     await waitForTab("一般");
     await app.press("Escape");
     await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+  });
+
+  test("shows the build version in About and copies the report line", async () => {
+    const manifest = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
+    const label = `Hayate Library ${manifest.match(/^version = "([^"]+)"$/m)[1]}`;
+    await openSettingsTab("情報");
+    await app.waitFor(async () => (await app.texts("SettingsDialog")).includes(label));
+    const copy = { type: "AppButton", label: "報告用にコピー" };
+    await app.waitFor(async () => (await app.find(copy)).enabled);
+    await app.click(copy);
+    await app.waitFor(async () => (await app.texts("SettingsDialog")).includes("コピーしました"));
+    await app.press("Escape");
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+
+    // OS のクリップボードから、別の入力欄に貼り付ける。
+    const search = { label: "検索", role: "TextInput" };
+    await app.click(search);
+    // Slint の control は macOS では Command に当たる。
+    const modifier = { control: true };
+    try {
+      await app.press("v", modifier);
+      const clipboard = (await app.find(search)).value;
+      const [name, os, arch] = clipboard.split(" / ");
+      const expectedArch = process.env.HAYATE_TARGET?.startsWith("i686-")
+        ? "x86"
+        : ({ x64: "x86_64", ia32: "x86", arm64: "aarch64" }[process.arch] ?? process.arch);
+      const osPatterns = { win32: /^Windows(?: [\d.]+)?$/, darwin: /^macOS(?: [\d.]+)?$/, linux: /^Linux(?: \([^\r\n]+\))?$/ };
+      assert.equal(clipboard.split(" / ").length, 3);
+      assert.equal(name, label);
+      assert.match(os, osPatterns[process.platform]);
+      assert.equal(arch, expectedArch);
+    } finally {
+      await app.press("a", modifier);
+      await app.press("Backspace");
+    }
   });
 });
 
