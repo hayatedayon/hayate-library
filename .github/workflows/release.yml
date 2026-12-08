@@ -402,15 +402,44 @@ jobs:
           "$exe" > "$out/app.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          sleep 20
-          if ! kill -0 "$pid" 2>/dev/null; then
-            echo "::error::The app exited within 20 seconds"
-            cat "$out/app.log"
-            exit 1
+          # 固定の待ちでは、窓が出る前に撮って成功にしてしまう。窓の一覧に出るまで、上限まで調べる。
+          limit=60
+          found=false
+          while (( SECONDS < limit )); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::The app exited after ${SECONDS} seconds"
+              cat "$out/app.log"
+              exit 1
+            fi
+            osascript -e 'tell application "System Events" to get name of every window of (every process whose unix id is '"$pid"')' \
+              > "$out/windows.txt" 2>&1 || true
+            if grep -q 'Hayate Library' "$out/windows.txt"; then
+              found=true
+              break
+            fi
+            sleep 3
+          done
+          if [[ "$found" == true ]]; then
+            echo "The window appeared after about ${SECONDS} seconds"
+            # 窓が Finder などの後ろにあると、画面写しに写らない。前面に出してから撮る。
+            osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' \
+              || echo "::warning::Could not bring the app to the front"
+            # 窓が出た直後は中身がまだ描かれていないことがあるため、少し待つ。
+            sleep 5
           fi
           screencapture -x "$out/screen.png" || echo "::warning::screencapture failed"
           osascript -e 'tell application "System Events" to get name of every window of (every process whose unix id is '"$pid"')' \
             > "$out/windows.txt" 2>&1 || echo "::warning::Could not list app windows"
+          if [[ "$found" != true ]]; then
+            echo "::error::No \"Hayate Library\" window appeared within ${limit} seconds"
+            cat "$out/app.log"
+            exit 1
+          fi
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error::The app exited after the window appeared"
+            cat "$out/app.log"
+            exit 1
+          fi
 
       - name: Upload the screenshot and logs
         if: always()

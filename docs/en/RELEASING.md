@@ -67,8 +67,9 @@ Avoid squash and rebase merges, and check that CI on `main` passes after merging
 Get the maintainer's confirmation immediately before placing an annotated `vX.Y.Z` tag on the merge commit.
 Use `Hayate Reader X.Y.Z` or `Hayate Library X.Y.Z` as the tag message.
 Pushing the tag starts the Release workflow, which runs CI, builds, and publishes the release.
-The tag run copies the apps out of the arm64 and x64 dmg files from the same run, then automatically checks that `CFBundleShortVersionString` in `Info.plist` matches the version in `package.json` and the apps are still running 20 seconds after launch.
-Publication waits for both startup checks to succeed, and the checks save the `screencapture` screenshots, window lists, and app logs as artifacts.
+The tag run copies the apps out of the arm64 and x64 dmg files from the same run, then automatically checks that `CFBundleShortVersionString` in `Info.plist` matches the version in `package.json`.
+It then launches each app and waits up to 60 seconds for a window to appear; the check fails if no window appears or the app exits before then.
+Publication waits for both startup checks to succeed, and the checks save the `screencapture` screenshots, window lists, and app logs as artifacts whether they succeed or fail.
 
 ### 8. Post the release notes
 

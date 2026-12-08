@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { after, afterEach, before, describe, test } from "node:test";
+import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 
 import { DATA_HOME, EXPORT_DIR, FAKE_FILE_MANAGER_LOG, FIXTURE_LIBRARY, RUN_DIR, connectApp, startApp, stopApp } from "../scripts/agent/app.js";
 import { countColor, decodePng } from "../scripts/agent/png.js";
@@ -148,6 +148,33 @@ before(async () => {
   console.log(`window: ${JSON.stringify(properties)}`);
 }, { timeout: 20 * 60_000 });
 
+// 前のテストが再起動 (stopApp と startApp) の途中で落ちて、アプリが無い・つながっていないとき、
+// 後ろの全部のテストが接続の失敗で続けて落ちるのを止める。普段と同じく前のデータを残して起動し直す
+// (最初の失敗は、前のテストの失敗として残る)
+beforeEach(async () => {
+  if (await appAnswers()) return;
+  await stopApp();
+  await startApp({ keepData: true, timeoutMs: 120_000 });
+  app = await connectApp();
+}, { timeout: 180_000 });
+
+/** アプリが答えるか。再起動の前につないだままの `app` が古くなっていても、false になる */
+async function appAnswers() {
+  if (!app) return true; // before が失敗している。起動し直さず、その失敗をそのまま見せる
+  let timer;
+  try {
+    await Promise.race([
+      app.windowProperties(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("答えません")), 5_000); }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // 失敗したテストの画面を残す (.agent-run/screenshots/e2e-failed-*.png)
 afterEach(async (t) => {
   if (!app || t.passed !== false) return;
@@ -160,6 +187,14 @@ afterEach(async (t) => {
   for (let i = 0; i < 3; i++) await app.press("Escape").catch(() => {});
   await app.pick("検索の対象", "本").catch(() => {});
   await app.fill({ id: "Header::search" }, "").catch(() => {});
+  // 絞り込みが残ると、後ろのテストは「絞り込み」のボタンが「絞り込み (1)」になって見つからず、全部が連鎖して
+  // 落ちる。上の Esc で絞り込みの欄も閉じているので、開き直して解除する
+  const narrowed = { type: "AppButton", label: /^絞り込み \(\d+\)$/ };
+  if ((await app.findAll(narrowed).catch(() => [])).length) {
+    await app.click(narrowed).catch(() => {});
+    await app.click({ type: "AppButton", label: "条件をすべて解除" }).catch(() => {});
+    await app.click({ type: "AppButton", label: "絞り込み" }).catch(() => {});
+  }
   // 一覧が全部に戻るのを待つ (入力が止まってから引くので、待たずに次のテストが始まると、前の絞り込みを見る)
   await waitForCards(FIXTURE_BOOKS.length, 5_000).catch(() => {});
 });
@@ -1147,6 +1182,20 @@ function authorOf(title) {
   return FIXTURE_BOOKS.find((book) => book.title === title).author;
 }
 
+/**
+ * 選択欄で項目を選び、欄の表示がその項目になるまで確かめる。選んだ直後は保存の間、欄が押せず、
+ * 一覧を押した操作が届かないことがある。届かなかったときは、選び直す
+ */
+async function pickUntilShown(selectLabel, item) {
+  const shown = async () => (await app.findAll({ type: "AppSelect", label: selectLabel }))[0]?.value;
+  await app.waitFor(async () => {
+    if ((await shown()) === item) return true;
+    await app.pick(selectLabel, item);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return (await shown()) === item;
+  }, { timeoutMs: 20_000 });
+}
+
 describe("sorting and filtering", () => {
   test("sorts by title both ways, and by author", async () => {
     // 既定はタイトル A→Z
@@ -1199,9 +1248,9 @@ describe("sorting and filtering", () => {
     await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
     await openDetails("春と修羅");
     try {
-      await app.pick("読書状態", "読了");
+      await pickUntilShown("読書状態", "読了");
       await app.waitFor(async () => !(await cardTitles()).includes("春と修羅"));
-      await app.pick("読書状態", "自動 (Hayate Reader の記録)");
+      await pickUntilShown("読書状態", "自動 (Hayate Reader の記録)");
       await app.waitFor(async () => (await cardTitles()).includes("春と修羅"));
     } finally {
       await closeDetails().catch(() => {});
