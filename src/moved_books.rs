@@ -280,12 +280,78 @@ pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<Stri
 
 /// 本を読んで指紋を作り、本棚に残す。ライブラリの外を指すものは読まない
 fn compute(conn: &Connection, root: &Path, id: i64, path: &str) -> Option<String> {
-    let real = files::resolve_library_file(root, Path::new(path))?;
-    let value = fingerprint::of_file(&real)?;
+    let value = fingerprint_from_file(root, path)?;
     if let Ok(mut stmt) = conn.prepare_cached("UPDATE books SET fingerprint = ?1 WHERE id = ?2") {
         let _ = stmt.execute(rusqlite::params![value, id]);
     }
     Some(value)
+}
+
+/// 本を読んで指紋を作る。本棚には残さない (DB の接続を持たずに読めるように分けてある)。
+/// ライブラリの外を指すものは読まない
+pub fn fingerprint_from_file(root: &Path, path: &str) -> Option<String> {
+    let real = files::resolve_library_file(root, Path::new(path))?;
+    fingerprint::of_file(&real)
+}
+
+/// 本棚にある 1 冊の、指紋の作り置きと、作った指紋を書き戻すときの手がかり
+pub struct StoredFingerprint {
+    pub id: i64,
+    /// 作ってあれば、その指紋
+    pub fingerprint: Option<String>,
+    /// 引いた時点の本のファイルの更新時刻と大きさ。スキャンは、この 2 つが変わった本の
+    /// 指紋を捨てる。書き戻すときにこれが同じ本にだけ当てて、読んでいる間に差し替えられた本に、
+    /// 前のファイルの指紋を残さない
+    pub epub_mtime: i64,
+    pub file_size: i64,
+}
+
+/// このパスの本の指紋の作り置きを、読むだけで引く。本が無ければ None。
+/// ファイルは読まない (読むのは [`fingerprint_from_file`])
+pub fn stored_fingerprint(conn: &Connection, path: &str) -> Option<StoredFingerprint> {
+    conn.prepare_cached(
+        "SELECT id, fingerprint, epub_mtime, file_size FROM books WHERE epub_path = ?1",
+    )
+    .ok()?
+    .query_row([path], |row| {
+        Ok(StoredFingerprint {
+            id: row.get(0)?,
+            fingerprint: row.get(1)?,
+            epub_mtime: row.get(2)?,
+            file_size: row.get(3)?,
+        })
+    })
+    .optional()
+    .ok()?
+}
+
+/// 作った指紋 (`StoredFingerprint` の手がかりと指紋) を、1 回の書き込みで本棚に残す。
+/// 本は ID で当てる。読んでいる間にスキャンが本を消していた・差し替えていたときは、当たらない
+/// だけで、何もしない。残せなくても指紋は次に要るときに作り直せるので、失敗は返さない
+pub fn store_fingerprints<'a>(
+    conn: &Connection,
+    built: impl IntoIterator<Item = (&'a StoredFingerprint, &'a str)>,
+) {
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return;
+    };
+    {
+        let Ok(mut stmt) = tx.prepare_cached(
+            "UPDATE books SET fingerprint = ?1
+             WHERE id = ?2 AND epub_mtime = ?3 AND file_size = ?4",
+        ) else {
+            return;
+        };
+        for (stored, value) in built {
+            let _ = stmt.execute(rusqlite::params![
+                value,
+                stored.id,
+                stored.epub_mtime,
+                stored.file_size
+            ]);
+        }
+    }
+    let _ = tx.commit();
 }
 
 /// Reader の記録のうち、どのパスも本棚に無いものを、指紋で見つけた今の場所に結びつける

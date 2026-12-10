@@ -237,28 +237,73 @@ pub(crate) fn set_reading_mark(
 /// 複数の本・シリーズの読書状態をまとめて付け、1 回の保存と取り込みで反映する。
 /// 選択を受け付けた時点の `library` で対象を解決するため、バックグラウンド実行前に
 /// ライブラリが切り替わっても別のライブラリの本を書き換えない
+///
+/// 指紋の無い本は、ファイルを読んで指紋を作る。走査の後の本棚には指紋が残っていないので、
+/// 全選択すると 2 万冊分を読むことになり、遅い場所 (NAS など) では長い。その間、画面の
+/// 読み取り用の接続の鍵を持ったままだと、一覧のページを読めない。そこで 3 つに分ける。
+/// (1) 鍵の中では、対象の本のパスと残っている指紋、最後に読んだ日時だけを引く。
+/// (2) 鍵を放してから、指紋の無い本のファイルを読む。
+/// (3) 作った指紋は、取り込み用の接続でまとめて本棚に残す
 pub(crate) fn set_reading_marks(
     state: &AppState,
     library: &crate::OpenLibrary,
     selection: &crate::organization::BatchSelection,
     status: Option<reading_marks::Status>,
 ) -> CommandResult<usize> {
+    set_reading_marks_with(state, library, selection, status, &mut |_| {})
+}
+
+/// [`set_reading_marks`] の本体。`before_fingerprint` は、指紋を作るために本のファイルを読む
+/// 直前に、その本のパスで呼ぶ (鍵を放した後)。テストが、指紋を作る途中で止めるための差し込み口
+fn set_reading_marks_with(
+    state: &AppState,
+    library: &crate::OpenLibrary,
+    selection: &crate::organization::BatchSelection,
+    status: Option<reading_marks::Status>,
+    before_fingerprint: &mut dyn FnMut(&str),
+) -> CommandResult<usize> {
     let count = {
-        let updates: Vec<(String, Option<reading_marks::Status>, String, String)> = {
+        // (1) 鍵の中。ファイルは読まない。指紋の無い本は、あとで作るので、印をつけておく
+        let (mut updates, mut missing) = {
             let conn = library.reader()?;
             let paths = crate::organization::resolve_target_paths(&conn, selection)?;
             let now = reading_marks::now_iso();
             let mut list = Vec::with_capacity(paths.len());
+            let mut missing = Vec::new();
             for epub in paths {
-                let fingerprint =
-                    moved_books::fingerprint_of(&conn, library.path(), &epub).unwrap_or_default();
+                let mut fingerprint = String::new();
+                if let Some(stored) = moved_books::stored_fingerprint(&conn, &epub) {
+                    match stored.fingerprint {
+                        Some(ref value) => fingerprint.clone_from(value),
+                        None => missing.push((list.len(), stored)),
+                    }
+                }
                 let last_read_at = db::last_read_at(&conn, &epub).map_err(internal)?;
                 let stamp =
                     reading_marks::stamp_after(&now, last_read_at.as_deref().unwrap_or_default());
                 list.push((epub, status, fingerprint, stamp));
             }
-            list
+            (list, missing)
         };
+        // (2) 鍵を放してから、指紋を作る。読めない本の指紋は空のまま (前と同じ)
+        for (index, _) in &missing {
+            let epub = &updates[*index].0;
+            before_fingerprint(epub);
+            if let Some(value) = moved_books::fingerprint_from_file(library.path(), epub) {
+                updates[*index].2 = value;
+            }
+        }
+        missing.retain(|(index, _)| !updates[*index].2.is_empty());
+        // (3) 作った指紋を、取り込み用の接続でまとめて残す。鍵を待つだけなので、画面は止めない
+        if !missing.is_empty() {
+            let conn = library.ingest_db.lock().map_err(internal)?;
+            moved_books::store_fingerprints(
+                &conn,
+                missing
+                    .iter()
+                    .map(|(index, stored)| (stored, updates[*index].2.as_str())),
+            );
+        }
         let count = updates.len();
         let _records = state.records();
         reading_marks::set_many(&state.reading_marks_file, &updates).map_err(|err| {
@@ -675,5 +720,229 @@ mod tests {
         assert!(env.reading("Wind 1").is_none());
         assert!(env.reading("Wind 2").is_some_and(|r| r.finished));
         assert!(env.reading("Wind 3").is_none());
+    }
+
+    /// 本の ID の一覧 (指紋の無い本をすべて選んだことにする)
+    fn all_books(env: &Env, titles: &[&str]) -> crate::organization::BatchSelection {
+        crate::organization::BatchSelection {
+            books: titles.iter().map(|title| env.id(title)).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 本棚の指紋の列
+    fn stored_fingerprint(library: &crate::OpenLibrary, id: i64) -> Option<String> {
+        library
+            .reader()
+            .unwrap()
+            .query_row("SELECT fingerprint FROM books WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn batch_reading_marks_write_the_fingerprints_and_stamps_as_before() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Beta", "Gamma"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let ids = ["Alpha", "Beta", "Gamma"].map(|title| env.id(title));
+        // 走査の後は、どの本にも指紋が無い
+        assert!(ids
+            .iter()
+            .all(|&id| stored_fingerprint(&library, id).is_none()));
+
+        // Beta は指紋を作ってある。作り置きは、本を読み直さずにそのまま使う
+        let kept = "v1:8:0123456789abcdef";
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET fingerprint = ?1 WHERE id = ?2",
+                rusqlite::params![kept, ids[1]],
+            )
+            .unwrap();
+        // Gamma は Reader で最後に読んだ日時が 1 時間先にある (時計の進んだ端末)。
+        // 付ける日時はそれより後にする
+        env.write_reader_state(&[("Gamma", 0.3, false)]);
+        ingest_reading_state(&env.state).unwrap();
+        let ahead = reading_marks::format_iso(
+            reading_marks::parse_iso(&reading_marks::now_iso()).unwrap() + 3_600_000,
+        );
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE reading_state SET last_read_at = ?1 WHERE epub_path = ?2",
+                rusqlite::params![ahead, env.epub("Gamma")],
+            )
+            .unwrap();
+
+        let mut read = Vec::new();
+        let updated = set_reading_marks_with(
+            &env.state,
+            &library,
+            &all_books(&env, &["Alpha", "Beta", "Gamma"]),
+            Some(Mark::Finished),
+            &mut |path| read.push(path.to_string()),
+        )
+        .unwrap();
+        assert_eq!(updated, 3);
+        // 読んだのは指紋の無い 2 冊だけ
+        read.sort();
+        let mut expected = vec![env.epub("Alpha"), env.epub("Gamma")];
+        expected.sort();
+        assert_eq!(read, expected);
+
+        let marks = reading_marks::load(&env.state.reading_marks_file);
+        for (title, id) in ["Alpha", "Beta", "Gamma"].into_iter().zip(ids) {
+            let epub = env.epub(title);
+            let mark = &marks[&epub];
+            assert_eq!(mark.status, Some(Mark::Finished));
+            let want = if title == "Beta" {
+                kept.to_string()
+            } else {
+                fingerprint::of_file(Path::new(&epub)).unwrap()
+            };
+            assert_eq!(mark.fingerprint, want, "{title} の指紋");
+            // 手で付けた状態のファイルと本棚の列は、同じ指紋になる
+            assert_eq!(
+                stored_fingerprint(&library, id).as_deref(),
+                Some(want.as_str())
+            );
+        }
+        let after = reading_marks::format_iso(reading_marks::parse_iso(&ahead).unwrap() + 1);
+        assert_eq!(marks[&env.epub("Gamma")].set_at, after);
+        assert!(marks[&env.epub("Alpha")].set_at < ahead);
+    }
+
+    #[test]
+    fn the_list_is_readable_while_fingerprints_are_being_built() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Beta", "Gamma"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let selection = all_books(&env, &["Alpha", "Beta", "Gamma"]);
+
+        let mut stopped = 0;
+        set_reading_marks_with(
+            &env.state,
+            &library,
+            &selection,
+            Some(Mark::Finished),
+            &mut |_| {
+                stopped += 1;
+                // 指紋を作る途中 (2 冊目の前) で止め、別のスレッドから一覧を引く。
+                // 読み取り用の接続の鍵を持ったままなら、ここで返ってこない
+                if stopped == 2 {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let library = std::sync::Arc::clone(&library);
+                    std::thread::spawn(move || {
+                        let conn = library.reader().unwrap();
+                        let list = library::list_books(
+                            &conn,
+                            &library::ListQuery::new(Default::default()),
+                        )
+                        .unwrap();
+                        let _ = sender.send(list.books.len());
+                    });
+                    let listed = receiver
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .expect("指紋を作る間、一覧の問い合わせが待たされている");
+                    assert_eq!(listed, 3);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stopped, 3);
+    }
+
+    #[test]
+    fn a_book_removed_while_fingerprints_are_built_is_simply_skipped_on_write_back() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Beta"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let (alpha, beta) = (env.id("Alpha"), env.id("Beta"));
+        let beta_epub = env.epub("Beta");
+
+        // 鍵を放している間に、走査が Alpha を本棚から消した
+        let mut removed = false;
+        let updated = set_reading_marks_with(
+            &env.state,
+            &library,
+            &all_books(&env, &["Alpha", "Beta"]),
+            Some(Mark::Finished),
+            &mut |_| {
+                if !removed {
+                    removed = true;
+                    library
+                        .ingest_db
+                        .lock()
+                        .unwrap()
+                        .execute("DELETE FROM books WHERE id = ?1", [alpha])
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(updated, 2);
+        let remaining: i64 = library
+            .reader()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM books WHERE id = ?1", [alpha], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            stored_fingerprint(&library, beta).as_deref(),
+            fingerprint::of_file(Path::new(&beta_epub)).as_deref()
+        );
+        assert!(env.reading("Beta").is_some_and(|r| r.finished));
+    }
+
+    #[test]
+    fn a_fingerprint_built_from_a_replaced_file_is_not_kept() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let id = env.id("Alpha");
+
+        // 読んでいる間に、走査が本のファイルの変更に気づいて、更新時刻と大きさを書き直した
+        set_reading_marks_with(
+            &env.state,
+            &library,
+            &all_books(&env, &["Alpha"]),
+            Some(Mark::Finished),
+            &mut |_| {
+                library
+                    .ingest_db
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE books SET epub_mtime = epub_mtime + 1, file_size = file_size + 1 WHERE id = ?1",
+                        [id],
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+        // 前のファイルの指紋を、変わった後の本に残さない (要るときに作り直す)
+        assert_eq!(stored_fingerprint(&library, id), None);
     }
 }
