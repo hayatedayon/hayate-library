@@ -194,19 +194,33 @@ pub(crate) fn set_reading_mark(
     id: i64,
     status: Option<reading_marks::Status>,
 ) -> CommandResult<library::BookDetail> {
+    set_reading_mark_with(state, id, status, &mut |_| {})
+}
+
+/// [`set_reading_mark`] の本体。`before_fingerprint` は、指紋を作るために本のファイルを読む
+/// 直前に、そのパスで呼ぶ (鍵を放した後。テストが、指紋を作る途中で止めるための差し込み口)
+fn set_reading_mark_with(
+    state: &AppState,
+    id: i64,
+    status: Option<reading_marks::Status>,
+    before_fingerprint: &mut dyn FnMut(&str),
+) -> CommandResult<library::BookDetail> {
     {
         let library = state.library();
-        let (epub, fingerprint, last_read_at) = {
+        let (epub, stored, last_read_at) = {
             let conn = library.reader()?;
             let epub = library::epub_path(&conn, id)
                 .map_err(internal)?
                 .ok_or(UserError::new("bookNotFound"))?;
-            // 本が移動しても付けた状態が付いていくよう、指紋を添える
-            let fingerprint =
-                moved_books::fingerprint_of(&conn, library.path(), &epub).unwrap_or_default();
+            let stored = moved_books::stored_fingerprint(&conn, &epub);
             let last_read_at = db::last_read_at(&conn, &epub).map_err(internal)?;
-            (epub, fingerprint, last_read_at)
+            (epub, stored, last_read_at)
         };
+        // 本が移動しても付けた状態が付いていくよう、指紋を添える。指紋の無い本のファイルは、
+        // 画面の読み取り用の接続の鍵を放してから読む
+        let fingerprint =
+            moved_books::complete_fingerprint(&library, &epub, stored.as_ref(), before_fingerprint)
+                .unwrap_or_default();
         // Reader で最後に読んだ日時より後にする (ほかの端末の時計が進んでいても、
         // 手で付けた状態が負けないように。reading_marks::stamp_after)
         let now = reading_marks::stamp_after(
@@ -944,5 +958,51 @@ mod tests {
         .unwrap();
         // 前のファイルの指紋を、変わった後の本に残さない (要るときに作り直す)
         assert_eq!(stored_fingerprint(&library, id), None);
+    }
+
+    #[test]
+    fn the_list_is_readable_while_one_fingerprint_is_built_for_a_reading_mark() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let id = env.id("Alpha");
+        assert_eq!(stored_fingerprint(&library, id), None);
+
+        let mut stopped = Vec::new();
+        set_reading_mark_with(&env.state, id, Some(Mark::Finished), &mut |path| {
+            stopped.push(path.to_string());
+            // 指紋を作る直前に、別のスレッドから一覧を引く。読み取り用の接続の鍵を
+            // 持ったままなら、ここで返ってこない
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let library = std::sync::Arc::clone(&library);
+            std::thread::spawn(move || {
+                let conn = library.reader().unwrap();
+                let list = library::list_books(&conn, &library::ListQuery::new(Default::default()))
+                    .unwrap();
+                let _ = sender.send(list.books.len());
+            });
+            let listed = receiver
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("指紋を作る間、一覧の問い合わせが待たされている");
+            assert_eq!(listed, 2);
+        })
+        .unwrap();
+        assert_eq!(stopped, vec![env.epub("Alpha")]);
+
+        // 手で付けた状態に書く指紋も、本棚の列に残る指紋も、前と同じ
+        let want = fingerprint::of_file(Path::new(&env.epub("Alpha"))).unwrap();
+        let marks = reading_marks::load(&env.state.reading_marks_file);
+        assert_eq!(marks[&env.epub("Alpha")].fingerprint, want);
+        assert_eq!(
+            stored_fingerprint(&library, id).as_deref(),
+            Some(want.as_str())
+        );
+        // 作り置きがあれば、もう読まない
+        let mut again = 0;
+        set_reading_mark_with(&env.state, id, Some(Mark::Unread), &mut |_| again += 1).unwrap();
+        assert_eq!(again, 0);
     }
 }

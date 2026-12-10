@@ -354,6 +354,97 @@ pub fn store_fingerprints<'a>(
     let _ = tx.commit();
 }
 
+/// 1 冊の指紋を、画面の読み取り用の接続の鍵を持たずに作る。呼ぶ前に、鍵の中で
+/// [`stored_fingerprint`] を引いておき、鍵を放してから呼ぶ。作り置きがあればそのまま返し、
+/// 無ければ本のファイルを読んで作る (`before_read` は、読む直前にそのパスで呼ぶ。テストが、
+/// 指紋を作る途中で止めるための差し込み口)。作った指紋は、取り込み用の接続が空いていれば
+/// 本棚に残す。取り込みが使っている間は待たずに残さない (指紋は次に要るときに作り直せる。
+/// 詳細や統計は、取り込みの終わりを待たない)。`stored` が None (本棚に無い本) なら None
+pub fn complete_fingerprint(
+    library: &crate::OpenLibrary,
+    path: &str,
+    stored: Option<&StoredFingerprint>,
+    before_read: &mut dyn FnMut(&str),
+) -> Option<String> {
+    let stored = stored?;
+    if let Some(value) = &stored.fingerprint {
+        return Some(value.clone());
+    }
+    before_read(path);
+    let value = fingerprint_from_file(library.path(), path)?;
+    if let Ok(conn) = library.ingest_db.try_lock() {
+        store_fingerprints(&conn, [(stored, value.as_str())]);
+    }
+    Some(value)
+}
+
+/// この指紋の本の、今のパス (同じ指紋の本があれば、パスの昇順の先頭)。[`Shelf::find`] と同じ結果を、
+/// 本のファイルを読む間は画面の読み取り用の接続の鍵を持たずに出す。同じ大きさの本を鍵の中で引き、
+/// 鍵を放してから指紋の無い本を読み、作った指紋は取り込み用の接続が空いていれば残す
+/// ([`complete_fingerprint`])。`before_read` は、本のファイルを読む直前にそのパスで呼ぶ
+pub fn find_outside_lock(
+    library: &crate::OpenLibrary,
+    wanted: &str,
+    before_read: &mut dyn FnMut(&str),
+) -> Option<String> {
+    let length = i64::try_from(fingerprint::length_of(wanted)?).ok()?;
+    let candidates = {
+        let conn = library.reader().ok()?;
+        same_size_books(&conn, length)?
+    };
+    let mut built: Vec<(StoredFingerprint, String)> = Vec::new();
+    let mut found = None;
+    for (path, stored) in candidates {
+        let value = match stored.fingerprint.clone() {
+            Some(value) => Some(value),
+            None => {
+                before_read(&path);
+                let value = fingerprint_from_file(library.path(), &path);
+                if let Some(value) = &value {
+                    built.push((stored, value.clone()));
+                }
+                value
+            }
+        };
+        if value.as_deref() == Some(wanted) {
+            found = Some(path);
+            break;
+        }
+    }
+    if !built.is_empty() {
+        if let Ok(conn) = library.ingest_db.try_lock() {
+            store_fingerprints(
+                &conn,
+                built.iter().map(|(stored, value)| (stored, value.as_str())),
+            );
+        }
+    }
+    found
+}
+
+/// 大きさが `length` の本のパスと指紋の作り置き (パスの昇順)
+fn same_size_books(conn: &Connection, length: i64) -> Option<Vec<(String, StoredFingerprint)>> {
+    conn.prepare_cached(
+        "SELECT epub_path, id, fingerprint, epub_mtime, file_size FROM books
+         WHERE file_size = ?1 ORDER BY epub_path",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([length], |row| {
+            Ok((
+                row.get(0)?,
+                StoredFingerprint {
+                    id: row.get(1)?,
+                    fingerprint: row.get(2)?,
+                    epub_mtime: row.get(3)?,
+                    file_size: row.get(4)?,
+                },
+            ))
+        })?
+        .collect()
+    })
+    .ok()
+}
+
 /// Reader の記録のうち、どのパスも本棚に無いものを、指紋で見つけた今の場所に結びつける
 pub fn relink_snapshot(shelf: &Shelf, snapshot: &mut Snapshot) {
     for entry in &mut snapshot.entries {
