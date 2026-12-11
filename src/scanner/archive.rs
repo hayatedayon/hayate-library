@@ -55,6 +55,30 @@ pub fn read_entry(path: &Path, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
     read_capped(&mut open(path).ok()?, name, max_bytes)
 }
 
+/// [`read_entry`] の、読む前に中身の大きさを `admit` に知らせる版。`admit` が返したもの
+/// (読んだバイト列を持っているあいだ手放さない札) を、バイト列と一緒に返す。
+///
+/// `admit` は待ってよい (呼んでいるあいだ、まだ中身を読んでいない)。大きさは ZIP が書いて
+/// いるもので、嘘も書ける。知らせた大きさより多く出てきたら、数えていない分を持たないよう
+/// そこで読むのをやめて None にする
+pub fn read_entry_admitted<T>(
+    path: &Path,
+    name: &str,
+    max_bytes: u64,
+    admit: impl FnOnce(u64) -> T,
+) -> Option<(Vec<u8>, T)> {
+    let mut archive = open(path).ok()?;
+    let entry = archive.by_name(name).ok()?;
+    let size = entry.size();
+    if size > max_bytes {
+        return None;
+    }
+    let admitted = admit(size);
+    let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    entry.take(size + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= size).then_some((data, admitted))
+}
+
 /// EPUB の書誌と表紙
 pub fn read_epub(path: &Path) -> Result<Inside, String> {
     let mut archive = open(path)?;
@@ -359,6 +383,32 @@ mod tests {
             cover_entry(&path, crate::scanner::Format::Epub).as_deref(),
             Some("images/cover 1.png")
         );
+    }
+
+    #[test]
+    fn tells_an_entrys_size_before_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.epub");
+        epub(&path, "吾輩は猫である");
+        let (bytes, told) =
+            read_entry_admitted(&path, "images/cover 1.png", 1024, |size| size).unwrap();
+        assert_eq!(bytes, b"\x89PNG");
+        assert_eq!(told, 4);
+        // 上限を超えるものと、無いものは、大きさも知らせない
+        let mut asked = false;
+        assert!(read_entry_admitted(&path, "images/cover 1.png", 2, |_| asked = true).is_none());
+        assert!(read_entry_admitted(&path, "images/none.png", 1024, |_| asked = true).is_none());
+        assert!(!asked);
+        // 大きさを知らせるのは読む前。知らせたあとで中身が読めなくなったら、読めない
+        // (知らせるのが読んだあとなら、読めてしまう)
+        let unreadable = read_entry_admitted(&path, "images/cover 1.png", 1024, |_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+        });
+        assert!(unreadable.is_none());
     }
 
     #[test]

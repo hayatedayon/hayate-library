@@ -58,6 +58,27 @@ pub fn read_limited(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     (buffer.len() as u64 <= max_bytes).then_some(buffer)
 }
 
+/// [`read_limited`] の、読む前にファイルの大きさを `admit` に知らせる版。`admit` が返したもの
+/// (読んだバイト列を持っているあいだ手放さない札) を、バイト列と一緒に返す。
+///
+/// `admit` は待ってよい (呼んでいるあいだ、まだ何も読んでいない)。読むのは、大きさを知らせた
+/// 分まで。知らせたあとに大きくなっていたら、数えていない分を持たないよう読まずに諦める
+pub fn read_limited_admitted<T>(
+    path: &Path,
+    max_bytes: u64,
+    admit: impl FnOnce(u64) -> T,
+) -> Option<(Vec<u8>, T)> {
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
+        return None;
+    }
+    let admitted = admit(len);
+    let mut buffer = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(len + 1).read_to_end(&mut buffer).ok()?;
+    (buffer.len() as u64 <= len).then_some((buffer, admitted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +138,27 @@ mod tests {
         fs::write(&file, [0u8; 16]).unwrap();
         assert_eq!(read_limited(&file, 16).map(|b| b.len()), Some(16));
         assert!(read_limited(&file, 15).is_none());
+    }
+
+    #[test]
+    fn tells_the_size_before_reading_and_does_not_ask_when_the_file_is_too_big() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cover.png");
+        fs::write(&file, [7u8; 16]).unwrap();
+        // 読む前に大きさを知らせ、返された札を、読んだバイト列と一緒に返す
+        let (bytes, told) = read_limited_admitted(&file, 16, |len| len).unwrap();
+        assert_eq!((bytes.len(), told), (16, 16));
+        // 上限を超えるものは、大きさも知らせない (待たせる前に諦める)
+        let mut asked = false;
+        assert!(read_limited_admitted(&file, 15, |_| asked = true).is_none());
+        assert!(!asked);
+        assert!(read_limited_admitted(&dir.path().join("none.png"), 16, |_| ()).is_none());
+        // 大きさを知らせたあとで大きくなっていたら、数えていない分を持たないよう諦める。
+        // 知らせるのが読む前でなければ、大きくなるのが間に合わず、読めてしまう
+        let grown = read_limited_admitted(&file, 64, |_| {
+            let mut file = fs::OpenOptions::new().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut file, &[1]).unwrap();
+        });
+        assert!(grown.is_none());
     }
 }

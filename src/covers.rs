@@ -19,13 +19,14 @@
 //! 変えたときは、本の ID と中身の対応が変わっているので [`CoverCache::clear`] で空にする。
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Thread;
 
 use image::{ImageReader, Limits, RgbImage};
 
@@ -322,6 +323,13 @@ pub struct Source {
     height: u32,
 }
 
+impl Source {
+    /// 展開した画素が使っているメモリ (バイト)
+    pub fn bytes(&self) -> usize {
+        self.image.as_raw().len()
+    }
+}
+
 /// JPEG を、幅 `width` を下回らない範囲で縮めながら展開する (1/2・1/4・1/8)。
 ///
 /// JPEG は展開の途中 (逆 DCT) で縮められる。1350x1920 の表紙を 400px に縮めるなら半分の
@@ -553,55 +561,219 @@ fn area_taps(from: usize, to: usize) -> AreaTaps {
     area_taps_range(from, to, 0..to)
 }
 
-/// 同時に行う数を決めた数までに抑える。
+/// 同時に行う数と、展開後の大きさの合計を、決めた上限までに抑える。
 ///
 /// 一覧は画面の手前の表紙までまとめて求めるので、表紙の要求は一度に何十も届く。そのまま
 /// 全部を並べて読んで展開すると、原寸の画像を展開したもの (1 枚 5MB ほど) が要求の数だけ
-/// 同時にメモリに載る。CPU の数より多く並べても速くはならないので、ここで待たせる
+/// 同時にメモリに載る。CPU の数より多く並べても速くはならないので、ここで待たせる。
+///
+/// 数だけでは、大きな画像ばかりのときに山が高くなる (8000x8000 の PNG は 1 枚で 192MB。数が
+/// CPU の数なら、その何倍にもなる)。そこで入るときに、展開後の大きさの見積もり
+/// ([`decode_cost`]) を申告させ、いま入っているものの合計と足して上限を超えるなら待たせる。
+/// 上限より大きい 1 枚は、ほかに入っているものが無いときに限って、単独で通す
+/// (表紙が永久に出ないことを防ぐ)。
+///
+/// 待っているものがいるときに、後から来たものが空いた席に先に着けるのは、そのものが入っても
+/// 待っている先頭が (大きさの合計の上限で) 入れなくならないときだけ。大きい 1 枚が、小さいものに
+/// 追い越され続けて、入れる機会 (何も入っていない時) を失わないため。先頭が入れるなら、空いた
+/// 席に先に着いたものが入る (出る側が席を決めて起こすと、起きるまで席が空いたままになり、
+/// 展開が遅れる)。待つものは来た順に並び、先頭だけを起こす (全員を起こすと、スレッドの数だけ
+/// CPU が展開から奪われる)。
+///
+/// 先頭が入れるかを見ずに空いた席に着けると、大きい画像が並ぶときに、後から来た後回しの
+/// 仕事が、待っている画面に描く表紙の仕事より先に入り続け、画面の表紙が出るのが遅れる
+/// (8000x8000 の PNG の 100 冊で、全部が出るまでが 13 秒から 22 秒になった)
 pub struct Gate {
-    active: Mutex<usize>,
-    freed: Condvar,
+    state: Mutex<GateState>,
+    /// 同時に入れる数
     limit: usize,
+    /// 入っているものの展開後の大きさの合計の上限
+    budget: u64,
+}
+
+struct GateState {
+    /// 入っている数
+    active: usize,
+    /// 入っているものの見積もりの合計
+    used: u64,
+    /// 入れずに待っているもの。来た順
+    waiting: VecDeque<Arc<Waiter>>,
+}
+
+/// [`Gate`] の前で待っているもの
+struct Waiter {
+    /// 申告した見積もり
+    cost: u64,
+    thread: Thread,
 }
 
 impl Gate {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, budget: u64) -> Self {
         Self {
-            active: Mutex::new(0),
-            freed: Condvar::new(),
+            state: Mutex::new(GateState {
+                active: 0,
+                used: 0,
+                waiting: VecDeque::new(),
+            }),
             limit: limit.max(1),
+            budget,
         }
     }
 
-    /// 空きができるまで待って入る。返したものを手放すと出る
-    pub fn enter(&self) -> GatePass<'_> {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        while *active >= self.limit {
-            active = self
-                .freed
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
+    /// 空きができるまで待って入る。`cost` は展開後の大きさの見積もり (バイト)。
+    /// 返したものを手放すと出る
+    pub fn enter(&self, cost: u64) -> GatePass<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.fits(&state, cost) && !self.holds_up_front(&state, cost) {
+            state.admit(cost);
+            return GatePass { gate: self, cost };
         }
-        *active += 1;
-        GatePass { gate: self }
+        let me = Arc::new(Waiter {
+            cost,
+            thread: std::thread::current(),
+        });
+        state.waiting.push_back(Arc::clone(&me));
+        loop {
+            // 入るのは先頭だけ。席を取られていたり、起こされただけなら、眠り直す
+            let is_front = state
+                .waiting
+                .front()
+                .is_some_and(|front| Arc::ptr_eq(front, &me));
+            if is_front && self.fits(&state, cost) {
+                state.waiting.pop_front();
+                state.admit(cost);
+                // 次の先頭も入れるなら起こす
+                self.wake_front(&state);
+                return GatePass { gate: self, cost };
+            }
+            drop(state);
+            std::thread::park();
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// 数が上限に達していなくて、大きさの合計も上限に収まる (何も入っていなければ、
+    /// 上限より大きくても入る)
+    fn fits(&self, state: &GateState, cost: u64) -> bool {
+        state.active < self.limit && self.fits_budget(state, cost)
+    }
+
+    fn fits_budget(&self, state: &GateState, cost: u64) -> bool {
+        state.active == 0 || state.used.saturating_add(cost) <= self.budget
+    }
+
+    /// いま入ると、待っている先頭が、大きさの合計の上限で入れなくなる (もう入れずに待って
+    /// いるときを含む)
+    fn holds_up_front(&self, state: &GateState, cost: u64) -> bool {
+        state.waiting.front().is_some_and(|front| {
+            state.used.saturating_add(cost).saturating_add(front.cost) > self.budget
+        })
+    }
+
+    /// 先頭が入れるなら起こす
+    fn wake_front(&self, state: &GateState) {
+        if let Some(front) = state.waiting.front() {
+            if self.fits(state, front.cost) {
+                front.thread.unpark();
+            }
+        }
+    }
+}
+
+impl GateState {
+    fn admit(&mut self, cost: u64) {
+        self.active += 1;
+        self.used = self.used.saturating_add(cost);
     }
 }
 
 /// [`Gate`] に入っている間持つもの
 pub struct GatePass<'a> {
     gate: &'a Gate,
+    cost: u64,
 }
 
 impl Drop for GatePass<'_> {
     fn drop(&mut self) {
-        let mut active = self
+        let mut state = self
             .gate
-            .active
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *active -= 1;
-        self.gate.freed.notify_one();
+        state.active -= 1;
+        state.used = state.used.saturating_sub(self.cost);
+        self.gate.wake_front(&state);
     }
+}
+
+/// 画像を展開するときに使うメモリの見積もり (バイト)。ヘッダから縦横だけを読み、1 画素 4 バイト
+/// (RGBA) として掛ける。読めない画像は `u64::MAX` で、[`Gate`] は単独でしか通さない。
+///
+/// 上から見積もる。JPEG は縮めながら展開する ([`decode_jpeg`]) ので実際はもっと小さく、PNG
+/// は RGB なら 4 分の 3 で済むが、RGBA の PNG は RGB に直すあいだ両方を持つので、これより
+/// 大きくなりうる。正確な値でなくてよい。合計に上限を設けて、巨大な画像が並ぶ山を抑えるための
+/// 目安にする
+pub fn decode_cost(bytes: &[u8]) -> u64 {
+    quick_dimensions(bytes)
+        .or_else(|| {
+            ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+        })
+        .map_or(u64::MAX, |(width, height)| {
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(4)
+        })
+}
+
+/// PNG と JPEG の縦横を、ヘッダのバイト列から直接読む。表紙 1 枚ごとに何度も呼ぶので、
+/// 画像の読み出し器を作らずに済ませる (作る分の時間が、表紙の数だけ積もる)。ほかの形式や、
+/// 読めないものは `None` で、呼んだ側が読み出し器に任せる
+fn quick_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let be32 = |from: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(
+            bytes.get(from..from + 4)?.try_into().ok()?,
+        ))
+    };
+    let be16 = |from: usize| -> Option<u32> {
+        Some(u32::from(u16::from_be_bytes(
+            bytes.get(from..from + 2)?.try_into().ok()?,
+        )))
+    };
+    let (width, height) = if bytes.starts_with(PNG_SIGNATURE) {
+        // 署名 (8) の次が IHDR の塊: 長さ (4)、名前 (4)、幅 (4)、高さ (4)
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        (be32(16)?, be32(20)?)
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        // マーカーを読み進めて、フレームの印 (SOF) の高さ・幅に着く
+        let mut at = 2;
+        loop {
+            if *bytes.get(at)? != 0xFF {
+                return None;
+            }
+            match *bytes.get(at + 1)? {
+                // 詰め物と、長さの無いマーカー
+                0xFF => at += 1,
+                0x01 | 0xD0..=0xD7 => at += 2,
+                // 表紙の本体 (走査) や終わりまで来たのに、フレームが無い
+                0xD9 | 0xDA => return None,
+                // フレームの印 (DHT・JPG・DAC は除く)
+                marker @ 0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                    break (be16(at + 7)?, be16(at + 5)?);
+                }
+                _ => at += 2 + usize::try_from(be16(at + 2)?).ok()?,
+            }
+        }
+    } else {
+        return None;
+    };
+    // 0 は読み出し器に任せる (JPEG の高さを後で決める形式など)
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 struct Entry {
@@ -974,13 +1146,13 @@ mod tests {
     fn gate_lets_in_only_up_to_its_limit_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let gate = Gate::new(2);
+        let gate = Gate::new(2, u64::MAX);
         let inside = AtomicUsize::new(0);
         let most = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    let _pass = gate.enter();
+                    let _pass = gate.enter(1);
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     most.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -990,7 +1162,213 @@ mod tests {
         });
         assert!((1..=2).contains(&most.load(Ordering::SeqCst)));
         // 出た後はまた入れる
-        drop(gate.enter());
+        drop(gate.enter(1));
+    }
+
+    #[test]
+    fn gate_holds_back_what_does_not_fit_in_its_byte_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // 数は足りる (8) が、大きさの合計は 100 まで。40 の仕事は同時に 2 つしか入れない
+        let gate = Gate::new(8, 100);
+        let inside = AtomicU64::new(0);
+        let most = AtomicU64::new(0);
+        let finished = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let _pass = gate.enter(40);
+                    let now = inside.fetch_add(40, Ordering::SeqCst) + 40;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    inside.fetch_sub(40, Ordering::SeqCst);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= 100);
+        // 待たされたものも、空いたら流れて全部が終わる
+        assert_eq!(finished.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn gate_lets_a_cover_over_its_budget_through_only_when_nothing_else_is_in() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let gate = Gate::new(4, 100);
+        std::thread::scope(|scope| {
+            // 何も入っていなければ、上限より大きくても入る。入っている間は、小さいものも待つ
+            let big = gate.enter(500);
+            let (entered, arrived) = mpsc::channel();
+            let gate = &gate;
+            scope.spawn(move || {
+                let _pass = gate.enter(10);
+                entered.send(()).unwrap();
+            });
+            assert!(arrived.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(big);
+            arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a small cover waited forever behind a big one");
+
+            // 小さいものが入っている間は、大きいものは待つ。出たら入る
+            let small = gate.enter(10);
+            let (entered, arrived) = mpsc::channel();
+            scope.spawn(move || {
+                let _pass = gate.enter(500);
+                entered.send(()).unwrap();
+            });
+            assert!(arrived.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(small);
+            arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a cover over the budget never got in");
+        });
+    }
+
+    #[test]
+    fn gate_does_not_let_small_covers_overtake_a_waiting_big_one() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let gate = Gate::new(4, 100);
+        let first = gate.enter(10);
+        let (events, seen) = mpsc::channel();
+        let (leave, leaving) = mpsc::channel::<()>();
+        // 待つ列に並ぶまで待つ
+        let queued = |count: usize| {
+            while gate.state.lock().unwrap().waiting.len() < count {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|scope| {
+            let gate = &gate;
+            let big_events = events.clone();
+            scope.spawn(move || {
+                let _pass = gate.enter(500);
+                big_events.send("big").unwrap();
+                let _ = leaving.recv();
+            });
+            queued(1);
+            scope.spawn(move || {
+                let _pass = gate.enter(10);
+                events.send("small").unwrap();
+            });
+            queued(2);
+            // あとから来た小さいものは、入れる空きがあっても、待っている大きいものを追い越さない
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(first);
+            assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "big");
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+            leave.send(()).unwrap();
+            assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "small");
+        });
+    }
+
+    #[test]
+    fn gate_does_not_seat_a_newcomer_that_would_keep_the_waiting_front_out() {
+        // 入れずに待っている先頭 (80) は、いまは入れる (何も入っていない) が、30 が先に入ると
+        // 合計が上限 (100) を超えて入れなくなる。10 なら先頭も入れる
+        let gate = Gate::new(4, 100);
+        let mut state = gate.state.lock().unwrap();
+        state.waiting.push_back(Arc::new(Waiter {
+            cost: 80,
+            thread: std::thread::current(),
+        }));
+        assert!(gate.holds_up_front(&state, 30));
+        assert!(!gate.holds_up_front(&state, 10));
+        // 待っているものがいなければ、誰も止めない
+        state.waiting.clear();
+        assert!(!gate.holds_up_front(&state, 500));
+    }
+
+    #[test]
+    fn gate_keeps_to_its_limits_and_lets_everyone_through_under_a_mixed_load() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 数は 4、合計は 100。5・30・150 (上限より大きい) を取り混ぜて、16 本が 40 回ずつ入る
+        let gate = Gate::new(4, 100);
+        let inside = Mutex::new((0usize, 0u64));
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for thread in 0..16usize {
+                let (gate, inside, done) = (&gate, &inside, done.clone());
+                scope.spawn(move || {
+                    for round in 0..40usize {
+                        let cost = [5, 30, 150][(thread + round) % 3];
+                        let pass = gate.enter(cost);
+                        {
+                            let mut inside = inside.lock().unwrap();
+                            inside.0 += 1;
+                            inside.1 += cost;
+                            assert!(inside.0 <= 4, "数の上限を超えた");
+                            assert!(inside.1 <= 100 || inside.0 == 1, "合計の上限を超えた");
+                        }
+                        std::thread::yield_now();
+                        {
+                            let mut inside = inside.lock().unwrap();
+                            inside.0 -= 1;
+                            inside.1 -= cost;
+                        }
+                        drop(pass);
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            drop(done);
+            for _ in 0..16 {
+                finished
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("a thread waited at the gate forever");
+            }
+        });
+    }
+
+    fn png_of(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn decode_cost_is_four_bytes_a_pixel_read_from_the_header_alone() {
+        assert_eq!(decode_cost(&png_of(30, 20)), 30 * 20 * 4);
+        assert_eq!(decode_cost(&jpeg(1350, 1920)), 1350 * 1920 * 4);
+        // ヘッダだけで足りる。本体が途切れていても見積もれる
+        let big = png_of(2500, 2500);
+        assert_eq!(decode_cost(&big[..64]), 2500 * 2500 * 4);
+        // 読めない画像は単独でしか通さない
+        assert_eq!(decode_cost(b"not an image"), u64::MAX);
+        assert_eq!(decode_cost(&[]), u64::MAX);
+    }
+
+    #[test]
+    fn quick_dimensions_agree_with_the_image_reader() {
+        let samples = [
+            png_of(30, 20),
+            png_of(1, 1),
+            jpeg(1350, 1920),
+            jpeg(8, 8),
+            jpeg(641, 479),
+        ];
+        for bytes in &samples {
+            let expected = ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap();
+            assert_eq!(quick_dimensions(bytes), Some(expected));
+        }
+        // 読めないものと、途中で切れたものは None (呼んだ側が読み出し器に任せる)
+        assert_eq!(quick_dimensions(b""), None);
+        assert_eq!(quick_dimensions(b"GIF89a"), None);
+        assert_eq!(quick_dimensions(&png_of(30, 20)[..20]), None);
+        assert_eq!(quick_dimensions(&jpeg(641, 479)[..20]), None);
+        assert_eq!(quick_dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
     }
 
     fn size_of(bytes: &[u8]) -> (u32, u32) {
