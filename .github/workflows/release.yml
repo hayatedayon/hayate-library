@@ -160,19 +160,32 @@ jobs:
       - name: Build the app
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # cargo-packager 0.11.8 は AppRun を 0764 で保存するため、appimagetool が拒否する。
-      - name: Prepare AppRun (Linux)
+      # cargo-packager 0.11.8 は、AppImage を作る道具 (AppRun・linuxdeploy・linuxdeploy の
+      # appimage プラグイン) を、ハッシュを照合せずに取ってきて、ビルドの中で動かし、AppImage の
+      # 実行時の部分にも入れる。置いてあるものは取りに行かないので、SHA-256 を照合してから先に置く。
+      # プラグインは、更新のたびに同じ URL の中身が変わる continuous のリリースなので、更新されて
+      # 照合が合わなくなったら、取り直して中身を確かめてから、ここの SHA-256 を直す。
+      # AppRun は 0764 で保存されると appimagetool が拒否するので、0755 で置く。
+      - name: Prepare AppImage tools (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          apprun=$(mktemp)
-          trap 'rm -f "$apprun"' EXIT
-          curl --fail --silent --show-error --location --retry 3 -o "$apprun" \
-            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
-          printf '%s  %s\n' f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f "$apprun" |
-            sha256sum --check
-          install -D -m 0755 "$apprun" "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cache="$HOME/.cache/.cargo-packager/AppImage"
+          fetch() {
+            # 引数: URL、SHA-256、置き先
+            curl --fail --silent --show-error --location --retry 3 -o "$work/file" "$1"
+            printf '%s  %s\n' "$2" "$work/file" | sha256sum --check
+            install -D -m 0755 "$work/file" "$3"
+          }
+          fetch https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+            f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f "$cache/AppRun-x86_64"
+          fetch https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage \
+            e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef "$cache/linuxdeploy-x86_64.AppImage"
+          fetch https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage \
+            31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098 "$cache/linuxdeploy-plugin-appimage.AppImage"
 
       - name: Package the app
         if: steps.packages.outputs.formats != ''
@@ -182,6 +195,30 @@ jobs:
         run: |
           set -euo pipefail
           cargo packager --release --target ${{ matrix.target }} --formats "$FORMATS"
+
+      # cargo-packager 0.11.8 は、NSIS の ApplicationID プラグインを毎回、ハッシュを照合せずに取ってきて
+      # インストーラに入れる (先に置いても使わない)。取ってきた物を、固定した SHA-256 の zip の中の
+      # 物と照合する。合わなければ、このジョブを失敗させて、インストーラを配布物にしない。
+      - name: Check the NSIS plugin in the installer (Windows)
+        if: runner.os == 'Windows' && contains(steps.packages.outputs.formats, 'nsis')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "NSIS-ApplicationID.zip"
+          $expanded = Join-Path $env:RUNNER_TEMP "NSIS-ApplicationID"
+          Invoke-WebRequest -Uri https://github.com/tauri-apps/binary-releases/releases/download/nsis-plugins-v0/NSIS-ApplicationID.zip -OutFile $zip
+          $archive = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($archive -ne "1c2772b0edfb0f96a7524734d6c8fac1fc011f26221faf88f3ed2c950f0c06c0") {
+            throw "NSIS-ApplicationID.zip の SHA-256 が合いません: $archive"
+          }
+          Expand-Archive -Path $zip -DestinationPath $expanded
+          $pinned = (Get-FileHash -Algorithm SHA256 (Join-Path $expanded "ReleaseUnicode/ApplicationID.dll")).Hash
+          $used = Join-Path $env:LOCALAPPDATA ".cargo-packager/NSIS/Plugins/x86-unicode/ApplicationID.dll"
+          $actual = (Get-FileHash -Algorithm SHA256 $used).Hash
+          if ($actual -ne $pinned) {
+            throw "インストーラに入れた ApplicationID.dll が、固定した zip の物と違います: $actual"
+          }
+          Remove-Item -Recurse -Force $zip, $expanded
 
       - name: Package the rpm (Linux)
         if: steps.packages.outputs.rpm == 'true'
