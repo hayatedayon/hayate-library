@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::limits::MAX_TITLE_CHARS;
+
 use super::format::{format_of, Format};
 use super::normalize::normalize_key;
 use super::title::{
@@ -193,10 +195,22 @@ pub fn assign_groups(books: &[BookInput]) -> Vec<Assignment> {
     assignments
 }
 
+/// `text` の先頭 `max` 文字
+fn first_chars(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
 fn clue_for(book: &BookInput) -> Clue {
-    let format = format_of(&book.title);
+    // 題名の長さに上限が無いと、括弧を 1 つずつ外すたびに残りを正規化してためる形と、空白の
+    // 区切りごとに全体を走る形が、長さの 2 乗でメモリと時間を使う。走査は同じ上限で切り詰める
+    // が、上限を決める前に DB へ入った行にも効くよう、ここでも切る
+    let title = first_chars(&book.title, MAX_TITLE_CHARS);
+    let format = format_of(title);
     let series = if !book.series.trim().is_empty() {
-        let name = book.series.trim().to_string();
+        let name = first_chars(book.series.trim(), MAX_TITLE_CHARS).to_string();
         Some(SeriesClue {
             key: normalize_key(&name),
             name,
@@ -205,7 +219,7 @@ fn clue_for(book: &BookInput) -> Clue {
             explicit: true,
         })
     } else {
-        parse_title(&book.title).map(|parsed| SeriesClue {
+        parse_title(title).map(|parsed| SeriesClue {
             key: normalize_key(&parsed.name),
             name: parsed.name,
             index: Some(parsed.number),
@@ -224,7 +238,7 @@ fn clue_for(book: &BookInput) -> Clue {
         }
         None => {
             // 巻数の無い本は、末尾の括弧を1つずつ外したタイトル
-            let mut rest = book.title.trim();
+            let mut rest = title.trim();
             loop {
                 if let Some(name) = series_name(rest) {
                     fallbacks.push(normalize_key(&name));
@@ -407,6 +421,40 @@ mod tests {
                 (String::new(), None),
                 (String::new(), None),
             ]
+        );
+    }
+
+    /// 長い題名 1 つで、シリーズの推定が題名の長さの 2 乗で膨らむ形 (括弧を外した題名をためる形と、
+    /// 空白の区切りごとに題名全体を走る形) を、一定の時間で終える
+    #[test]
+    fn an_extremely_long_title_does_not_blow_up_the_series_guess() {
+        let started = std::time::Instant::now();
+        let brackets = format!("a{}", "()".repeat(20_000));
+        let words = format!("a{}", " 1 b".repeat(10_000));
+        let books = [
+            book(1, &brackets),
+            book(2, &words),
+            book(3, "はやて図書室 1"),
+            book(4, "はやて図書室 2"),
+        ];
+        let assigned = groups(&books);
+        assert_eq!(assigned[2], ("はやて図書室".to_string(), Some(1.0)));
+        assert_eq!(assigned[3], ("はやて図書室".to_string(), Some(2.0)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_title_up_to_the_limit_is_read_as_before() {
+        // 上限の長さの題名でも巻数は読める (上限は、普通の題名にかからない値)
+        let long = "あ".repeat(crate::limits::MAX_TITLE_CHARS - 10);
+        let books = [book(1, &format!("{long} 1")), book(2, &format!("{long} 2"))];
+        assert_eq!(
+            groups(&books),
+            [(long.clone(), Some(1.0)), (long, Some(2.0))]
         );
     }
 }

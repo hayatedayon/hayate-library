@@ -23,6 +23,7 @@ mod fingerprint;
 mod ingest;
 mod library;
 mod licenses;
+mod limits;
 mod memory;
 mod moved_books;
 mod next_volume;

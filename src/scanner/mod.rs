@@ -282,7 +282,9 @@ pub fn scan_with_connection(
                             // (走査で見つけた本なので、remove_unseen は消さない)
                             progress.errors += 1;
                         }
-                        Ok(Some(row)) => {
+                        Ok(Some(mut row)) => {
+                            // 本から読んだ書誌は、DB に入れる前に長さと個数を上限に収める
+                            row.metadata.clamp();
                             let m = &row.metadata;
                             // RETURNING id: 追加でも更新でも、タグを入れ替える先の本が分かる
                             let book_id: i64 = upsert.query_row(
@@ -1456,10 +1458,65 @@ mod tests {
             "Huge (3)",
             &opf("Huge", &"a".repeat(MAX_OPF_BYTES as usize + 1)),
         );
+        // 大きさの上限に収まる、極端に長い題名と多すぎるタグ (括弧を外すごとに題名をためる形と、
+        // 空白の区切りごとに題名全体を走る形は、シリーズの推定が題名の長さの 2 乗になる)
+        make_book(lib.path(), "Long (4)", &long_bibliography_opf("()", " 1 b"));
 
         let progress = scan(&conn, lib.path());
         assert_eq!(progress.errors, 2);
-        assert_eq!(titles(&conn), ["Good"]);
+        let titles = titles(&conn);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles[0], "Good");
+        assert_eq!(titles[1].chars().count(), crate::limits::MAX_TITLE_CHARS);
+    }
+
+    /// 題名が `unit` の繰り返しで 2 MiB 近くあり、タグも多い OPF
+    fn long_bibliography_opf(first_unit: &str, second_unit: &str) -> String {
+        let title = format!(
+            "a{}{}",
+            first_unit.repeat(40_000),
+            second_unit.repeat(20_000)
+        );
+        let subjects: String = (0..40_000)
+            .map(|n| format!("<dc:subject>t{n}</dc:subject>"))
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    {subjects}
+  </metadata>
+</package>"#
+        )
+    }
+
+    #[test]
+    fn a_long_bibliography_is_cut_before_it_reaches_the_database() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let content = long_bibliography_opf("()", " 1 b");
+        assert!(content.len() < MAX_OPF_BYTES as usize, "{}", content.len());
+        make_book(lib.path(), "Long (1)", &content);
+
+        let started = std::time::Instant::now();
+        let progress = scan(&conn, lib.path());
+        assert_eq!((progress.updated, progress.errors), (1, 0));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let tags: i64 = conn
+            .query_row("SELECT COUNT(*) FROM book_tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tags as usize, crate::limits::MAX_TAGS);
+        let title: String = conn
+            .query_row("SELECT title FROM books", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title.chars().count(), crate::limits::MAX_TITLE_CHARS);
     }
 
     #[test]
