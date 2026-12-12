@@ -47,6 +47,10 @@ const MAX_ENLARGED_PIXELS: u64 = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// ディスクに残した 1 枚を読み込む上限。自分で書いたものだが、壊れていても困らないように
 const MAX_STORED_BYTES: u64 = 8 * 1024 * 1024;
+/// 小さい (幅が足りている) 表紙を、焼き直さずにそのまま使う大きさの上限。これを超えるものは、
+/// 幅が小さくても JPEG に焼き直す。縦に極端に長い画像などが、元のままで 32MiB のメモリのキャッシュと
+/// ディスクへの書き込み (上の 8MiB を超えると読み戻せない) を占めないようにする
+const MAX_KEPT_ORIGINAL_BYTES: usize = 2 * 1024 * 1024;
 /// ディスクに残した 1 枚の頭に付ける印。作り直しの判断に使う鍵と、画像の種類
 const STORED_HEADER_BYTES: usize = 9;
 
@@ -85,9 +89,9 @@ fn shrink_source(
     width: u32,
 ) -> Option<Cover> {
     // GIF は、アニメーションでも最初のフレームだけを JPEG に焼き直す (ためておく形式にも GIF は無い)。
-    // 小さいものは広げない
+    // 小さいものは広げない。ただし、バイト数が大きすぎるものは焼き直す
     let small = source.width <= width;
-    if small && content_type != "image/gif" {
+    if small && content_type != "image/gif" && bytes.len() <= MAX_KEPT_ORIGINAL_BYTES {
         return Some(Cover {
             content_type,
             bytes,
@@ -1713,6 +1717,42 @@ mod tests {
         let kept = shrink(original.clone(), "image/jpeg").unwrap();
 
         assert_eq!(kept.bytes, original, "焼き直さない");
+    }
+
+    /// 乱数のような模様の PNG (圧縮が効かず、画素数の割に大きいファイルになる)
+    fn noisy_png(width: u32, height: u32) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let image = RgbImage::from_fn(width, height, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let [a, b, c, ..] = state.to_le_bytes();
+            image::Rgb([a, b, c])
+        });
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn re_encodes_a_narrow_cover_whose_file_is_too_big_to_keep_as_it_is() {
+        // 幅は足りていても、ファイルが大きいままだと、メモリのキャッシュを占め、ディスクにも残せない
+        let big = noisy_png(300, 3000);
+        assert!(big.len() > MAX_KEPT_ORIGINAL_BYTES, "{}", big.len());
+
+        let cover = shrink(big.clone(), "image/png").unwrap();
+
+        assert_eq!(cover.content_type, "image/jpeg");
+        assert!(cover.bytes.len() < big.len());
+        assert!(cover.bytes.len() <= MAX_KEPT_ORIGINAL_BYTES);
+
+        // 小さいままで足りるものは、これまでどおり焼き直さない
+        let small = noisy_png(100, 100);
+        assert!(small.len() <= MAX_KEPT_ORIGINAL_BYTES);
+        let kept = shrink(small.clone(), "image/png").unwrap();
+        assert_eq!((kept.content_type, kept.bytes), ("image/png", small));
     }
 
     #[test]
