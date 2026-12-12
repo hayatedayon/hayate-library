@@ -193,11 +193,14 @@ fn csv_line(cells: impl IntoIterator<Item = String>) -> String {
     line
 }
 
-/// 表計算ソフトが数式として評価する文字で始まるか。先頭の半角空白は飛ばして見る
+/// 表計算ソフトが数式として評価する文字で始まるか。先頭の空白 (半角と全角) は飛ばして見る。
+///
+/// 日本語の環境では、全角の `＝＋－＠` も、入力のときに半角へ直されて数式になりうる。
+/// 表計算ソフトごとに書き出した CSV の読み方が違い、確かめきれないので、半角と同じに扱う
 fn starts_like_formula(value: &str) -> bool {
     matches!(
-        value.trim_start_matches(' ').chars().next(),
-        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+        value.trim_start_matches([' ', '\u{3000}']).chars().next(),
+        Some('=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠' | '\t' | '\r')
     )
 }
 
@@ -357,6 +360,12 @@ mod tests {
             "=HYPERLINK(\"http://x\",\"y\")",
             "  =1+1",
             "=cmd|' /C calc'!A0",
+            // 全角の記号と、全角の空白に続く記号
+            "＝1+1",
+            "＋1",
+            "－1",
+            "＠SUM(A1)",
+            "\u{3000}＝1+1",
         ] {
             let cell = csv_cell(danger);
             let inner = cell.trim_matches('"');
@@ -368,10 +377,11 @@ mod tests {
         // 引用符で囲む欄でも、囲みの内側の先頭に足す
         assert_eq!(csv_cell("=A,B"), "\"'=A,B\"");
         assert_eq!(csv_cell("=\"x\""), "\"'=\"\"x\"\"\"");
-        // 先頭でなければそのまま。全角の記号は数式にならない
+        // 先頭でなければそのまま。数式の記号でない全角の字 (数字・長音) もそのまま
         assert_eq!(csv_cell("a=b"), "a=b");
         assert_eq!(csv_cell("１+１"), "１+１");
-        assert_eq!(csv_cell("＝１"), "＝１");
+        assert_eq!(csv_cell("ーを探して"), "ーを探して");
+        assert_eq!(csv_cell("a＝b"), "a＝b");
         assert_eq!(csv_cell("'=1"), "'=1");
         assert_eq!(csv_cell("-"), "'-");
     }
