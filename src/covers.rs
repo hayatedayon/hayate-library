@@ -357,12 +357,28 @@ impl Source {
 /// になる。image の展開 (zune-jpeg) はこれができない。
 /// JPEG でないもの、RGB・グレーでないもの (CMYK など) は `None` で、[`decode_image`] に回す
 fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
+    decode_jpeg_within(bytes, width, height, MAX_DECODE_BYTES)
+}
+
+/// [`decode_jpeg`] を、使ってよいメモリを `budget` バイトまでにして行う
+fn decode_jpeg_within(bytes: &[u8], width: u32, height: u32, budget: u64) -> Option<Source> {
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
-    decoder.set_max_decoding_buffer_size(usize::try_from(MAX_DECODE_BYTES).ok()?);
+    decoder.set_max_decoding_buffer_size(usize::try_from(budget).ok()?);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
     let (full_width, full_height) = (u32::from(info.width), u32::from(info.height));
     if full_width > MAX_SOURCE_PIXELS || full_height > MAX_SOURCE_PIXELS {
+        return None;
+    }
+    // `set_max_decoding_buffer_size` が数えるのは出力のバッファだけで、プログレッシブとロスレスが
+    // 展開の前に原寸ぶん確保する係数の置き場は数えない (縮めながら展開する指定でも原寸ぶん要る)。
+    // 辺の上限だけでは通ってしまうので、先に自分で数えて断る。断ったものは、確保に上限が効く
+    // [`decode_image`] に回る
+    if !matches!(
+        info.coding_process,
+        jpeg_decoder::CodingProcess::DctSequential
+    ) && wide_decode_bytes(full_width, full_height, info.pixel_format) > budget
+    {
         return None;
     }
     // 高さ `height` の枠も埋められる幅にする (丸めで 1 画素足りなくならないよう、1 足す)
@@ -391,6 +407,14 @@ fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
         width: full_width,
         height: full_height,
     })
+}
+
+/// プログレッシブとロスレスの JPEG が、展開の前に確保する係数の置き場の大きさ (バイト)。
+/// 成分ごとに、16 画素に切り上げた幅×高さの 16 ビット。成分の数は、画素の形式の 1 画素のバイト数で
+/// 多めに見積もる
+fn wide_decode_bytes(width: u32, height: u32, format: jpeg_decoder::PixelFormat) -> u64 {
+    let round_up = |value: u32| u64::from(value).div_ceil(16) * 16;
+    round_up(width) * round_up(height) * 2 * format.pixel_bytes() as u64
 }
 
 /// JPEG 以外 (と [`decode_jpeg`] が扱わない JPEG) を、原寸で展開する
@@ -1610,6 +1634,40 @@ mod tests {
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    /// 与えた大きさのプログレッシブ JPEG を作る
+    fn progressive_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let pixels = vec![120u8; usize::from(width) * usize::from(height) * 3];
+        let mut bytes = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, COVER_QUALITY);
+        encoder.set_progressive(true);
+        encoder
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_progressive_jpeg_is_counted_for_the_coefficients_it_holds_before_decoding() {
+        // プログレッシブは、展開の前に原寸の係数 (成分ごとに 16 ビット) を確保する。出力のバッファの
+        // 上限には数えられないので、自分で数えて断り、断ったものは確保に上限が効く image に回す
+        let bytes = progressive_jpeg(200, 200);
+        let needed = 208 * 208 * 2 * 3;
+        assert!(decode_jpeg_within(&bytes, 100, 0, needed).is_some());
+        assert!(decode_jpeg_within(&bytes, 100, 0, needed - 1).is_none());
+        // 順次の JPEG は係数を原寸で持たないので、同じ上限でも通る
+        assert!(decode_jpeg_within(&jpeg(200, 200), 100, 0, 200 * 200 * 3).is_some());
+        // 上限の内側なら、普通に読める (image に回っても読めて、大きさは同じ)
+        let source = decode_for(&bytes, COVER_WIDTH, 0).unwrap();
+        assert_eq!((source.width, source.height), (200, 200));
+        // 辺の上限の内側でも、原寸の係数が展開の上限を超える大きさは断る
+        assert!(
+            wide_decode_bytes(20_000, 20_000, jpeg_decoder::PixelFormat::RGB24) > MAX_DECODE_BYTES
+        );
+        assert!(
+            wide_decode_bytes(4_000, 6_000, jpeg_decoder::PixelFormat::RGB24) < MAX_DECODE_BYTES
+        );
     }
 
     #[test]
