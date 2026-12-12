@@ -39,6 +39,9 @@ const COVER_QUALITY: u8 = 82;
 const MAX_SOURCE_PIXELS: u32 = 20_000;
 /// 画像を展開するときに使ってよいメモリの上限
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// 枠を埋めるために広げた中間画像の画素数の上限 (8M 画素、RGB で 24MiB)。普通の表紙は枠の数倍までで
+/// 収まる。これを超えるのは極端に細長い画像だけで、枠に写る範囲だけを先に切り出してから広げる
+const MAX_ENLARGED_PIXELS: u64 = 8 * 1024 * 1024;
 
 /// ためておく表紙の合計の上限。超えたら、長く使われていないものから捨てる
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -221,17 +224,46 @@ pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
         );
     }
     // 枠より小さい画像は広げる (面積平均は縮めるためのもの)
-    let resized = image::imageops::resize(
-        image,
-        plan.target_width,
-        plan.target_height,
-        image::imageops::FilterType::CatmullRom,
-    );
-    if plan.width == plan.target_width && plan.height == plan.target_height {
-        return resized;
+    let (enlarged, crop_x, crop_y) = enlarge(image, &plan);
+    if (crop_x, crop_y) == (0, 0) && enlarged.dimensions() == (plan.width, plan.height) {
+        return enlarged;
     }
-    image::imageops::crop_imm(&resized, plan.crop_x, plan.crop_y, plan.width, plan.height)
-        .to_image()
+    image::imageops::crop_imm(&enlarged, crop_x, crop_y, plan.width, plan.height).to_image()
+}
+
+/// 枠より小さい画像を、枠を埋める大きさまで広げる。広げた画像と、そこから枠を切り抜く位置を返す。
+///
+/// 広げた大きさ (`plan.target_*`) は、画像の縦横比が極端だと枠の何百倍にもなる (幅 1 × 高さ 20,000 の
+/// 画像を幅 174 の枠に合わせると 174 × 3,480,000 画素)。全体を作ってから切り抜くと数 GB・十数秒に
+/// なるので、[`MAX_ENLARGED_PIXELS`] を超えるときは、枠に写る範囲を元の画像から先に切り出して、
+/// 枠の大きさへ直接広げる (切り出しは画素の単位なので、枠の端は最大で 1 画素ずれる。
+/// そこまで広げる画像は、もとの絵が分からないほど引き伸ばされている)
+fn enlarge(image: &RgbImage, plan: &FitPlan) -> (RgbImage, u32, u32) {
+    let filter = image::imageops::FilterType::CatmullRom;
+    let area = u64::from(plan.target_width) * u64::from(plan.target_height);
+    if area <= MAX_ENLARGED_PIXELS {
+        let resized = image::imageops::resize(image, plan.target_width, plan.target_height, filter);
+        return (resized, plan.crop_x, plan.crop_y);
+    }
+    let window = |crop: u32, length: u32, target: u32, source: u32| -> (u32, u32) {
+        let (crop, end) = (u64::from(crop), u64::from(crop + length));
+        let source = u64::from(source);
+        let start = crop * source / u64::from(target.max(1));
+        let end = (end * source)
+            .div_ceil(u64::from(target.max(1)))
+            .min(source);
+        // 1 画素は残す
+        let start = start.min(source.saturating_sub(1)) as u32;
+        (start, ((end as u32).max(start + 1)) - start)
+    };
+    let (x, width) = window(plan.crop_x, plan.width, plan.target_width, image.width());
+    let (y, height) = window(plan.crop_y, plan.height, plan.target_height, image.height());
+    let part = image::imageops::crop_imm(image, x, y, width, height).to_image();
+    (
+        image::imageops::resize(&part, plan.width, plan.height, filter),
+        0,
+        0,
+    )
 }
 
 /// 展開した画像を、枠 (`width`×`height`) に合わせて直接 RGBA (不透明) で `dst` に書き出す。
@@ -272,20 +304,8 @@ pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
         );
         return;
     }
-    let resized = image::imageops::resize(
-        image,
-        plan.target_width,
-        plan.target_height,
-        image::imageops::FilterType::CatmullRom,
-    );
-    copy_cropped_rgb_to_rgba(
-        &resized,
-        plan.crop_x,
-        plan.crop_y,
-        plan.width,
-        plan.height,
-        dst,
-    );
+    let (enlarged, crop_x, crop_y) = enlarge(image, &plan);
+    copy_cropped_rgb_to_rgba(&enlarged, crop_x, crop_y, plan.width, plan.height, dst);
 }
 
 /// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す
@@ -1579,6 +1599,42 @@ mod tests {
         assert!(
             pixel.iter().all(|&value| value.abs_diff(90) <= 2),
             "{pixel:?}"
+        );
+    }
+
+    /// 単色の PNG (細長い表紙の再現用。圧縮が効くので小さいファイルのまま)
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = RgbImage::from_pixel(width, height, image::Rgb([30, 60, 90]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn an_extremely_thin_cover_fits_a_frame_without_a_huge_intermediate_image() {
+        // 幅 1 × 高さ 20,000 の PNG は 200 バイトに満たない。枠を埋める倍率をそのまま掛けると、
+        // 174 × 3,480,000 画素の中間画像を作って数 GB・十数秒かかった
+        let started = std::time::Instant::now();
+        for (width, height) in [(1, 20_000), (20_000, 1), (2, 4_000)] {
+            let source = decode_for(&png(width, height), 174, 261).unwrap();
+            let mut rgba = vec![0u8; 174 * 261 * 4];
+            fit_rgba_into(&source, 174, 261, &mut rgba);
+            let middle = &rgba[(130 * 174 + 87) * 4..][..4];
+            assert!(
+                middle[..3]
+                    .iter()
+                    .zip([30, 60, 90])
+                    .all(|(&a, b)| a.abs_diff(b) <= 2),
+                "{width}x{height}: {middle:?}"
+            );
+            assert_eq!(fit(&source, 174, 261).dimensions(), (174, 261));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
         );
     }
 
