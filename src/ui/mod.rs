@@ -31,6 +31,7 @@ pub(crate) mod i18n;
 mod images;
 mod list;
 mod mark_search;
+mod markup_guard;
 mod nav;
 mod organization;
 mod preferences;

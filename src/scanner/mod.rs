@@ -484,8 +484,12 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
         return Ok(None);
     };
 
-    let content = fs::read_to_string(&opf_path)
-        .map_err(|err| format!("metadata.opf を読み込めません: {err}"))?;
+    // 大きさを見てから読むまでの間に差し替えられても、上限より多くは読まない
+    let content = crate::files::read_limited(&opf_path, MAX_OPF_BYTES)
+        .ok_or_else(|| "metadata.opf を読み込めないか、大きすぎます".to_string())
+        .and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|err| format!("metadata.opf を読み込めません: {err}"))
+        })?;
     let metadata = parse_opf(&content)?;
     // 表紙ファイルが本のフォルダにあれば、その印を残す (cover.jpg が無ければ、本のファイルの
     // 中の表紙を使うので 0)
