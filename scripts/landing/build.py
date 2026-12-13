@@ -107,16 +107,18 @@ def link_list(items: list[tuple[str, str, str]]) -> str:
 # `--update-icons` で書き直させる (手でコピーしない)
 
 ICON_DIR = Path(__file__).resolve().parent / "icons"
-LOGO_MARK = re.compile(r'<g transform="translate\([-\d. ]+\) scale\(0\.125\d*\)">')
+# 印の <g> は、前のロゴ (印が上、文字が下) では translate(..) scale(0.125)、今のロゴ (印が左、文字が右) では scale(0.117188)。
+# どちらも中は 1024 四方の座標。文字の <g> は scale が 0.5 や 0.62 なので当たらない
+LOGO_MARK = re.compile(r'<g transform="(?:translate\([-\d. ]+\) )?scale\(0\.1\d*\)">')
 SIBLING = {"reader": "hayate-reader", "library": "hayate-library"}
 
 
 def extract_mark(logo: str) -> str:
-    """ロゴの SVG の最初の <g transform="translate(..) scale(0.125)"> (印。中は 1024 四方の座標) の中身だけを、
+    """ロゴの SVG の最初の印の <g transform="scale(0.117188)"> (前のロゴは translate(..) scale(0.125) も。中は 1024 四方の座標) の中身だけを、
     viewBox="0 0 1024 1024" の SVG にする。文字のロゴは含めない。<g> の入れ子 (Library の mask) も数える"""
     m = LOGO_MARK.search(logo)
     if not m:
-        raise SystemExit("docs/logo.svg に印の <g transform=\"translate(…) scale(0.125)\"> が見つかりません")
+        raise SystemExit("docs/logo.svg に印の <g transform=\"scale(0.117188)\"> (前のロゴは translate(…) scale(0.125)) が見つかりません")
     depth, pos = 1, m.end()
     while depth:
         nxt = re.compile(r"<g[\s>]|</g>").search(logo, pos)
