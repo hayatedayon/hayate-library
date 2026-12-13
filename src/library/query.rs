@@ -214,12 +214,18 @@ impl ListQuery {
                 conditions.push("books_fts MATCH :q".to_string());
                 values.push((":q", format!("\"{}\"", self.query.replace('"', "\"\""))));
             } else {
+                // `%` と `_` は LIKE のワイルドカードなので、打った文字そのものとして探す
                 conditions.push(
-                    "(books.title LIKE :q OR books.authors LIKE :q \
-                     OR books.tags LIKE :q OR books.series LIKE :q)"
+                    "(books.title LIKE :q ESCAPE '\\' OR books.authors LIKE :q ESCAPE '\\' \
+                     OR books.tags LIKE :q ESCAPE '\\' OR books.series LIKE :q ESCAPE '\\')"
                         .to_string(),
                 );
-                values.push((":q", format!("%{}%", self.query)));
+                let escaped = self
+                    .query
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                values.push((":q", format!("%{escaped}%")));
             }
         }
         if let Some(series_key) = &self.series_key {

@@ -796,6 +796,34 @@ mod tests {
     }
 
     #[test]
+    fn a_short_query_matches_percent_underscore_and_backslash_as_themselves() {
+        let (_dir, conn) = db_with_books(&[
+            ("100% 読んだ", "A"),
+            ("a_b", "B"),
+            ("C:\\books", "C"),
+            ("plain", "D"),
+        ]);
+        let found = |text: &str| -> Vec<String> {
+            titles(&list_books(&conn, &query(Some(text))).unwrap())
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        // `%` は「何にでも当たる」印ではなく、`%` の入った題名だけに当たる
+        assert_eq!(found("%"), ["100% 読んだ"]);
+        assert_eq!(found("0%"), ["100% 読んだ"]);
+        // `_` は「1 文字に当たる」印ではなく、`_` の入った題名だけに当たる
+        assert_eq!(found("_"), ["a_b"]);
+        assert_eq!(found("a_"), ["a_b"]);
+        // エスケープの文字そのものも、その文字の入った題名だけに当たる
+        assert_eq!(found("\\"), ["C:\\books"]);
+        assert_eq!(found(":\\"), ["C:\\books"]);
+        // ふつうの 1〜2 文字の検索は今までどおり
+        assert_eq!(found("pl"), ["plain"]);
+        assert_eq!(found("D"), ["plain"]);
+    }
+
+    #[test]
     fn fts_syntax_in_the_query_is_treated_as_text() {
         let (_dir, conn) = db_with_books(&[("Book", "A")]);
         for q in ["\" OR title:*", "NEAR(a b)", "title:Book"] {
