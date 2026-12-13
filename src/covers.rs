@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::Thread;
 
-use image::{ImageReader, Limits, RgbImage};
+use image::{DynamicImage, GrayImage, ImageBuffer, ImageReader, Limits, Pixel, RgbImage};
 
 /// 縮めた表紙の幅。一覧のカードは 160px 前後、詳細の表紙は 180px なので、
 /// 高解像度の画面でも足りるよう 2 倍強にとる
@@ -99,19 +99,35 @@ fn shrink_source(
     }
 
     let resized;
-    let thumbnail = if small {
-        &source.image
+    // 広げない画像は、グレースケールなら 1 チャンネルのまま焼き直す (RGB に直さない)
+    let (raw, thumb_width, thumb_height, color) = if small {
+        let color = if source.raster.channels() == 1 {
+            jpeg_encoder::ColorType::Luma
+        } else {
+            jpeg_encoder::ColorType::Rgb
+        };
+        (
+            source.raster.raw(),
+            source.raster.width(),
+            source.raster.height(),
+            color,
+        )
     } else {
         resized = resize_to_width(source, width);
-        &resized
+        (
+            resized.as_raw().as_slice(),
+            resized.width(),
+            resized.height(),
+            jpeg_encoder::ColorType::Rgb,
+        )
     };
     let mut encoded = Vec::new();
     jpeg_encoder::Encoder::new(&mut encoded, COVER_QUALITY)
         .encode(
-            thumbnail.as_raw(),
-            u16::try_from(thumbnail.width()).ok()?,
-            u16::try_from(thumbnail.height()).ok()?,
-            jpeg_encoder::ColorType::Rgb,
+            raw,
+            u16::try_from(thumb_width).ok()?,
+            u16::try_from(thumb_height).ok()?,
+            color,
         )
         .ok()?;
     Some(Cover {
@@ -138,8 +154,8 @@ pub fn decode_to_width_aligned(
     let width = width.max(1);
     // 縮める割合が 2 倍より小さいと、面積平均で画素がにじむ ([`decode_size_for_fit`])
     let source = decode_for(bytes, width.saturating_mul(2), 0)?;
-    if source.image.width() <= width {
-        return Some(source.image);
+    if source.raster.width() <= width {
+        return Some(source.raster.into_rgb());
     }
     Some(resize_to_width_aligned(&source, width, hint_height))
 }
@@ -208,12 +224,13 @@ fn fit_plan(source: &Source, width: u32, height: u32) -> FitPlan {
 #[cfg(test)]
 pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
     let plan = fit_plan(source, width, height);
-    let image = &source.image;
+    let image = &source.raster;
     if image.dimensions() == (plan.target_width, plan.target_height) {
+        let rgb = image.to_rgb();
         if plan.width == plan.target_width && plan.height == plan.target_height {
-            return image.clone();
+            return rgb;
         }
-        return image::imageops::crop_imm(image, plan.crop_x, plan.crop_y, plan.width, plan.height)
+        return image::imageops::crop_imm(&rgb, plan.crop_x, plan.crop_y, plan.width, plan.height)
             .to_image();
     }
     if image.width() >= plan.target_width && image.height() >= plan.target_height {
@@ -242,7 +259,26 @@ pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
 /// なるので、[`MAX_ENLARGED_PIXELS`] を超えるときは、枠に写る範囲を元の画像から先に切り出して、
 /// 枠の大きさへ直接広げる (切り出しは画素の単位なので、枠の端は最大で 1 画素ずれる。
 /// そこまで広げる画像は、もとの絵が分からないほど引き伸ばされている)
-fn enlarge(image: &RgbImage, plan: &FitPlan) -> (RgbImage, u32, u32) {
+fn enlarge(image: &Raster, plan: &FitPlan) -> (RgbImage, u32, u32) {
+    match image {
+        Raster::Rgb(image) => enlarge_buffer(image, plan),
+        Raster::Gray(image) => {
+            // 広げたあとは 1 回の上限 ([`MAX_ENLARGED_PIXELS`]) か枠の大きさまでなので、RGB に直す
+            let (enlarged, crop_x, crop_y) = enlarge_buffer(image, plan);
+            (
+                DynamicImage::ImageLuma8(enlarged).into_rgb8(),
+                crop_x,
+                crop_y,
+            )
+        }
+    }
+}
+
+/// [`enlarge`] を、画素の形 (RGB・グレー) のまま行う
+fn enlarge_buffer<P: Pixel<Subpixel = u8> + 'static>(
+    image: &ImageBuffer<P, Vec<u8>>,
+    plan: &FitPlan,
+) -> (ImageBuffer<P, Vec<u8>>, u32, u32) {
     let filter = image::imageops::FilterType::CatmullRom;
     let area = u64::from(plan.target_width) * u64::from(plan.target_height);
     if area <= MAX_ENLARGED_PIXELS {
@@ -276,9 +312,9 @@ pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
     let plan = fit_plan(source, width, height);
     let expected = plan.width as usize * plan.height as usize * 4;
     assert_eq!(dst.len(), expected);
-    let image = &source.image;
+    let image = &source.raster;
     if image.dimensions() == (plan.target_width, plan.target_height) {
-        copy_cropped_rgb_to_rgba(
+        copy_cropped_to_rgba(
             image,
             plan.crop_x,
             plan.crop_y,
@@ -309,39 +345,146 @@ pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
         return;
     }
     let (enlarged, crop_x, crop_y) = enlarge(image, &plan);
-    copy_cropped_rgb_to_rgba(&enlarged, crop_x, crop_y, plan.width, plan.height, dst);
+    copy_cropped_to_rgba(&enlarged, crop_x, crop_y, plan.width, plan.height, dst);
 }
 
-/// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す
-fn copy_cropped_rgb_to_rgba(
-    image: &RgbImage,
+/// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す (グレーは 3 つの値を同じにする)
+fn copy_cropped_to_rgba<'a>(
+    image: impl Into<View<'a>>,
     crop_x: u32,
     crop_y: u32,
     width: u32,
     height: u32,
     dst: &mut [u8],
 ) {
-    let src_width = image.width() as usize;
-    let raw = image.as_raw();
-    let row_stride = src_width * 3;
-    let x_start = crop_x as usize * 3;
-    let x_len = width as usize * 3;
+    let image = image.into();
+    let channels = image.channels;
+    let row_stride = image.width * channels;
+    let x_start = crop_x as usize * channels;
+    let x_len = width as usize * channels;
     let mut dst_pos = 0;
     for y in crop_y as usize..(crop_y + height) as usize {
-        let src_row = &raw[y * row_stride + x_start..y * row_stride + x_start + x_len];
-        for rgb in src_row.as_chunks::<3>().0 {
-            dst[dst_pos] = rgb[0];
-            dst[dst_pos + 1] = rgb[1];
-            dst[dst_pos + 2] = rgb[2];
-            dst[dst_pos + 3] = 255;
-            dst_pos += 4;
+        let src_row = &image.raw[y * row_stride + x_start..y * row_stride + x_start + x_len];
+        if channels == 3 {
+            for rgb in src_row.as_chunks::<3>().0 {
+                dst[dst_pos] = rgb[0];
+                dst[dst_pos + 1] = rgb[1];
+                dst[dst_pos + 2] = rgb[2];
+                dst[dst_pos + 3] = 255;
+                dst_pos += 4;
+            }
+        } else {
+            for &value in src_row {
+                dst[dst_pos] = value;
+                dst[dst_pos + 1] = value;
+                dst[dst_pos + 2] = value;
+                dst[dst_pos + 3] = 255;
+                dst_pos += 4;
+            }
+        }
+    }
+}
+
+/// 展開した画素。グレースケールの JPEG・PNG は 1 チャンネルのまま持つ (RGB に直すと 3 倍になり、
+/// 展開したものと両方が同時にメモリに載る)。縮めるとき・枠に合わせるときに、1 画素ずつ RGB に直す
+enum Raster {
+    Rgb(RgbImage),
+    Gray(GrayImage),
+}
+
+/// 画素の並びの見え方 (幅・高さ・1 画素のバイト数)。RGB・グレーのどちらも同じ関数で縮める
+#[derive(Clone, Copy)]
+struct View<'a> {
+    raw: &'a [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+}
+
+impl<'a> From<&'a RgbImage> for View<'a> {
+    fn from(image: &'a RgbImage) -> Self {
+        View {
+            raw: image.as_raw(),
+            width: image.width() as usize,
+            height: image.height() as usize,
+            channels: 3,
+        }
+    }
+}
+
+impl<'a> From<&'a GrayImage> for View<'a> {
+    fn from(image: &'a GrayImage) -> Self {
+        View {
+            raw: image.as_raw(),
+            width: image.width() as usize,
+            height: image.height() as usize,
+            channels: 1,
+        }
+    }
+}
+
+impl<'a> From<&'a Raster> for View<'a> {
+    fn from(raster: &'a Raster) -> Self {
+        match raster {
+            Raster::Rgb(image) => image.into(),
+            Raster::Gray(image) => image.into(),
+        }
+    }
+}
+
+impl Raster {
+    fn width(&self) -> u32 {
+        match self {
+            Raster::Rgb(image) => image.width(),
+            Raster::Gray(image) => image.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Raster::Rgb(image) => image.height(),
+            Raster::Gray(image) => image.height(),
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Raster::Rgb(_) => 3,
+            Raster::Gray(_) => 1,
+        }
+    }
+
+    fn raw(&self) -> &[u8] {
+        match self {
+            Raster::Rgb(image) => image.as_raw(),
+            Raster::Gray(image) => image.as_raw(),
+        }
+    }
+
+    /// RGB にして渡す (画素の数が同じ大きさの RGB を新しく作る。RGB なら作り直さない)
+    fn into_rgb(self) -> RgbImage {
+        match self {
+            Raster::Rgb(image) => image,
+            Raster::Gray(image) => DynamicImage::ImageLuma8(image).into_rgb8(),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_rgb(&self) -> RgbImage {
+        match self {
+            Raster::Rgb(image) => image.clone(),
+            Raster::Gray(image) => DynamicImage::ImageLuma8(image.clone()).into_rgb8(),
         }
     }
 }
 
 /// 展開した表紙。JPEG は縮めながら展開するので、`image` は元の画像より小さいことがある
 pub struct Source {
-    image: RgbImage,
+    raster: Raster,
     /// 元の画像の大きさ
     width: u32,
     height: u32,
@@ -350,7 +493,7 @@ pub struct Source {
 impl Source {
     /// 展開した画素が使っているメモリ (バイト)
     pub fn bytes(&self) -> usize {
-        self.image.as_raw().len()
+        self.raster.raw().len()
     }
 }
 
@@ -397,17 +540,18 @@ fn decode_jpeg_within(bytes: &[u8], width: u32, height: u32, budget: u64) -> Opt
     let (out_width, out_height) = decoder.scale(requested, u16::MAX).ok()?;
     let pixels = decoder.decode().ok()?;
     let (out_width, out_height) = (u32::from(out_width), u32::from(out_height));
-    let image = match decoder.info()?.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => RgbImage::from_raw(out_width, out_height, pixels)?,
-        jpeg_decoder::PixelFormat::L8 => RgbImage::from_raw(
-            out_width,
-            out_height,
-            pixels.iter().flat_map(|&value| [value; 3]).collect(),
-        )?,
+    // グレースケールは 1 チャンネルのまま持つ (RGB に直すと、展開した分と合わせて 4 倍になる)
+    let raster = match decoder.info()?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            Raster::Rgb(RgbImage::from_raw(out_width, out_height, pixels)?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            Raster::Gray(GrayImage::from_raw(out_width, out_height, pixels)?)
+        }
         _ => return None,
     };
     Some(Source {
-        image,
+        raster,
         width: full_width,
         height: full_height,
     })
@@ -432,11 +576,15 @@ fn decode_image(bytes: &[u8]) -> Option<Source> {
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
 
-    let image = reader.decode().ok()?.into_rgb8();
+    // 8 ビットのグレースケールは 1 チャンネルのまま持つ
+    let raster = match reader.decode().ok()? {
+        DynamicImage::ImageLuma8(image) => Raster::Gray(image),
+        other => Raster::Rgb(other.into_rgb8()),
+    };
     Some(Source {
-        width: image.width(),
-        height: image.height(),
-        image,
+        width: raster.width(),
+        height: raster.height(),
+        raster,
     })
 }
 
@@ -459,13 +607,13 @@ fn resize_to_width_aligned(source: &Source, width: u32, hint_height: Option<u32>
         .max(1) as u32;
     let height = match hint_height {
         Some(hint)
-            if hint > 0 && hint.abs_diff(calculated) <= 1 && hint <= source.image.height() =>
+            if hint > 0 && hint.abs_diff(calculated) <= 1 && hint <= source.raster.height() =>
         {
             hint
         }
         _ => calculated,
     };
-    area_resize(&source.image, width, height)
+    area_resize(&source.raster, width, height)
 }
 
 /// `image` を `width` x `height` に、面積平均で縮める (大きくはしない前提)。
@@ -473,15 +621,16 @@ fn resize_to_width_aligned(source: &Source, width: u32, hint_height: Option<u32>
 /// 先に縦に縮める。行どうしを足すのは連続したメモリの足し算なので、コンパイラがまとめて
 /// 計算する命令 (SIMD) にでき、画素の多いうちに済ませると速い。横は縮めた後の少ない行で
 /// 行う。途中は小数で持つ
-fn area_resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+fn area_resize<'a>(image: impl Into<View<'a>>, width: u32, height: u32) -> RgbImage {
     area_resize_cropped(image, width, height, 0, 0, width, height)
 }
 
 /// `image` を `target_width` x `target_height` に面積平均で縮めたうち、
 /// `(crop_x, crop_y)` から `width` x `height` の範囲だけを直接作る。
-/// 切り落とす端の画素を計算せず、切り抜き用の 2 つ目の画像も確保しない
-fn area_resize_cropped(
-    image: &RgbImage,
+/// 切り落とす端の画素を計算せず、切り抜き用の 2 つ目の画像も確保しない。
+/// 元がグレーでも、出すのは RGB (縮めたあとの小さい画像なので)
+fn area_resize_cropped<'a>(
+    image: impl Into<View<'a>>,
     target_width: u32,
     target_height: u32,
     crop_x: u32,
@@ -507,10 +656,48 @@ fn area_resize_cropped(
     RgbImage::from_raw(width, height, out).unwrap_or_else(|| RgbImage::new(width, height))
 }
 
-/// [`area_resize_cropped`] の本体。計算した RGB 画素を 1 画素ずつ `emit` へ渡す
+/// [`area_resize_cropped`] の本体。計算した RGB 画素を 1 画素ずつ `emit` へ渡す。
+/// 元の画素が 1 チャンネル (グレー) か 3 チャンネル (RGB) かで、計算の型を分ける
 #[allow(clippy::too_many_arguments)]
-fn area_resize_cropped_with(
-    image: &RgbImage,
+fn area_resize_cropped_with<'a>(
+    image: impl Into<View<'a>>,
+    target_width: u32,
+    target_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+    emit: impl FnMut(u8, u8, u8),
+) {
+    let image = image.into();
+    if image.channels == 1 {
+        area_resize_channels::<1>(
+            image,
+            target_width,
+            target_height,
+            crop_x,
+            crop_y,
+            width,
+            height,
+            emit,
+        );
+    } else {
+        area_resize_channels::<3>(
+            image,
+            target_width,
+            target_height,
+            crop_x,
+            crop_y,
+            width,
+            height,
+            emit,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn area_resize_channels<const C: usize>(
+    image: View<'_>,
     target_width: u32,
     target_height: u32,
     crop_x: u32,
@@ -519,21 +706,22 @@ fn area_resize_cropped_with(
     height: u32,
     mut emit: impl FnMut(u8, u8, u8),
 ) {
-    let (source_width, source_height) = (image.width() as usize, image.height() as usize);
+    debug_assert_eq!(image.channels, C);
+    let (source_width, source_height) = (image.width, image.height);
     let (target_width, target_height) = (target_width as usize, target_height as usize);
     let (crop_x, crop_y) = (crop_x as usize, crop_y as usize);
     let (width, height) = (width as usize, height as usize);
     let down = area_taps_range(source_height, target_height, crop_y..crop_y + height);
     let across = area_taps_range(source_width, target_width, crop_x..crop_x + width);
-    let raw = image.as_raw();
-    let row_len = source_width * 3;
+    let raw = image.raw;
+    let row_len = source_width * C;
     // 横方向で実際に参照する入力列の範囲だけを縦に足す
     let (min_x, max_x) = match (across.taps.first(), across.taps.last()) {
         (Some(&(first, _)), Some(&(last, _))) => (first, last + 1),
         _ => (0, 0),
     };
-    let byte_start = min_x * 3;
-    let byte_end = max_x * 3;
+    let byte_start = min_x * C;
+    let byte_end = max_x * C;
     let mut shortened = vec![0f32; byte_end - byte_start];
 
     for row_idx in 0..down.len() {
@@ -545,21 +733,26 @@ fn area_resize_cropped_with(
             }
         }
         for col_idx in 0..across.len() {
-            let mut pixel = [0f32; 3];
+            let mut pixel = [0f32; C];
             for &(x, weight) in across.get(col_idx) {
-                let offset = (x - min_x) * 3;
-                let from = &shortened[offset..offset + 3];
-                pixel[0] += weight * from[0];
-                pixel[1] += weight * from[1];
-                pixel[2] += weight * from[2];
+                let offset = (x - min_x) * C;
+                let from = &shortened[offset..offset + C];
+                for (sum, &value) in pixel.iter_mut().zip(from) {
+                    *sum += weight * value;
+                }
             }
             // 値は 0 以上なので、0.5 を足して切り捨てれば四捨五入になる (浮動小数から整数への `as` は
             // 0〜255 に収める)。round() は x86-64 の既定の命令では関数呼び出しになり、画素ごとには重い
-            emit(
-                (pixel[0] + 0.5) as u8,
-                (pixel[1] + 0.5) as u8,
-                (pixel[2] + 0.5) as u8,
-            );
+            if C == 1 {
+                let gray = (pixel[0] + 0.5) as u8;
+                emit(gray, gray, gray);
+            } else {
+                emit(
+                    (pixel[0] + 0.5) as u8,
+                    (pixel[1] + 0.5) as u8,
+                    (pixel[2] + 0.5) as u8,
+                );
+            }
         }
     }
 }
@@ -1169,7 +1362,7 @@ mod tests {
     fn an_animated_gif_cover_uses_the_first_frame() {
         let bytes = gif(60, 80, &[[220, 20, 20], [20, 20, 220]]);
         let source = decode_for(&bytes, COVER_WIDTH, 0).unwrap();
-        let pixel = source.image.get_pixel(30, 40).0;
+        let pixel = source.raster.to_rgb().get_pixel(30, 40).0;
         assert!(
             pixel[0] > 150 && pixel[2] < 100,
             "最初の枠 (赤) のはず: {pixel:?}"
@@ -1476,7 +1669,7 @@ mod tests {
         let source = Source {
             width: 200,
             height: 100,
-            image,
+            raster: Raster::Rgb(image),
         };
         let fitted = fit(&source, 50, 50);
         assert_eq!(fitted.dimensions(), (50, 50));
@@ -1490,7 +1683,7 @@ mod tests {
         let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
         let (width, height) = decode_size_for_fit(174, 247);
         let source = decode_for(&shrunk.bytes, width, height).unwrap();
-        assert_eq!(source.image.width(), COVER_WIDTH);
+        assert_eq!(source.raster.width(), COVER_WIDTH);
     }
 
     #[test]
@@ -1577,7 +1770,7 @@ mod tests {
         let source = Source {
             width: 160,
             height: 220,
-            image,
+            raster: Raster::Rgb(image),
         };
         for (w, h) in [
             (80, 110),  // 縮小 (同じ縦横比)
@@ -1605,7 +1798,7 @@ mod tests {
     fn a_large_jpeg_is_decoded_at_a_reduced_size() {
         // 1350 の半分の 675 は 400 以上、4 分の 1 の 338 は足りないので半分で展開する
         let source = decode_jpeg(&jpeg(1350, 1920), COVER_WIDTH, 0).unwrap();
-        assert_eq!(source.image.dimensions(), (675, 960));
+        assert_eq!(source.raster.dimensions(), (675, 960));
         assert_eq!(
             (source.width, source.height),
             (1350, 1920),
@@ -1628,6 +1821,110 @@ mod tests {
             pixel.iter().all(|&value| value.abs_diff(90) <= 2),
             "{pixel:?}"
         );
+    }
+
+    /// 縞と傾きのあるグレースケールの画像 (縮めたときの値の違いが見えるように、一様にしない)
+    fn grey_pattern(width: u32, height: u32) -> GrayImage {
+        GrayImage::from_fn(width, height, |x, y| {
+            image::Luma([((x * 7 + y * 13 + (x / 5) * 31) % 256) as u8])
+        })
+    }
+
+    fn grey_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, COVER_QUALITY)
+            .encode_image(&grey_pattern(width, height))
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_grey_jpeg_is_decoded_into_one_byte_a_pixel_within_the_decode_budget() {
+        // グレースケールを RGB に直すと、展開した分と合わせて 4 倍のメモリが、予算の外で同時に要った。
+        // 持つのは 1 画素 1 バイトの分だけで、予算 (出力のバッファ) とぴったり同じになる
+        let bytes = grey_jpeg(300, 200);
+        let needed = 300 * 200;
+        let source = decode_jpeg_within(&bytes, 300, 0, needed).unwrap();
+        assert_eq!(u64::try_from(source.bytes()).unwrap(), needed);
+        assert_eq!((source.width, source.height), (300, 200));
+        assert!(decode_jpeg_within(&bytes, 300, 0, needed - 1).is_none());
+        // 縮めながら展開しても、1 画素 1 バイト
+        let half = decode_jpeg_within(&bytes, 100, 0, needed).unwrap();
+        assert_eq!(half.bytes(), 150 * 100);
+        // 同じ大きさのカラーの JPEG は、1 画素 3 バイト
+        let colour = decode_jpeg_within(&jpeg(300, 200), 300, 0, 300 * 200 * 3).unwrap();
+        assert_eq!(colour.bytes(), 300 * 200 * 3);
+    }
+
+    #[test]
+    fn a_grey_cover_comes_out_the_same_as_the_same_picture_in_rgb() {
+        let grey = grey_pattern(160, 220);
+        let rgb = DynamicImage::ImageLuma8(grey.clone()).into_rgb8();
+        // 縮める (面積平均) ・切り抜く・同じ大きさ・広げる、のどの道でも、RGB に直してから処理した
+        // ときと 1 画素も違わない
+        assert_eq!(area_resize(&grey, 80, 110), area_resize(&rgb, 80, 110));
+        assert_eq!(
+            area_resize_cropped(&grey, 100, 140, 7, 11, 60, 90),
+            area_resize_cropped(&rgb, 100, 140, 7, 11, 60, 90)
+        );
+        let of_grey = Source {
+            width: 160,
+            height: 220,
+            raster: Raster::Gray(grey),
+        };
+        let of_rgb = Source {
+            width: 160,
+            height: 220,
+            raster: Raster::Rgb(rgb),
+        };
+        for (w, h) in [
+            (80, 110),
+            (50, 50),
+            (160, 220),
+            (160, 100),
+            (200, 280),
+            (400, 300),
+        ] {
+            let mut from_grey = vec![0u8; w * h * 4];
+            let mut from_rgb = vec![0u8; w * h * 4];
+            fit_rgba_into(&of_grey, w as u32, h as u32, &mut from_grey);
+            fit_rgba_into(&of_rgb, w as u32, h as u32, &mut from_rgb);
+            assert!(from_grey == from_rgb, "{w}x{h}");
+            assert_eq!(
+                fit(&of_grey, w as u32, h as u32),
+                fit(&of_rgb, w as u32, h as u32),
+                "{w}x{h}"
+            );
+        }
+        assert_eq!(resize_to_width(&of_grey, 90), resize_to_width(&of_rgb, 90));
+    }
+
+    #[test]
+    fn a_small_grey_cover_is_baked_again_as_one_channel_and_a_grey_png_stays_grey() {
+        // 幅が足りていて、バイト数だけ大きいもの: グレーのまま焼き直し、読み戻してもグレー
+        let source = Source {
+            width: 300,
+            height: 400,
+            raster: Raster::Gray(grey_pattern(300, 400)),
+        };
+        let cover = shrink_source(
+            &source,
+            vec![0; MAX_KEPT_ORIGINAL_BYTES + 1],
+            "image/jpeg",
+            400,
+        )
+        .unwrap();
+        assert_eq!(cover.content_type, "image/jpeg");
+        let back = decode_for(&cover.bytes, 300, 0).unwrap();
+        assert!(matches!(back.raster, Raster::Gray(_)));
+        assert_eq!((back.width, back.height), (300, 400));
+        // 8 ビットのグレースケールの PNG も、展開したまま 1 画素 1 バイト
+        let mut png = Vec::new();
+        grey_pattern(120, 90)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let decoded = decode_for(&png, 400, 0).unwrap();
+        assert_eq!(decoded.bytes(), 120 * 90);
     }
 
     /// 単色の PNG (細長い表紙の再現用。圧縮が効くので小さいファイルのまま)
