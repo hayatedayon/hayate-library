@@ -280,9 +280,38 @@ pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<Stri
 
 /// 本を読んで指紋を作り、本棚に残す。ライブラリの外を指すものは読まない
 fn compute(conn: &Connection, root: &Path, id: i64, path: &str) -> Option<String> {
+    compute_with(conn, root, id, path, || {})
+}
+
+/// [`compute`] の本体。`before_read` は、本のファイルを読む直前に呼ぶ (テストが、読んでいる間の
+/// 走査を再現するための差し込み口)。残すのは、読む前に引いた更新時刻と大きさが今も同じ本だけ。
+/// スキャンは、この 2 つが変わった本の指紋を捨てるので、読んでいる間に差し替えられた本に、
+/// 前のファイルの指紋を残さない (本が無ければ、指紋だけを返して残さない)
+fn compute_with(
+    conn: &Connection,
+    root: &Path,
+    id: i64,
+    path: &str,
+    before_read: impl FnOnce(),
+) -> Option<String> {
+    let stamp: Option<(i64, i64)> = conn
+        .prepare_cached("SELECT epub_mtime, file_size FROM books WHERE id = ?1")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .ok()
+                .flatten()
+        });
+    before_read();
     let value = fingerprint_from_file(root, path)?;
-    if let Ok(mut stmt) = conn.prepare_cached("UPDATE books SET fingerprint = ?1 WHERE id = ?2") {
-        let _ = stmt.execute(rusqlite::params![value, id]);
+    if let Some((epub_mtime, file_size)) = stamp {
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "UPDATE books SET fingerprint = ?1
+             WHERE id = ?2 AND epub_mtime = ?3 AND file_size = ?4",
+        ) {
+            let _ = stmt.execute(rusqlite::params![value, id, epub_mtime, file_size]);
+        }
     }
     Some(value)
 }
@@ -537,6 +566,44 @@ mod tests {
             set_at: "2026-01-01T00:00:00.000Z".into(),
             fingerprint: fingerprint.into(),
         }
+    }
+
+    #[test]
+    fn a_fingerprint_is_kept_only_for_the_file_that_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, path) = shelf_with(dir.path(), "a.epub", b"hayate");
+        let root = dir.path().join("lib");
+        let stored = |conn: &Connection| -> Option<String> {
+            conn.query_row("SELECT fingerprint FROM books", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        // 読んでいる間に走査が本を差し替えた (更新時刻と大きさが変わり、指紋を捨てた) ときは、
+        // 前のファイルの指紋を残さない。指紋そのものは返す
+        let value = compute_with(&conn, &root, 1, &path, || {
+            conn.execute(
+                "UPDATE books SET epub_mtime = epub_mtime + 1, fingerprint = NULL",
+                [],
+            )
+            .unwrap();
+        });
+        assert_eq!(value.as_deref(), Some("v1:6:da01564fe7117561"));
+        assert_eq!(stored(&conn), None);
+
+        // 更新時刻だけ・大きさだけの変わり方でも残さない
+        for change in ["file_size = file_size + 1", "epub_mtime = epub_mtime + 1"] {
+            let value = compute_with(&conn, &root, 1, &path, || {
+                conn.execute(&format!("UPDATE books SET {change}"), [])
+                    .unwrap();
+            });
+            assert!(value.is_some());
+            assert_eq!(stored(&conn), None, "{change}");
+        }
+
+        // 変わらなければ、これまでどおり残す
+        let value = compute_with(&conn, &root, 1, &path, || {});
+        assert_eq!(value.as_deref(), Some("v1:6:da01564fe7117561"));
+        assert_eq!(stored(&conn).as_deref(), Some("v1:6:da01564fe7117561"));
     }
 
     #[test]
