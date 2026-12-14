@@ -36,8 +36,27 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
-/// 表紙を展開して縮めるところ。CPU の数まで。展開した原寸の画像を持つのはこの数まで
-static SHRINKS: LazyLock<covers::Gate> = LazyLock::new(|| covers::Gate::new(cpus()));
+/// 展開している画像の、展開後の大きさの見積もり ([`covers::decode_cost`]) の合計の上限。
+/// 1 枚の展開の上限 (256MiB) と同じにしてある。ふつうの表紙 (1350x1920 の JPEG で見積もりは
+/// 10MB 前後) なら CPU の数が先に効いて、この上限には届かない。大きな画像ばかりのときは、
+/// CPU の数 × 256MiB まで高くなる山を、この上限で抑える
+const SHRINK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 表紙のファイルを読んでから、展開し終える (または後回しの列に渡す) までのあいだ、読んだ
+/// バイト列を持っておける合計の上限。表紙のスレッドは CPU の数の 2 倍いて、読み終えてから
+/// 展開 ([`SHRINKS`]) の順番を待つあいだ、1 本ずつバイト列 (1 枚 20MiB まで) を持つ。数えないと、
+/// 20MiB に近い表紙ばかりのとき 12 本で 240MiB になり、展開の上限 ([`SHRINK_BYTES`]) と後回しの列
+/// ([`MAX_LATER_BYTES`]) の外に積もる。ふつうの表紙 (数百 KB) なら 12 本でも 10MB に届かない。
+/// 読む前に大きさを申告させて待たせるので、待っているあいだは何も持たない。後回しの列に渡した
+/// 分は、列のほうが数える
+const READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 表紙のファイルを読むところ。数は縛らず (表紙のスレッドの数が上限)、バイト数の合計だけを抑える
+static READS: LazyLock<covers::Gate> = LazyLock::new(|| covers::Gate::new(usize::MAX, READ_BYTES));
+
+/// 表紙を展開して縮めるところ。CPU の数までで、展開後の大きさの合計は [`SHRINK_BYTES`] まで。
+/// 展開した原寸の画像を持つのは、この範囲まで
+static SHRINKS: LazyLock<covers::Gate> = LazyLock::new(|| covers::Gate::new(cpus(), SHRINK_BYTES));
 
 // --------------------------------------------------
 // 表紙の要求の待ち行列
@@ -56,6 +75,16 @@ static SHRINKS: LazyLock<covers::Gate> = LazyLock::new(|| covers::Gate::new(cpus
 // ためておく縮めた表紙 (400px に縮めて JPEG に焼き直す。7ms ほど) は後回しの列に積む
 // ([`submit_later`])。後回しの列は、画面に描く表紙の要求が無いときにだけ作る。速くスクロール
 // しても、画面の表紙を作る手が、ためておく表紙の焼き直しに取られない
+//
+// 後回しの列には、件数 ([`MAX_LATER`]) と、持っているバイト数の合計 ([`MAX_LATER_BYTES`]) の
+// 上限がある。超えるときは、入れる側のスレッドが列の一番古い仕事を代わりに作って空けてから
+// 入れる ([`Queue::push_later`])。眠って待つと、表紙のスレッドがみな待って、列を空ける者が
+// いなくなるため。ただし件数が多いだけで、画面に描く表紙の待ちも溜まっている
+// ([`SCREEN_BACKLOG`]) ときは、画面の表紙を先にするため、作らずに古いものを捨てる
+//
+// 表紙のファイルは、読む前に大きさを申告して待つ ([`READS`])。読み終えて展開の順番を待つ
+// あいだに持つバイト列を、後回しの列や展開の上限の外に積まないため。待つのは読む前なので、
+// 待たせるために同じバイト列を持つことはない
 
 /// 表紙を作るスレッドの数。NAS のように 1 回の読み込みの待ちが長いところでも間が空かないよう、
 /// CPU の数より多くする (展開して縮めるのは [`SHRINKS`] で CPU の数まで)
@@ -68,6 +97,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// 後回しの列に積んでおける数
 const MAX_LATER: usize = 64;
 
+/// 後回しの列が件数で一杯のとき、画面に描く表紙の待ちがこれを超えていれば、古い後回しの仕事を
+/// 作らずに捨てる (超えていなければ、入れる側が作って空ける)。画面が一度に求める表紙
+/// (見えている行と前後の行。数十枚) より多く、つまみを引いて何千行も通り過ぎるときの何千件より
+/// 十分に少ない。画面が追いついているうちは、ためておく縮めた表紙を捨てずに作り、追いつけない
+/// ほど溜まったら、画面の表紙を先にする
+const SCREEN_BACKLOG: usize = 128;
+
+/// 後回しの列に積んでおけるバイト数の合計。仕事ごとに、読んだファイル (1 枚 20MiB まで) と、
+/// 持っておく展開した画像の分を数える。ふつうの表紙 (数百 KB から数 MB) なら 64 件が収まる
+/// 大きさで、20MiB の表紙は 3 枚で一杯になる。件数だけでは 64 × 20MiB = 1.28GiB まで積める
+const MAX_LATER_BYTES: usize = 64 * 1024 * 1024;
+
 /// 表紙の要求の待ち行列
 struct Queue {
     jobs: Mutex<Jobs>,
@@ -78,37 +119,73 @@ struct Jobs {
     /// 画面に描く表紙。後から入れたものほど先に作る
     now: Vec<Job>,
     /// 後回しのもの (ためておく縮めた表紙)。`now` が空のときに、入れた順に作る
-    later: VecDeque<Job>,
+    later: VecDeque<Later>,
+    /// `later` が持っているバイト数の合計
+    later_bytes: usize,
+}
+
+/// 後回しの仕事と、それが持っているバイト数 (読んだファイルと展開した画像)
+struct Later {
+    job: Job,
+    bytes: usize,
 }
 
 impl Jobs {
     fn is_empty(&self) -> bool {
         self.now.is_empty() && self.later.is_empty()
     }
+
+    /// 後回しの列の先頭 (一番古いもの) を取り出す
+    fn pop_later(&mut self) -> Option<Job> {
+        let later = self.later.pop_front()?;
+        self.later_bytes -= later.bytes;
+        Some(later.job)
+    }
+
+    /// 後回しの列に入れる。`bytes` は、その仕事が持っているバイト数。
+    ///
+    /// 列が一杯 (バイト数の合計が `budget` を超える、または [`MAX_LATER`] 件) のときは、入れずに
+    /// 仕事を返す。あわせて列の一番古い仕事を返すので、呼んだ側がそれを作って列を空けてから、
+    /// もう一度入れる。仕事の持つバイト列は、呼んだ側が持ったままで、別に写さない。
+    /// `budget` より大きい 1 件は、列に何も無いときだけ入れる。
+    ///
+    /// 件数が多いだけのときは、画面に描く表紙の待ちが [`SCREEN_BACKLOG`] 件を超えているなら、
+    /// 古い仕事を作らずに捨てる (捨てた表紙は、次に見たときに作り直す)。画面の表紙が溜まって
+    /// いるときに、入れる側のスレッドを後回しの仕事に取られないため。バイト数が多いときは、
+    /// 表紙を失わないよう、必ず作って空ける
+    fn try_push_later(&mut self, job: Job, bytes: usize, budget: usize) -> Result<(), (Job, Job)> {
+        let over_bytes = self.later_bytes.saturating_add(bytes) > budget;
+        let full = self.later.len() >= MAX_LATER;
+        if (over_bytes || full) && !self.later.is_empty() {
+            if !over_bytes && self.now.len() > SCREEN_BACKLOG {
+                self.pop_later();
+            } else if let Some(oldest) = self.pop_later() {
+                return Err((job, oldest));
+            }
+        }
+        self.later.push_back(Later { job, bytes });
+        self.later_bytes += bytes;
+        Ok(())
+    }
 }
 
-static QUEUE: Queue = Queue {
-    jobs: Mutex::new(Jobs {
-        now: Vec::new(),
-        later: VecDeque::new(),
-    }),
-    added: Condvar::new(),
-};
+static QUEUE: Queue = Queue::new();
 static START_WORKERS: Once = Once::new();
 /// 動いているスレッドの数。1 本も起こせなければ、求めた側で作る
 static RUNNING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// 表紙の要求を待ち行列に入れる。後から入れたものほど先に作る
 pub fn submit(job: impl FnOnce() + Send + 'static) {
-    push(Box::new(job), false);
+    push(Box::new(job), None);
 }
 
-/// 後回しの列に入れる。画面に描く表紙の要求が無いときに、入れた順に作る
-fn submit_later(job: impl FnOnce() + Send + 'static) {
-    push(Box::new(job), true);
+/// 後回しの列に入れる。画面に描く表紙の要求が無いときに、入れた順に作る。
+/// `bytes` は、その仕事が持っているバイト数 ([`MAX_LATER_BYTES`] の数え方)
+fn submit_later(bytes: usize, job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Some(bytes));
 }
 
-fn push(job: Job, later: bool) {
+fn push(job: Job, later: Option<usize>) {
     START_WORKERS.call_once(|| {
         for index in 0..workers() {
             let spawned = std::thread::Builder::new()
@@ -126,20 +203,18 @@ fn push(job: Job, later: bool) {
         job();
         return;
     }
-    {
-        let mut jobs = QUEUE.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if later {
-            // 速くスクロールし続けると、後回しの仕事がたまっていく (1 つずつ読んだファイルを
-            // 持つ)。多すぎれば古いものから捨てる。捨てた表紙は、次に見たときに作り直す
-            if jobs.later.len() >= MAX_LATER {
-                jobs.later.pop_front();
-            }
-            jobs.later.push_back(job);
-        } else {
-            jobs.now.push(job);
+    match later {
+        Some(bytes) => QUEUE.push_later(job, bytes, MAX_LATER_BYTES),
+        None => {
+            QUEUE
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .now
+                .push(job);
+            QUEUE.added.notify_one();
         }
     }
-    QUEUE.added.notify_one();
 }
 
 /// 表紙を作るスレッドの優先度を下げる (Linux)。速いスクロールでは表紙の展開が CPU を
@@ -165,6 +240,43 @@ fn lower_priority() {
 }
 
 impl Queue {
+    const fn new() -> Self {
+        Queue {
+            jobs: Mutex::new(Jobs {
+                now: Vec::new(),
+                later: VecDeque::new(),
+                later_bytes: 0,
+            }),
+            added: Condvar::new(),
+        }
+    }
+
+    /// 後回しの列に入れる。合計が `budget` を超えるあいだは、入れずに待つ。
+    ///
+    /// 待つあいだは眠らず、列の一番古い仕事を代わりに作って、列を空ける。表紙のスレッドが
+    /// みな入れずに眠ると、列を空ける者がいなくなる。仕事を作って待てば、列は必ず減っていき、
+    /// 取りこぼしも出ない。入れる仕事のバイト列は、このスレッドが持ったまま (列には入れない)
+    fn push_later(&self, mut job: Job, bytes: usize, budget: usize) {
+        loop {
+            let oldest = {
+                let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                match jobs.try_push_later(job, bytes, budget) {
+                    Ok(()) => {
+                        drop(jobs);
+                        self.added.notify_one();
+                        return;
+                    }
+                    Err((back, oldest)) => {
+                        job = back;
+                        oldest
+                    }
+                }
+            };
+            // 1 枚の失敗で、表紙を作るスレッドが減らないように
+            let _ = panic::catch_unwind(AssertUnwindSafe(oldest));
+        }
+    }
+
     fn work(&self) {
         lower_priority();
         // 前に OS へメモリを返してから、何か作ったか
@@ -172,7 +284,7 @@ impl Queue {
         loop {
             let next = {
                 let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-                jobs.now.pop().or_else(|| jobs.later.pop_front())
+                jobs.now.pop().or_else(|| jobs.pop_later())
             };
             match next {
                 Some(job) => {
@@ -215,10 +327,11 @@ pub fn grid_cover(library: &OpenLibrary, id: i64) -> Option<Arc<Cover>> {
         return Some(cover);
     }
     let source = source_of(library, id)?;
-    let (bytes, content_type) = read_cover(library, &source)?;
+    // 読んだバイト列を持つあいだは、札を手放さない (縮め終わるまで)
+    let (bytes, content_type, _reading) = read_cover_admitted(library, &source)?;
     // 原寸のままためると、メモリもディスクも大きくなり、描くたびに展開するのも重い
     let cover = {
-        let _shrinking = SHRINKS.enter();
+        let _shrinking = SHRINKS.enter(covers::decode_cost(&bytes));
         covers::shrink(bytes, content_type)?
     };
     library.thumbnails.put(id, source.key, &cover);
@@ -270,7 +383,7 @@ pub fn card_cover_with<T>(
     deliver: impl FnOnce(Option<T>),
 ) {
     if let Some(cover) = library.covers.get(id) {
-        let _shrinking = SHRINKS.enter();
+        let _shrinking = SHRINKS.enter(covers::decode_cost(&cover.bytes));
         return deliver(from_bytes(&cover.bytes, width, height));
     }
     let Some(source) = source_of(library, id) else {
@@ -279,18 +392,19 @@ pub fn card_cover_with<T>(
     // 残してあれば、ライブラリには触らない
     if let Some(stored) = library.thumbnails.get(id, source.key) {
         let image = {
-            let _shrinking = SHRINKS.enter();
+            let _shrinking = SHRINKS.enter(covers::decode_cost(&stored.bytes));
             from_bytes(&stored.bytes, width, height)
         };
         library.covers.insert(id, Arc::new(stored));
         return deliver(image);
     }
-    let Some((bytes, content_type)) = read_cover(library, &source) else {
+    // 札は、この関数を出るまで (後回しの列に渡し終えるまで) 手放さない。そのあとは列が数える
+    let Some((bytes, content_type, _reading)) = read_cover_admitted(library, &source) else {
         return deliver(None);
     };
     let generation = GENERATION.load(Ordering::SeqCst);
     let decoded = {
-        let _shrinking = SHRINKS.enter();
+        let _shrinking = SHRINKS.enter(covers::decode_cost(&bytes));
         // 画面の表紙と、ためておく縮めた表紙の両方に足りる大きさで展開する
         let (display_width, display_height) = covers::decode_size_for_fit(width, height);
         let Some(decoded) = covers::decode_for(
@@ -303,18 +417,24 @@ pub fn card_cover_with<T>(
         deliver(Some(from_source(&decoded, width, height)));
         decoded
     };
-    // ためておく縮めた表紙は後回しにする。展開したものを持っておける数を超えたら、
+    // ためておく縮めた表紙は後回しにする。展開したものを持っておける数と大きさを超えたら、
     // 読んだファイルだけを持っておき、作るときに展開し直す (メモリを食わないように)
     let held = Held::new(decoded);
+    let bytes_held = bytes.len() + held.as_ref().map_or(0, Held::bytes);
     let library = Arc::clone(library);
     let key = source.key;
-    submit_later(move || {
+    submit_later(bytes_held, move || {
         // スキャンした後は、もう合っていないかもしれない (ライブラリを変えたときは、ためる先も
         // 前のライブラリのもので、もう使われない)
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
-        let _shrinking = SHRINKS.enter();
+        // 持っていた展開済みの画像は、列を出たので、展開の大きさに数える。持っていなければ、これから展開する
+        let cost = match &held {
+            Some(held) => held.bytes() as u64,
+            None => covers::decode_cost(&bytes),
+        };
+        let _shrinking = SHRINKS.enter(cost);
         let decoded = match held {
             Some(held) => held.take(),
             None => match covers::decode_for(&bytes, covers::COVER_WIDTH, 0) {
@@ -340,19 +460,32 @@ pub fn invalidate() {
 
 /// 後回しの仕事が持っておける、展開した表紙の数 (1 枚 2MB 前後)
 const MAX_HELD: usize = 16;
+/// 後回しの仕事が持っておける、展開した表紙 1 枚の大きさ。1350x1920 を原寸で展開したもの
+/// (約 7.8MB) までは持つ。これより大きいものは持たず、作るときに展開し直す。大きな画像を
+/// 持たせると、1 枚で [`MAX_LATER_BYTES`] を使い切ってしまう (8000x8000 の PNG は 192MB)。
+/// 展開し直すのは後回しの仕事の側で、[`SHRINK_BYTES`] の中で待たせて行う
+const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
 /// 後回しの仕事が持っている、展開した表紙。手放すと数を戻す
 struct Held(Option<covers::Source>);
 
 impl Held {
-    /// 持っておける数を超えていれば None
+    /// 持っておける数か大きさを超えていれば None
     fn new(source: covers::Source) -> Option<Self> {
+        if source.bytes() > MAX_HELD_BYTES {
+            return None;
+        }
         if HELD.fetch_add(1, Ordering::SeqCst) >= MAX_HELD {
             HELD.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
         Some(Held(Some(source)))
+    }
+
+    /// 持っている展開した画像のバイト数
+    fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, covers::Source::bytes)
     }
 
     fn take(mut self) -> covers::Source {
@@ -379,6 +512,28 @@ fn source_of(library: &OpenLibrary, id: i64) -> Option<CoverSource> {
     library::cover_source(&conn, id).ok().flatten()
 }
 
+/// [`read_cover`] の、読む前にファイルの大きさを [`READS`] に申告して待つ版。読んだバイト列を
+/// 持っているあいだは、一緒に返す札を手放さない
+fn read_cover_admitted(
+    library: &OpenLibrary,
+    source: &CoverSource,
+) -> Option<(Vec<u8>, &'static str, covers::GatePass<'static>)> {
+    let real = files::resolve_library_file(library.path(), Path::new(&source.path))?;
+    let admit = |len: u64| READS.enter(len);
+    match &source.entry {
+        None => {
+            let content_type = files::image_content_type(&real)?;
+            let (bytes, pass) = files::read_limited_admitted(&real, MAX_COVER_BYTES, admit)?;
+            Some((bytes, content_type, pass))
+        }
+        Some(entry) => {
+            let content_type = files::image_content_type(Path::new(entry))?;
+            let (bytes, pass) = archive::read_entry_admitted(&real, entry, MAX_COVER_BYTES, admit)?;
+            Some((bytes, content_type, pass))
+        }
+    }
+}
+
 /// 表紙の画像を読む。ライブラリの内側の、表紙にできる種類の画像だけ
 fn read_cover(library: &OpenLibrary, source: &CoverSource) -> Option<(Vec<u8>, &'static str)> {
     let real = files::resolve_library_file(library.path(), Path::new(&source.path))?;
@@ -402,6 +557,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -792,5 +948,246 @@ mod tests {
         let from_disk = cached_grid_cover(&reopened, id).unwrap();
         assert_eq!(from_disk.bytes, cover.bytes);
         assert_eq!(cover_size(&from_disk), (covers::COVER_WIDTH, 566));
+    }
+
+    /// 動かした数を数えるだけの仕事
+    fn counting_job(counter: &Arc<AtomicUsize>) -> Job {
+        let counter = Arc::clone(counter);
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    fn empty_jobs() -> Jobs {
+        Jobs {
+            now: Vec::new(),
+            later: VecDeque::new(),
+            later_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn the_later_queue_takes_what_fits_and_hands_back_the_oldest_when_over_budget() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = empty_jobs();
+        assert!(jobs.try_push_later(counting_job(&counter), 40, 100).is_ok());
+        assert!(jobs.try_push_later(counting_job(&counter), 40, 100).is_ok());
+        assert_eq!(jobs.later_bytes, 80);
+
+        // 3 つ目は入らない。入れずに返し、一番古い 1 つを取り出して渡す
+        let (back, oldest) = match jobs.try_push_later(counting_job(&counter), 40, 100) {
+            Err(handed) => handed,
+            Ok(()) => panic!("a job over the budget was queued"),
+        };
+        assert_eq!((jobs.later.len(), jobs.later_bytes), (1, 40));
+        oldest();
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        // 空いたので、返された仕事が入る
+        assert!(jobs.try_push_later(back, 40, 100).is_ok());
+        assert_eq!((jobs.later.len(), jobs.later_bytes), (2, 80));
+    }
+
+    #[test]
+    fn the_later_queue_takes_one_job_over_the_budget_only_when_it_is_empty() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = empty_jobs();
+        // 何も無ければ、予算より大きくても入る (入れなければ、その表紙は永久に作られない)
+        assert!(jobs
+            .try_push_later(counting_job(&counter), 500, 100)
+            .is_ok());
+        assert_eq!(jobs.later_bytes, 500);
+        // 大きいものがいる間は、小さいものも入らない
+        let (back, oldest) = match jobs.try_push_later(counting_job(&counter), 10, 100) {
+            Err(handed) => handed,
+            Ok(()) => panic!("a job was queued behind one over the budget"),
+        };
+        assert_eq!((jobs.later.len(), jobs.later_bytes), (0, 0));
+        oldest();
+        assert!(jobs.try_push_later(back, 10, 100).is_ok());
+        assert_eq!(jobs.later_bytes, 10);
+    }
+
+    #[test]
+    fn a_full_later_queue_hands_back_its_oldest_job_while_the_screen_keeps_up() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = empty_jobs();
+        for _ in 0..MAX_LATER {
+            assert!(jobs
+                .try_push_later(counting_job(&counter), 3, usize::MAX)
+                .is_ok());
+        }
+        // 画面の表紙の待ちが少ないあいだは、捨てずに、一番古い仕事を作って空けさせる
+        for _ in 0..SCREEN_BACKLOG {
+            jobs.now.push(Box::new(|| {}));
+        }
+        let (back, oldest) = match jobs.try_push_later(counting_job(&counter), 3, usize::MAX) {
+            Err(handed) => handed,
+            Ok(()) => panic!("a job was queued past the limit"),
+        };
+        assert_eq!(
+            (jobs.later.len(), jobs.later_bytes),
+            (MAX_LATER - 1, (MAX_LATER - 1) * 3)
+        );
+        oldest();
+        assert!(jobs.try_push_later(back, 3, usize::MAX).is_ok());
+        assert_eq!(
+            (jobs.later.len(), jobs.later_bytes),
+            (MAX_LATER, MAX_LATER * 3)
+        );
+        // 取りこぼしは無い (1 件は作られ、残りは列にある)
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_full_later_queue_drops_its_oldest_job_only_when_screen_requests_pile_up() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = empty_jobs();
+        for _ in 0..MAX_LATER {
+            assert!(jobs
+                .try_push_later(counting_job(&counter), 3, usize::MAX)
+                .is_ok());
+        }
+        // 画面の表紙の待ちが溜まっていれば、古いものを作らずに捨てて、新しいものを入れる
+        for _ in 0..=SCREEN_BACKLOG {
+            jobs.now.push(Box::new(|| {}));
+        }
+        assert!(jobs
+            .try_push_later(counting_job(&counter), 3, usize::MAX)
+            .is_ok());
+        assert_eq!(
+            (jobs.later.len(), jobs.later_bytes),
+            (MAX_LATER, MAX_LATER * 3)
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 0, "捨てた分は作られない");
+    }
+
+    #[test]
+    fn a_later_queue_over_its_bytes_never_drops_a_job_even_when_screen_requests_pile_up() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = empty_jobs();
+        for _ in 0..=SCREEN_BACKLOG {
+            jobs.now.push(Box::new(|| {}));
+        }
+        assert!(jobs.try_push_later(counting_job(&counter), 60, 100).is_ok());
+        // バイト数が合計を超えるときは、画面の表紙が溜まっていても、作って空ける (表紙を失わない)
+        assert!(jobs
+            .try_push_later(counting_job(&counter), 60, 100)
+            .is_err());
+        assert_eq!(jobs.later.len(), 0);
+    }
+
+    #[test]
+    fn jobs_over_the_budget_wait_by_making_room_and_none_is_lost() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let queue = Queue::new();
+        // 表紙のスレッドが動いていなくても、入れる側が古い仕事を作って空ける。
+        // 40 の仕事は 2 つまで積めるので、10 のうち 8 は入れるときに作られ、2 つが残る
+        for _ in 0..10 {
+            queue.push_later(counting_job(&counter), 40, 100);
+            assert!(queue.jobs.lock().unwrap().later_bytes <= 100);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 8);
+        {
+            let mut jobs = queue.jobs.lock().unwrap();
+            assert_eq!((jobs.later.len(), jobs.later_bytes), (2, 80));
+            // 空いたら流れる: 残りも取り出して作れば、10 全部が作られる
+            while let Some(job) = jobs.pop_later() {
+                job();
+            }
+            assert_eq!(jobs.later_bytes, 0);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn many_threads_queueing_over_the_budget_lose_no_job_and_never_pile_up_over_it() {
+        const PRODUCERS: usize = 4;
+        const EACH: usize = 25;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Queue::new());
+        for _ in 0..2 {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.work());
+        }
+        let producing = Arc::new(AtomicBool::new(true));
+        let watcher = {
+            let queue = Arc::clone(&queue);
+            let producing = Arc::clone(&producing);
+            std::thread::spawn(move || {
+                while producing.load(Ordering::SeqCst) {
+                    let jobs = queue.jobs.lock().unwrap();
+                    assert!(jobs.later_bytes <= 100 || jobs.later.len() <= 1);
+                    drop(jobs);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|producer| {
+                let queue = Arc::clone(&queue);
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    for index in 0..EACH {
+                        // 10 から 130 まで。予算 (100) より大きいものも混ぜる
+                        let bytes = 10 + (producer * 31 + index * 17) % 121;
+                        queue.push_later(counting_job(&counter), bytes, 100);
+                    }
+                })
+            })
+            .collect();
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        producing.store(false, Ordering::SeqCst);
+        watcher.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while counter.load(Ordering::SeqCst) < PRODUCERS * EACH {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {} of {} jobs were made",
+                counter.load(Ordering::SeqCst),
+                PRODUCERS * EACH
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_cover_too_big_to_hold_decoded_is_still_made_and_kept() {
+        let env = Env::new();
+        // 展開すると約 29MB。持っておける大きさ (8MiB) を超えるので、後回しの仕事は展開し直す
+        env.opf_book("Big", Some(&image(3000, 3200, image::ImageFormat::Png)));
+        let library = env.open();
+        let id = id_of(&library, "Big");
+        // 後回しの仕事は、ほかのテストの走査で世代が変わると捨てられる (invalidate)。
+        // そのときは頼み直す
+        let kept = (0..5).any(|_| {
+            assert_eq!(
+                card(&library, id, 150, 213).unwrap().dimensions(),
+                (150, 213)
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                if cached_grid_cover(&library, id).is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+        assert!(kept, "the cover was never kept");
+    }
+
+    #[test]
+    fn a_cover_decoded_too_big_to_hold_is_not_held_but_a_small_one_is() {
+        let big = covers::decode_for(&image(3000, 3200, image::ImageFormat::Png), 400, 0).unwrap();
+        assert!(big.bytes() > MAX_HELD_BYTES);
+        assert!(Held::new(big).is_none());
+        let small =
+            covers::decode_for(&image(1350, 1920, image::ImageFormat::Jpeg), 400, 0).unwrap();
+        assert!(small.bytes() <= MAX_HELD_BYTES);
+        if let Some(held) = Held::new(small) {
+            assert!(held.bytes() > 0);
+        }
     }
 }

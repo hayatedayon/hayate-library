@@ -19,15 +19,16 @@
 //! 変えたときは、本の ID と中身の対応が変わっているので [`CoverCache::clear`] で空にする。
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Thread;
 
-use image::{ImageReader, Limits, RgbImage};
+use image::{DynamicImage, GrayImage, ImageBuffer, ImageReader, Limits, Pixel, RgbImage};
 
 /// 縮めた表紙の幅。一覧のカードは 160px 前後、詳細の表紙は 180px なので、
 /// 高解像度の画面でも足りるよう 2 倍強にとる
@@ -38,11 +39,18 @@ const COVER_QUALITY: u8 = 82;
 const MAX_SOURCE_PIXELS: u32 = 20_000;
 /// 画像を展開するときに使ってよいメモリの上限
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// 枠を埋めるために広げた中間画像の画素数の上限 (8M 画素、RGB で 24MiB)。普通の表紙は枠の数倍までで
+/// 収まる。これを超えるのは極端に細長い画像だけで、枠に写る範囲だけを先に切り出してから広げる
+const MAX_ENLARGED_PIXELS: u64 = 8 * 1024 * 1024;
 
 /// ためておく表紙の合計の上限。超えたら、長く使われていないものから捨てる
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// ディスクに残した 1 枚を読み込む上限。自分で書いたものだが、壊れていても困らないように
 const MAX_STORED_BYTES: u64 = 8 * 1024 * 1024;
+/// 小さい (幅が足りている) 表紙を、焼き直さずにそのまま使う大きさの上限。これを超えるものは、
+/// 幅が小さくても JPEG に焼き直す。縦に極端に長い画像などが、元のままで 32MiB のメモリのキャッシュと
+/// ディスクへの書き込み (上の 8MiB を超えると読み戻せない) を占めないようにする
+const MAX_KEPT_ORIGINAL_BYTES: usize = 2 * 1024 * 1024;
 /// ディスクに残した 1 枚の頭に付ける印。作り直しの判断に使う鍵と、画像の種類
 const STORED_HEADER_BYTES: usize = 9;
 
@@ -81,9 +89,9 @@ fn shrink_source(
     width: u32,
 ) -> Option<Cover> {
     // GIF は、アニメーションでも最初のフレームだけを JPEG に焼き直す (ためておく形式にも GIF は無い)。
-    // 小さいものは広げない
+    // 小さいものは広げない。ただし、バイト数が大きすぎるものは焼き直す
     let small = source.width <= width;
-    if small && content_type != "image/gif" {
+    if small && content_type != "image/gif" && bytes.len() <= MAX_KEPT_ORIGINAL_BYTES {
         return Some(Cover {
             content_type,
             bytes,
@@ -91,19 +99,35 @@ fn shrink_source(
     }
 
     let resized;
-    let thumbnail = if small {
-        &source.image
+    // 広げない画像は、グレースケールなら 1 チャンネルのまま焼き直す (RGB に直さない)
+    let (raw, thumb_width, thumb_height, color) = if small {
+        let color = if source.raster.channels() == 1 {
+            jpeg_encoder::ColorType::Luma
+        } else {
+            jpeg_encoder::ColorType::Rgb
+        };
+        (
+            source.raster.raw(),
+            source.raster.width(),
+            source.raster.height(),
+            color,
+        )
     } else {
         resized = resize_to_width(source, width);
-        &resized
+        (
+            resized.as_raw().as_slice(),
+            resized.width(),
+            resized.height(),
+            jpeg_encoder::ColorType::Rgb,
+        )
     };
     let mut encoded = Vec::new();
     jpeg_encoder::Encoder::new(&mut encoded, COVER_QUALITY)
         .encode(
-            thumbnail.as_raw(),
-            u16::try_from(thumbnail.width()).ok()?,
-            u16::try_from(thumbnail.height()).ok()?,
-            jpeg_encoder::ColorType::Rgb,
+            raw,
+            u16::try_from(thumb_width).ok()?,
+            u16::try_from(thumb_height).ok()?,
+            color,
         )
         .ok()?;
     Some(Cover {
@@ -130,8 +154,8 @@ pub fn decode_to_width_aligned(
     let width = width.max(1);
     // 縮める割合が 2 倍より小さいと、面積平均で画素がにじむ ([`decode_size_for_fit`])
     let source = decode_for(bytes, width.saturating_mul(2), 0)?;
-    if source.image.width() <= width {
-        return Some(source.image);
+    if source.raster.width() <= width {
+        return Some(source.raster.into_rgb());
     }
     Some(resize_to_width_aligned(&source, width, hint_height))
 }
@@ -200,12 +224,13 @@ fn fit_plan(source: &Source, width: u32, height: u32) -> FitPlan {
 #[cfg(test)]
 pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
     let plan = fit_plan(source, width, height);
-    let image = &source.image;
+    let image = &source.raster;
     if image.dimensions() == (plan.target_width, plan.target_height) {
+        let rgb = image.to_rgb();
         if plan.width == plan.target_width && plan.height == plan.target_height {
-            return image.clone();
+            return rgb;
         }
-        return image::imageops::crop_imm(image, plan.crop_x, plan.crop_y, plan.width, plan.height)
+        return image::imageops::crop_imm(&rgb, plan.crop_x, plan.crop_y, plan.width, plan.height)
             .to_image();
     }
     if image.width() >= plan.target_width && image.height() >= plan.target_height {
@@ -220,17 +245,65 @@ pub fn fit(source: &Source, width: u32, height: u32) -> RgbImage {
         );
     }
     // 枠より小さい画像は広げる (面積平均は縮めるためのもの)
-    let resized = image::imageops::resize(
-        image,
-        plan.target_width,
-        plan.target_height,
-        image::imageops::FilterType::CatmullRom,
-    );
-    if plan.width == plan.target_width && plan.height == plan.target_height {
-        return resized;
+    let (enlarged, crop_x, crop_y) = enlarge(image, &plan);
+    if (crop_x, crop_y) == (0, 0) && enlarged.dimensions() == (plan.width, plan.height) {
+        return enlarged;
     }
-    image::imageops::crop_imm(&resized, plan.crop_x, plan.crop_y, plan.width, plan.height)
-        .to_image()
+    image::imageops::crop_imm(&enlarged, crop_x, crop_y, plan.width, plan.height).to_image()
+}
+
+/// 枠より小さい画像を、枠を埋める大きさまで広げる。広げた画像と、そこから枠を切り抜く位置を返す。
+///
+/// 広げた大きさ (`plan.target_*`) は、画像の縦横比が極端だと枠の何百倍にもなる (幅 1 × 高さ 20,000 の
+/// 画像を幅 174 の枠に合わせると 174 × 3,480,000 画素)。全体を作ってから切り抜くと数 GB・十数秒に
+/// なるので、[`MAX_ENLARGED_PIXELS`] を超えるときは、枠に写る範囲を元の画像から先に切り出して、
+/// 枠の大きさへ直接広げる (切り出しは画素の単位なので、枠の端は最大で 1 画素ずれる。
+/// そこまで広げる画像は、もとの絵が分からないほど引き伸ばされている)
+fn enlarge(image: &Raster, plan: &FitPlan) -> (RgbImage, u32, u32) {
+    match image {
+        Raster::Rgb(image) => enlarge_buffer(image, plan),
+        Raster::Gray(image) => {
+            // 広げたあとは 1 回の上限 ([`MAX_ENLARGED_PIXELS`]) か枠の大きさまでなので、RGB に直す
+            let (enlarged, crop_x, crop_y) = enlarge_buffer(image, plan);
+            (
+                DynamicImage::ImageLuma8(enlarged).into_rgb8(),
+                crop_x,
+                crop_y,
+            )
+        }
+    }
+}
+
+/// [`enlarge`] を、画素の形 (RGB・グレー) のまま行う
+fn enlarge_buffer<P: Pixel<Subpixel = u8> + 'static>(
+    image: &ImageBuffer<P, Vec<u8>>,
+    plan: &FitPlan,
+) -> (ImageBuffer<P, Vec<u8>>, u32, u32) {
+    let filter = image::imageops::FilterType::CatmullRom;
+    let area = u64::from(plan.target_width) * u64::from(plan.target_height);
+    if area <= MAX_ENLARGED_PIXELS {
+        let resized = image::imageops::resize(image, plan.target_width, plan.target_height, filter);
+        return (resized, plan.crop_x, plan.crop_y);
+    }
+    let window = |crop: u32, length: u32, target: u32, source: u32| -> (u32, u32) {
+        let (crop, end) = (u64::from(crop), u64::from(crop + length));
+        let source = u64::from(source);
+        let start = crop * source / u64::from(target.max(1));
+        let end = (end * source)
+            .div_ceil(u64::from(target.max(1)))
+            .min(source);
+        // 1 画素は残す
+        let start = start.min(source.saturating_sub(1)) as u32;
+        (start, ((end as u32).max(start + 1)) - start)
+    };
+    let (x, width) = window(plan.crop_x, plan.width, plan.target_width, image.width());
+    let (y, height) = window(plan.crop_y, plan.height, plan.target_height, image.height());
+    let part = image::imageops::crop_imm(image, x, y, width, height).to_image();
+    (
+        image::imageops::resize(&part, plan.width, plan.height, filter),
+        0,
+        0,
+    )
 }
 
 /// 展開した画像を、枠 (`width`×`height`) に合わせて直接 RGBA (不透明) で `dst` に書き出す。
@@ -239,9 +312,9 @@ pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
     let plan = fit_plan(source, width, height);
     let expected = plan.width as usize * plan.height as usize * 4;
     assert_eq!(dst.len(), expected);
-    let image = &source.image;
+    let image = &source.raster;
     if image.dimensions() == (plan.target_width, plan.target_height) {
-        copy_cropped_rgb_to_rgba(
+        copy_cropped_to_rgba(
             image,
             plan.crop_x,
             plan.crop_y,
@@ -271,55 +344,157 @@ pub fn fit_rgba_into(source: &Source, width: u32, height: u32, dst: &mut [u8]) {
         );
         return;
     }
-    let resized = image::imageops::resize(
-        image,
-        plan.target_width,
-        plan.target_height,
-        image::imageops::FilterType::CatmullRom,
-    );
-    copy_cropped_rgb_to_rgba(
-        &resized,
-        plan.crop_x,
-        plan.crop_y,
-        plan.width,
-        plan.height,
-        dst,
-    );
+    let (enlarged, crop_x, crop_y) = enlarge(image, &plan);
+    copy_cropped_to_rgba(&enlarged, crop_x, crop_y, plan.width, plan.height, dst);
 }
 
-/// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す
-fn copy_cropped_rgb_to_rgba(
-    image: &RgbImage,
+/// `image` の切り抜き範囲を不透明な RGBA として `dst` へ書き出す (グレーは 3 つの値を同じにする)
+fn copy_cropped_to_rgba<'a>(
+    image: impl Into<View<'a>>,
     crop_x: u32,
     crop_y: u32,
     width: u32,
     height: u32,
     dst: &mut [u8],
 ) {
-    let src_width = image.width() as usize;
-    let raw = image.as_raw();
-    let row_stride = src_width * 3;
-    let x_start = crop_x as usize * 3;
-    let x_len = width as usize * 3;
+    let image = image.into();
+    let channels = image.channels;
+    let row_stride = image.width * channels;
+    let x_start = crop_x as usize * channels;
+    let x_len = width as usize * channels;
     let mut dst_pos = 0;
     for y in crop_y as usize..(crop_y + height) as usize {
-        let src_row = &raw[y * row_stride + x_start..y * row_stride + x_start + x_len];
-        for rgb in src_row.as_chunks::<3>().0 {
-            dst[dst_pos] = rgb[0];
-            dst[dst_pos + 1] = rgb[1];
-            dst[dst_pos + 2] = rgb[2];
-            dst[dst_pos + 3] = 255;
-            dst_pos += 4;
+        let src_row = &image.raw[y * row_stride + x_start..y * row_stride + x_start + x_len];
+        if channels == 3 {
+            for rgb in src_row.as_chunks::<3>().0 {
+                dst[dst_pos] = rgb[0];
+                dst[dst_pos + 1] = rgb[1];
+                dst[dst_pos + 2] = rgb[2];
+                dst[dst_pos + 3] = 255;
+                dst_pos += 4;
+            }
+        } else {
+            for &value in src_row {
+                dst[dst_pos] = value;
+                dst[dst_pos + 1] = value;
+                dst[dst_pos + 2] = value;
+                dst[dst_pos + 3] = 255;
+                dst_pos += 4;
+            }
+        }
+    }
+}
+
+/// 展開した画素。グレースケールの JPEG・PNG は 1 チャンネルのまま持つ (RGB に直すと 3 倍になり、
+/// 展開したものと両方が同時にメモリに載る)。縮めるとき・枠に合わせるときに、1 画素ずつ RGB に直す
+enum Raster {
+    Rgb(RgbImage),
+    Gray(GrayImage),
+}
+
+/// 画素の並びの見え方 (幅・高さ・1 画素のバイト数)。RGB・グレーのどちらも同じ関数で縮める
+#[derive(Clone, Copy)]
+struct View<'a> {
+    raw: &'a [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+}
+
+impl<'a> From<&'a RgbImage> for View<'a> {
+    fn from(image: &'a RgbImage) -> Self {
+        View {
+            raw: image.as_raw(),
+            width: image.width() as usize,
+            height: image.height() as usize,
+            channels: 3,
+        }
+    }
+}
+
+impl<'a> From<&'a GrayImage> for View<'a> {
+    fn from(image: &'a GrayImage) -> Self {
+        View {
+            raw: image.as_raw(),
+            width: image.width() as usize,
+            height: image.height() as usize,
+            channels: 1,
+        }
+    }
+}
+
+impl<'a> From<&'a Raster> for View<'a> {
+    fn from(raster: &'a Raster) -> Self {
+        match raster {
+            Raster::Rgb(image) => image.into(),
+            Raster::Gray(image) => image.into(),
+        }
+    }
+}
+
+impl Raster {
+    fn width(&self) -> u32 {
+        match self {
+            Raster::Rgb(image) => image.width(),
+            Raster::Gray(image) => image.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Raster::Rgb(image) => image.height(),
+            Raster::Gray(image) => image.height(),
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Raster::Rgb(_) => 3,
+            Raster::Gray(_) => 1,
+        }
+    }
+
+    fn raw(&self) -> &[u8] {
+        match self {
+            Raster::Rgb(image) => image.as_raw(),
+            Raster::Gray(image) => image.as_raw(),
+        }
+    }
+
+    /// RGB にして渡す (画素の数が同じ大きさの RGB を新しく作る。RGB なら作り直さない)
+    fn into_rgb(self) -> RgbImage {
+        match self {
+            Raster::Rgb(image) => image,
+            Raster::Gray(image) => DynamicImage::ImageLuma8(image).into_rgb8(),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_rgb(&self) -> RgbImage {
+        match self {
+            Raster::Rgb(image) => image.clone(),
+            Raster::Gray(image) => DynamicImage::ImageLuma8(image.clone()).into_rgb8(),
         }
     }
 }
 
 /// 展開した表紙。JPEG は縮めながら展開するので、`image` は元の画像より小さいことがある
 pub struct Source {
-    image: RgbImage,
+    raster: Raster,
     /// 元の画像の大きさ
     width: u32,
     height: u32,
+}
+
+impl Source {
+    /// 展開した画素が使っているメモリ (バイト)
+    pub fn bytes(&self) -> usize {
+        self.raster.raw().len()
+    }
 }
 
 /// JPEG を、幅 `width` を下回らない範囲で縮めながら展開する (1/2・1/4・1/8)。
@@ -329,12 +504,28 @@ pub struct Source {
 /// になる。image の展開 (zune-jpeg) はこれができない。
 /// JPEG でないもの、RGB・グレーでないもの (CMYK など) は `None` で、[`decode_image`] に回す
 fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
+    decode_jpeg_within(bytes, width, height, MAX_DECODE_BYTES)
+}
+
+/// [`decode_jpeg`] を、使ってよいメモリを `budget` バイトまでにして行う
+fn decode_jpeg_within(bytes: &[u8], width: u32, height: u32, budget: u64) -> Option<Source> {
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
-    decoder.set_max_decoding_buffer_size(usize::try_from(MAX_DECODE_BYTES).ok()?);
+    decoder.set_max_decoding_buffer_size(usize::try_from(budget).ok()?);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
     let (full_width, full_height) = (u32::from(info.width), u32::from(info.height));
     if full_width > MAX_SOURCE_PIXELS || full_height > MAX_SOURCE_PIXELS {
+        return None;
+    }
+    // `set_max_decoding_buffer_size` が数えるのは出力のバッファだけで、プログレッシブとロスレスが
+    // 展開の前に原寸ぶん確保する係数の置き場は数えない (縮めながら展開する指定でも原寸ぶん要る)。
+    // 辺の上限だけでは通ってしまうので、先に自分で数えて断る。断ったものは、確保に上限が効く
+    // [`decode_image`] に回る
+    if !matches!(
+        info.coding_process,
+        jpeg_decoder::CodingProcess::DctSequential
+    ) && wide_decode_bytes(full_width, full_height, info.pixel_format) > budget
+    {
         return None;
     }
     // 高さ `height` の枠も埋められる幅にする (丸めで 1 画素足りなくならないよう、1 足す)
@@ -349,20 +540,29 @@ fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Option<Source> {
     let (out_width, out_height) = decoder.scale(requested, u16::MAX).ok()?;
     let pixels = decoder.decode().ok()?;
     let (out_width, out_height) = (u32::from(out_width), u32::from(out_height));
-    let image = match decoder.info()?.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => RgbImage::from_raw(out_width, out_height, pixels)?,
-        jpeg_decoder::PixelFormat::L8 => RgbImage::from_raw(
-            out_width,
-            out_height,
-            pixels.iter().flat_map(|&value| [value; 3]).collect(),
-        )?,
+    // グレースケールは 1 チャンネルのまま持つ (RGB に直すと、展開した分と合わせて 4 倍になる)
+    let raster = match decoder.info()?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            Raster::Rgb(RgbImage::from_raw(out_width, out_height, pixels)?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            Raster::Gray(GrayImage::from_raw(out_width, out_height, pixels)?)
+        }
         _ => return None,
     };
     Some(Source {
-        image,
+        raster,
         width: full_width,
         height: full_height,
     })
+}
+
+/// プログレッシブとロスレスの JPEG が、展開の前に確保する係数の置き場の大きさ (バイト)。
+/// 成分ごとに、16 画素に切り上げた幅×高さの 16 ビット。成分の数は、画素の形式の 1 画素のバイト数で
+/// 多めに見積もる
+fn wide_decode_bytes(width: u32, height: u32, format: jpeg_decoder::PixelFormat) -> u64 {
+    let round_up = |value: u32| u64::from(value).div_ceil(16) * 16;
+    round_up(width) * round_up(height) * 2 * format.pixel_bytes() as u64
 }
 
 /// JPEG 以外 (と [`decode_jpeg`] が扱わない JPEG) を、原寸で展開する
@@ -376,11 +576,15 @@ fn decode_image(bytes: &[u8]) -> Option<Source> {
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
 
-    let image = reader.decode().ok()?.into_rgb8();
+    // 8 ビットのグレースケールは 1 チャンネルのまま持つ
+    let raster = match reader.decode().ok()? {
+        DynamicImage::ImageLuma8(image) => Raster::Gray(image),
+        other => Raster::Rgb(other.into_rgb8()),
+    };
     Some(Source {
-        width: image.width(),
-        height: image.height(),
-        image,
+        width: raster.width(),
+        height: raster.height(),
+        raster,
     })
 }
 
@@ -403,13 +607,13 @@ fn resize_to_width_aligned(source: &Source, width: u32, hint_height: Option<u32>
         .max(1) as u32;
     let height = match hint_height {
         Some(hint)
-            if hint > 0 && hint.abs_diff(calculated) <= 1 && hint <= source.image.height() =>
+            if hint > 0 && hint.abs_diff(calculated) <= 1 && hint <= source.raster.height() =>
         {
             hint
         }
         _ => calculated,
     };
-    area_resize(&source.image, width, height)
+    area_resize(&source.raster, width, height)
 }
 
 /// `image` を `width` x `height` に、面積平均で縮める (大きくはしない前提)。
@@ -417,15 +621,16 @@ fn resize_to_width_aligned(source: &Source, width: u32, hint_height: Option<u32>
 /// 先に縦に縮める。行どうしを足すのは連続したメモリの足し算なので、コンパイラがまとめて
 /// 計算する命令 (SIMD) にでき、画素の多いうちに済ませると速い。横は縮めた後の少ない行で
 /// 行う。途中は小数で持つ
-fn area_resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+fn area_resize<'a>(image: impl Into<View<'a>>, width: u32, height: u32) -> RgbImage {
     area_resize_cropped(image, width, height, 0, 0, width, height)
 }
 
 /// `image` を `target_width` x `target_height` に面積平均で縮めたうち、
 /// `(crop_x, crop_y)` から `width` x `height` の範囲だけを直接作る。
-/// 切り落とす端の画素を計算せず、切り抜き用の 2 つ目の画像も確保しない
-fn area_resize_cropped(
-    image: &RgbImage,
+/// 切り落とす端の画素を計算せず、切り抜き用の 2 つ目の画像も確保しない。
+/// 元がグレーでも、出すのは RGB (縮めたあとの小さい画像なので)
+fn area_resize_cropped<'a>(
+    image: impl Into<View<'a>>,
     target_width: u32,
     target_height: u32,
     crop_x: u32,
@@ -451,10 +656,48 @@ fn area_resize_cropped(
     RgbImage::from_raw(width, height, out).unwrap_or_else(|| RgbImage::new(width, height))
 }
 
-/// [`area_resize_cropped`] の本体。計算した RGB 画素を 1 画素ずつ `emit` へ渡す
+/// [`area_resize_cropped`] の本体。計算した RGB 画素を 1 画素ずつ `emit` へ渡す。
+/// 元の画素が 1 チャンネル (グレー) か 3 チャンネル (RGB) かで、計算の型を分ける
 #[allow(clippy::too_many_arguments)]
-fn area_resize_cropped_with(
-    image: &RgbImage,
+fn area_resize_cropped_with<'a>(
+    image: impl Into<View<'a>>,
+    target_width: u32,
+    target_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+    emit: impl FnMut(u8, u8, u8),
+) {
+    let image = image.into();
+    if image.channels == 1 {
+        area_resize_channels::<1>(
+            image,
+            target_width,
+            target_height,
+            crop_x,
+            crop_y,
+            width,
+            height,
+            emit,
+        );
+    } else {
+        area_resize_channels::<3>(
+            image,
+            target_width,
+            target_height,
+            crop_x,
+            crop_y,
+            width,
+            height,
+            emit,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn area_resize_channels<const C: usize>(
+    image: View<'_>,
     target_width: u32,
     target_height: u32,
     crop_x: u32,
@@ -463,21 +706,22 @@ fn area_resize_cropped_with(
     height: u32,
     mut emit: impl FnMut(u8, u8, u8),
 ) {
-    let (source_width, source_height) = (image.width() as usize, image.height() as usize);
+    debug_assert_eq!(image.channels, C);
+    let (source_width, source_height) = (image.width, image.height);
     let (target_width, target_height) = (target_width as usize, target_height as usize);
     let (crop_x, crop_y) = (crop_x as usize, crop_y as usize);
     let (width, height) = (width as usize, height as usize);
     let down = area_taps_range(source_height, target_height, crop_y..crop_y + height);
     let across = area_taps_range(source_width, target_width, crop_x..crop_x + width);
-    let raw = image.as_raw();
-    let row_len = source_width * 3;
+    let raw = image.raw;
+    let row_len = source_width * C;
     // 横方向で実際に参照する入力列の範囲だけを縦に足す
     let (min_x, max_x) = match (across.taps.first(), across.taps.last()) {
         (Some(&(first, _)), Some(&(last, _))) => (first, last + 1),
         _ => (0, 0),
     };
-    let byte_start = min_x * 3;
-    let byte_end = max_x * 3;
+    let byte_start = min_x * C;
+    let byte_end = max_x * C;
     let mut shortened = vec![0f32; byte_end - byte_start];
 
     for row_idx in 0..down.len() {
@@ -489,21 +733,26 @@ fn area_resize_cropped_with(
             }
         }
         for col_idx in 0..across.len() {
-            let mut pixel = [0f32; 3];
+            let mut pixel = [0f32; C];
             for &(x, weight) in across.get(col_idx) {
-                let offset = (x - min_x) * 3;
-                let from = &shortened[offset..offset + 3];
-                pixel[0] += weight * from[0];
-                pixel[1] += weight * from[1];
-                pixel[2] += weight * from[2];
+                let offset = (x - min_x) * C;
+                let from = &shortened[offset..offset + C];
+                for (sum, &value) in pixel.iter_mut().zip(from) {
+                    *sum += weight * value;
+                }
             }
             // 値は 0 以上なので、0.5 を足して切り捨てれば四捨五入になる (浮動小数から整数への `as` は
             // 0〜255 に収める)。round() は x86-64 の既定の命令では関数呼び出しになり、画素ごとには重い
-            emit(
-                (pixel[0] + 0.5) as u8,
-                (pixel[1] + 0.5) as u8,
-                (pixel[2] + 0.5) as u8,
-            );
+            if C == 1 {
+                let gray = (pixel[0] + 0.5) as u8;
+                emit(gray, gray, gray);
+            } else {
+                emit(
+                    (pixel[0] + 0.5) as u8,
+                    (pixel[1] + 0.5) as u8,
+                    (pixel[2] + 0.5) as u8,
+                );
+            }
         }
     }
 }
@@ -553,55 +802,219 @@ fn area_taps(from: usize, to: usize) -> AreaTaps {
     area_taps_range(from, to, 0..to)
 }
 
-/// 同時に行う数を決めた数までに抑える。
+/// 同時に行う数と、展開後の大きさの合計を、決めた上限までに抑える。
 ///
 /// 一覧は画面の手前の表紙までまとめて求めるので、表紙の要求は一度に何十も届く。そのまま
 /// 全部を並べて読んで展開すると、原寸の画像を展開したもの (1 枚 5MB ほど) が要求の数だけ
-/// 同時にメモリに載る。CPU の数より多く並べても速くはならないので、ここで待たせる
+/// 同時にメモリに載る。CPU の数より多く並べても速くはならないので、ここで待たせる。
+///
+/// 数だけでは、大きな画像ばかりのときに山が高くなる (8000x8000 の PNG は 1 枚で 192MB。数が
+/// CPU の数なら、その何倍にもなる)。そこで入るときに、展開後の大きさの見積もり
+/// ([`decode_cost`]) を申告させ、いま入っているものの合計と足して上限を超えるなら待たせる。
+/// 上限より大きい 1 枚は、ほかに入っているものが無いときに限って、単独で通す
+/// (表紙が永久に出ないことを防ぐ)。
+///
+/// 待っているものがいるときに、後から来たものが空いた席に先に着けるのは、そのものが入っても
+/// 待っている先頭が (大きさの合計の上限で) 入れなくならないときだけ。大きい 1 枚が、小さいものに
+/// 追い越され続けて、入れる機会 (何も入っていない時) を失わないため。先頭が入れるなら、空いた
+/// 席に先に着いたものが入る (出る側が席を決めて起こすと、起きるまで席が空いたままになり、
+/// 展開が遅れる)。待つものは来た順に並び、先頭だけを起こす (全員を起こすと、スレッドの数だけ
+/// CPU が展開から奪われる)。
+///
+/// 先頭が入れるかを見ずに空いた席に着けると、大きい画像が並ぶときに、後から来た後回しの
+/// 仕事が、待っている画面に描く表紙の仕事より先に入り続け、画面の表紙が出るのが遅れる
+/// (8000x8000 の PNG の 100 冊で、全部が出るまでが 13 秒から 22 秒になった)
 pub struct Gate {
-    active: Mutex<usize>,
-    freed: Condvar,
+    state: Mutex<GateState>,
+    /// 同時に入れる数
     limit: usize,
+    /// 入っているものの展開後の大きさの合計の上限
+    budget: u64,
+}
+
+struct GateState {
+    /// 入っている数
+    active: usize,
+    /// 入っているものの見積もりの合計
+    used: u64,
+    /// 入れずに待っているもの。来た順
+    waiting: VecDeque<Arc<Waiter>>,
+}
+
+/// [`Gate`] の前で待っているもの
+struct Waiter {
+    /// 申告した見積もり
+    cost: u64,
+    thread: Thread,
 }
 
 impl Gate {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, budget: u64) -> Self {
         Self {
-            active: Mutex::new(0),
-            freed: Condvar::new(),
+            state: Mutex::new(GateState {
+                active: 0,
+                used: 0,
+                waiting: VecDeque::new(),
+            }),
             limit: limit.max(1),
+            budget,
         }
     }
 
-    /// 空きができるまで待って入る。返したものを手放すと出る
-    pub fn enter(&self) -> GatePass<'_> {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        while *active >= self.limit {
-            active = self
-                .freed
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
+    /// 空きができるまで待って入る。`cost` は展開後の大きさの見積もり (バイト)。
+    /// 返したものを手放すと出る
+    pub fn enter(&self, cost: u64) -> GatePass<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.fits(&state, cost) && !self.holds_up_front(&state, cost) {
+            state.admit(cost);
+            return GatePass { gate: self, cost };
         }
-        *active += 1;
-        GatePass { gate: self }
+        let me = Arc::new(Waiter {
+            cost,
+            thread: std::thread::current(),
+        });
+        state.waiting.push_back(Arc::clone(&me));
+        loop {
+            // 入るのは先頭だけ。席を取られていたり、起こされただけなら、眠り直す
+            let is_front = state
+                .waiting
+                .front()
+                .is_some_and(|front| Arc::ptr_eq(front, &me));
+            if is_front && self.fits(&state, cost) {
+                state.waiting.pop_front();
+                state.admit(cost);
+                // 次の先頭も入れるなら起こす
+                self.wake_front(&state);
+                return GatePass { gate: self, cost };
+            }
+            drop(state);
+            std::thread::park();
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// 数が上限に達していなくて、大きさの合計も上限に収まる (何も入っていなければ、
+    /// 上限より大きくても入る)
+    fn fits(&self, state: &GateState, cost: u64) -> bool {
+        state.active < self.limit && self.fits_budget(state, cost)
+    }
+
+    fn fits_budget(&self, state: &GateState, cost: u64) -> bool {
+        state.active == 0 || state.used.saturating_add(cost) <= self.budget
+    }
+
+    /// いま入ると、待っている先頭が、大きさの合計の上限で入れなくなる (もう入れずに待って
+    /// いるときを含む)
+    fn holds_up_front(&self, state: &GateState, cost: u64) -> bool {
+        state.waiting.front().is_some_and(|front| {
+            state.used.saturating_add(cost).saturating_add(front.cost) > self.budget
+        })
+    }
+
+    /// 先頭が入れるなら起こす
+    fn wake_front(&self, state: &GateState) {
+        if let Some(front) = state.waiting.front() {
+            if self.fits(state, front.cost) {
+                front.thread.unpark();
+            }
+        }
+    }
+}
+
+impl GateState {
+    fn admit(&mut self, cost: u64) {
+        self.active += 1;
+        self.used = self.used.saturating_add(cost);
     }
 }
 
 /// [`Gate`] に入っている間持つもの
 pub struct GatePass<'a> {
     gate: &'a Gate,
+    cost: u64,
 }
 
 impl Drop for GatePass<'_> {
     fn drop(&mut self) {
-        let mut active = self
+        let mut state = self
             .gate
-            .active
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *active -= 1;
-        self.gate.freed.notify_one();
+        state.active -= 1;
+        state.used = state.used.saturating_sub(self.cost);
+        self.gate.wake_front(&state);
     }
+}
+
+/// 画像を展開するときに使うメモリの見積もり (バイト)。ヘッダから縦横だけを読み、1 画素 4 バイト
+/// (RGBA) として掛ける。読めない画像は `u64::MAX` で、[`Gate`] は単独でしか通さない。
+///
+/// 上から見積もる。JPEG は縮めながら展開する ([`decode_jpeg`]) ので実際はもっと小さく、PNG
+/// は RGB なら 4 分の 3 で済むが、RGBA の PNG は RGB に直すあいだ両方を持つので、これより
+/// 大きくなりうる。正確な値でなくてよい。合計に上限を設けて、巨大な画像が並ぶ山を抑えるための
+/// 目安にする
+pub fn decode_cost(bytes: &[u8]) -> u64 {
+    quick_dimensions(bytes)
+        .or_else(|| {
+            ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+        })
+        .map_or(u64::MAX, |(width, height)| {
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(4)
+        })
+}
+
+/// PNG と JPEG の縦横を、ヘッダのバイト列から直接読む。表紙 1 枚ごとに何度も呼ぶので、
+/// 画像の読み出し器を作らずに済ませる (作る分の時間が、表紙の数だけ積もる)。ほかの形式や、
+/// 読めないものは `None` で、呼んだ側が読み出し器に任せる
+fn quick_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let be32 = |from: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(
+            bytes.get(from..from + 4)?.try_into().ok()?,
+        ))
+    };
+    let be16 = |from: usize| -> Option<u32> {
+        Some(u32::from(u16::from_be_bytes(
+            bytes.get(from..from + 2)?.try_into().ok()?,
+        )))
+    };
+    let (width, height) = if bytes.starts_with(PNG_SIGNATURE) {
+        // 署名 (8) の次が IHDR の塊: 長さ (4)、名前 (4)、幅 (4)、高さ (4)
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        (be32(16)?, be32(20)?)
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        // マーカーを読み進めて、フレームの印 (SOF) の高さ・幅に着く
+        let mut at = 2;
+        loop {
+            if *bytes.get(at)? != 0xFF {
+                return None;
+            }
+            match *bytes.get(at + 1)? {
+                // 詰め物と、長さの無いマーカー
+                0xFF => at += 1,
+                0x01 | 0xD0..=0xD7 => at += 2,
+                // 表紙の本体 (走査) や終わりまで来たのに、フレームが無い
+                0xD9 | 0xDA => return None,
+                // フレームの印 (DHT・JPG・DAC は除く)
+                marker @ 0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                    break (be16(at + 7)?, be16(at + 5)?);
+                }
+                _ => at += 2 + usize::try_from(be16(at + 2)?).ok()?,
+            }
+        }
+    } else {
+        return None;
+    };
+    // 0 は読み出し器に任せる (JPEG の高さを後で決める形式など)
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 struct Entry {
@@ -949,7 +1362,7 @@ mod tests {
     fn an_animated_gif_cover_uses_the_first_frame() {
         let bytes = gif(60, 80, &[[220, 20, 20], [20, 20, 220]]);
         let source = decode_for(&bytes, COVER_WIDTH, 0).unwrap();
-        let pixel = source.image.get_pixel(30, 40).0;
+        let pixel = source.raster.to_rgb().get_pixel(30, 40).0;
         assert!(
             pixel[0] > 150 && pixel[2] < 100,
             "最初の枠 (赤) のはず: {pixel:?}"
@@ -974,13 +1387,13 @@ mod tests {
     fn gate_lets_in_only_up_to_its_limit_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let gate = Gate::new(2);
+        let gate = Gate::new(2, u64::MAX);
         let inside = AtomicUsize::new(0);
         let most = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    let _pass = gate.enter();
+                    let _pass = gate.enter(1);
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     most.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -990,7 +1403,213 @@ mod tests {
         });
         assert!((1..=2).contains(&most.load(Ordering::SeqCst)));
         // 出た後はまた入れる
-        drop(gate.enter());
+        drop(gate.enter(1));
+    }
+
+    #[test]
+    fn gate_holds_back_what_does_not_fit_in_its_byte_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // 数は足りる (8) が、大きさの合計は 100 まで。40 の仕事は同時に 2 つしか入れない
+        let gate = Gate::new(8, 100);
+        let inside = AtomicU64::new(0);
+        let most = AtomicU64::new(0);
+        let finished = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let _pass = gate.enter(40);
+                    let now = inside.fetch_add(40, Ordering::SeqCst) + 40;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    inside.fetch_sub(40, Ordering::SeqCst);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= 100);
+        // 待たされたものも、空いたら流れて全部が終わる
+        assert_eq!(finished.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn gate_lets_a_cover_over_its_budget_through_only_when_nothing_else_is_in() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let gate = Gate::new(4, 100);
+        std::thread::scope(|scope| {
+            // 何も入っていなければ、上限より大きくても入る。入っている間は、小さいものも待つ
+            let big = gate.enter(500);
+            let (entered, arrived) = mpsc::channel();
+            let gate = &gate;
+            scope.spawn(move || {
+                let _pass = gate.enter(10);
+                entered.send(()).unwrap();
+            });
+            assert!(arrived.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(big);
+            arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a small cover waited forever behind a big one");
+
+            // 小さいものが入っている間は、大きいものは待つ。出たら入る
+            let small = gate.enter(10);
+            let (entered, arrived) = mpsc::channel();
+            scope.spawn(move || {
+                let _pass = gate.enter(500);
+                entered.send(()).unwrap();
+            });
+            assert!(arrived.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(small);
+            arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a cover over the budget never got in");
+        });
+    }
+
+    #[test]
+    fn gate_does_not_let_small_covers_overtake_a_waiting_big_one() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let gate = Gate::new(4, 100);
+        let first = gate.enter(10);
+        let (events, seen) = mpsc::channel();
+        let (leave, leaving) = mpsc::channel::<()>();
+        // 待つ列に並ぶまで待つ
+        let queued = |count: usize| {
+            while gate.state.lock().unwrap().waiting.len() < count {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|scope| {
+            let gate = &gate;
+            let big_events = events.clone();
+            scope.spawn(move || {
+                let _pass = gate.enter(500);
+                big_events.send("big").unwrap();
+                let _ = leaving.recv();
+            });
+            queued(1);
+            scope.spawn(move || {
+                let _pass = gate.enter(10);
+                events.send("small").unwrap();
+            });
+            queued(2);
+            // あとから来た小さいものは、入れる空きがあっても、待っている大きいものを追い越さない
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(first);
+            assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "big");
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+            leave.send(()).unwrap();
+            assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "small");
+        });
+    }
+
+    #[test]
+    fn gate_does_not_seat_a_newcomer_that_would_keep_the_waiting_front_out() {
+        // 入れずに待っている先頭 (80) は、いまは入れる (何も入っていない) が、30 が先に入ると
+        // 合計が上限 (100) を超えて入れなくなる。10 なら先頭も入れる
+        let gate = Gate::new(4, 100);
+        let mut state = gate.state.lock().unwrap();
+        state.waiting.push_back(Arc::new(Waiter {
+            cost: 80,
+            thread: std::thread::current(),
+        }));
+        assert!(gate.holds_up_front(&state, 30));
+        assert!(!gate.holds_up_front(&state, 10));
+        // 待っているものがいなければ、誰も止めない
+        state.waiting.clear();
+        assert!(!gate.holds_up_front(&state, 500));
+    }
+
+    #[test]
+    fn gate_keeps_to_its_limits_and_lets_everyone_through_under_a_mixed_load() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 数は 4、合計は 100。5・30・150 (上限より大きい) を取り混ぜて、16 本が 40 回ずつ入る
+        let gate = Gate::new(4, 100);
+        let inside = Mutex::new((0usize, 0u64));
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for thread in 0..16usize {
+                let (gate, inside, done) = (&gate, &inside, done.clone());
+                scope.spawn(move || {
+                    for round in 0..40usize {
+                        let cost = [5, 30, 150][(thread + round) % 3];
+                        let pass = gate.enter(cost);
+                        {
+                            let mut inside = inside.lock().unwrap();
+                            inside.0 += 1;
+                            inside.1 += cost;
+                            assert!(inside.0 <= 4, "数の上限を超えた");
+                            assert!(inside.1 <= 100 || inside.0 == 1, "合計の上限を超えた");
+                        }
+                        std::thread::yield_now();
+                        {
+                            let mut inside = inside.lock().unwrap();
+                            inside.0 -= 1;
+                            inside.1 -= cost;
+                        }
+                        drop(pass);
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            drop(done);
+            for _ in 0..16 {
+                finished
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("a thread waited at the gate forever");
+            }
+        });
+    }
+
+    fn png_of(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn decode_cost_is_four_bytes_a_pixel_read_from_the_header_alone() {
+        assert_eq!(decode_cost(&png_of(30, 20)), 30 * 20 * 4);
+        assert_eq!(decode_cost(&jpeg(1350, 1920)), 1350 * 1920 * 4);
+        // ヘッダだけで足りる。本体が途切れていても見積もれる
+        let big = png_of(2500, 2500);
+        assert_eq!(decode_cost(&big[..64]), 2500 * 2500 * 4);
+        // 読めない画像は単独でしか通さない
+        assert_eq!(decode_cost(b"not an image"), u64::MAX);
+        assert_eq!(decode_cost(&[]), u64::MAX);
+    }
+
+    #[test]
+    fn quick_dimensions_agree_with_the_image_reader() {
+        let samples = [
+            png_of(30, 20),
+            png_of(1, 1),
+            jpeg(1350, 1920),
+            jpeg(8, 8),
+            jpeg(641, 479),
+        ];
+        for bytes in &samples {
+            let expected = ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap();
+            assert_eq!(quick_dimensions(bytes), Some(expected));
+        }
+        // 読めないものと、途中で切れたものは None (呼んだ側が読み出し器に任せる)
+        assert_eq!(quick_dimensions(b""), None);
+        assert_eq!(quick_dimensions(b"GIF89a"), None);
+        assert_eq!(quick_dimensions(&png_of(30, 20)[..20]), None);
+        assert_eq!(quick_dimensions(&jpeg(641, 479)[..20]), None);
+        assert_eq!(quick_dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
     }
 
     fn size_of(bytes: &[u8]) -> (u32, u32) {
@@ -1050,7 +1669,7 @@ mod tests {
         let source = Source {
             width: 200,
             height: 100,
-            image,
+            raster: Raster::Rgb(image),
         };
         let fitted = fit(&source, 50, 50);
         assert_eq!(fitted.dimensions(), (50, 50));
@@ -1064,7 +1683,7 @@ mod tests {
         let shrunk = shrink(jpeg(1350, 1920), "image/jpeg").unwrap();
         let (width, height) = decode_size_for_fit(174, 247);
         let source = decode_for(&shrunk.bytes, width, height).unwrap();
-        assert_eq!(source.image.width(), COVER_WIDTH);
+        assert_eq!(source.raster.width(), COVER_WIDTH);
     }
 
     #[test]
@@ -1151,7 +1770,7 @@ mod tests {
         let source = Source {
             width: 160,
             height: 220,
-            image,
+            raster: Raster::Rgb(image),
         };
         for (w, h) in [
             (80, 110),  // 縮小 (同じ縦横比)
@@ -1179,7 +1798,7 @@ mod tests {
     fn a_large_jpeg_is_decoded_at_a_reduced_size() {
         // 1350 の半分の 675 は 400 以上、4 分の 1 の 338 は足りないので半分で展開する
         let source = decode_jpeg(&jpeg(1350, 1920), COVER_WIDTH, 0).unwrap();
-        assert_eq!(source.image.dimensions(), (675, 960));
+        assert_eq!(source.raster.dimensions(), (675, 960));
         assert_eq!(
             (source.width, source.height),
             (1350, 1920),
@@ -1204,6 +1823,180 @@ mod tests {
         );
     }
 
+    /// 縞と傾きのあるグレースケールの画像 (縮めたときの値の違いが見えるように、一様にしない)
+    fn grey_pattern(width: u32, height: u32) -> GrayImage {
+        GrayImage::from_fn(width, height, |x, y| {
+            image::Luma([((x * 7 + y * 13 + (x / 5) * 31) % 256) as u8])
+        })
+    }
+
+    fn grey_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, COVER_QUALITY)
+            .encode_image(&grey_pattern(width, height))
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_grey_jpeg_is_decoded_into_one_byte_a_pixel_within_the_decode_budget() {
+        // グレースケールを RGB に直すと、展開した分と合わせて 4 倍のメモリが、予算の外で同時に要った。
+        // 持つのは 1 画素 1 バイトの分だけで、予算 (出力のバッファ) とぴったり同じになる
+        let bytes = grey_jpeg(300, 200);
+        let needed = 300 * 200;
+        let source = decode_jpeg_within(&bytes, 300, 0, needed).unwrap();
+        assert_eq!(u64::try_from(source.bytes()).unwrap(), needed);
+        assert_eq!((source.width, source.height), (300, 200));
+        assert!(decode_jpeg_within(&bytes, 300, 0, needed - 1).is_none());
+        // 縮めながら展開しても、1 画素 1 バイト
+        let half = decode_jpeg_within(&bytes, 100, 0, needed).unwrap();
+        assert_eq!(half.bytes(), 150 * 100);
+        // 同じ大きさのカラーの JPEG は、1 画素 3 バイト
+        let colour = decode_jpeg_within(&jpeg(300, 200), 300, 0, 300 * 200 * 3).unwrap();
+        assert_eq!(colour.bytes(), 300 * 200 * 3);
+    }
+
+    #[test]
+    fn a_grey_cover_comes_out_the_same_as_the_same_picture_in_rgb() {
+        let grey = grey_pattern(160, 220);
+        let rgb = DynamicImage::ImageLuma8(grey.clone()).into_rgb8();
+        // 縮める (面積平均) ・切り抜く・同じ大きさ・広げる、のどの道でも、RGB に直してから処理した
+        // ときと 1 画素も違わない
+        assert_eq!(area_resize(&grey, 80, 110), area_resize(&rgb, 80, 110));
+        assert_eq!(
+            area_resize_cropped(&grey, 100, 140, 7, 11, 60, 90),
+            area_resize_cropped(&rgb, 100, 140, 7, 11, 60, 90)
+        );
+        let of_grey = Source {
+            width: 160,
+            height: 220,
+            raster: Raster::Gray(grey),
+        };
+        let of_rgb = Source {
+            width: 160,
+            height: 220,
+            raster: Raster::Rgb(rgb),
+        };
+        for (w, h) in [
+            (80, 110),
+            (50, 50),
+            (160, 220),
+            (160, 100),
+            (200, 280),
+            (400, 300),
+        ] {
+            let mut from_grey = vec![0u8; w * h * 4];
+            let mut from_rgb = vec![0u8; w * h * 4];
+            fit_rgba_into(&of_grey, w as u32, h as u32, &mut from_grey);
+            fit_rgba_into(&of_rgb, w as u32, h as u32, &mut from_rgb);
+            assert!(from_grey == from_rgb, "{w}x{h}");
+            assert_eq!(
+                fit(&of_grey, w as u32, h as u32),
+                fit(&of_rgb, w as u32, h as u32),
+                "{w}x{h}"
+            );
+        }
+        assert_eq!(resize_to_width(&of_grey, 90), resize_to_width(&of_rgb, 90));
+    }
+
+    #[test]
+    fn a_small_grey_cover_is_baked_again_as_one_channel_and_a_grey_png_stays_grey() {
+        // 幅が足りていて、バイト数だけ大きいもの: グレーのまま焼き直し、読み戻してもグレー
+        let source = Source {
+            width: 300,
+            height: 400,
+            raster: Raster::Gray(grey_pattern(300, 400)),
+        };
+        let cover = shrink_source(
+            &source,
+            vec![0; MAX_KEPT_ORIGINAL_BYTES + 1],
+            "image/jpeg",
+            400,
+        )
+        .unwrap();
+        assert_eq!(cover.content_type, "image/jpeg");
+        let back = decode_for(&cover.bytes, 300, 0).unwrap();
+        assert!(matches!(back.raster, Raster::Gray(_)));
+        assert_eq!((back.width, back.height), (300, 400));
+        // 8 ビットのグレースケールの PNG も、展開したまま 1 画素 1 バイト
+        let mut png = Vec::new();
+        grey_pattern(120, 90)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let decoded = decode_for(&png, 400, 0).unwrap();
+        assert_eq!(decoded.bytes(), 120 * 90);
+    }
+
+    /// 単色の PNG (細長い表紙の再現用。圧縮が効くので小さいファイルのまま)
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = RgbImage::from_pixel(width, height, image::Rgb([30, 60, 90]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    /// 与えた大きさのプログレッシブ JPEG を作る
+    fn progressive_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let pixels = vec![120u8; usize::from(width) * usize::from(height) * 3];
+        let mut bytes = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, COVER_QUALITY);
+        encoder.set_progressive(true);
+        encoder
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_progressive_jpeg_is_counted_for_the_coefficients_it_holds_before_decoding() {
+        // プログレッシブは、展開の前に原寸の係数 (成分ごとに 16 ビット) を確保する。出力のバッファの
+        // 上限には数えられないので、自分で数えて断り、断ったものは確保に上限が効く image に回す
+        let bytes = progressive_jpeg(200, 200);
+        let needed = 208 * 208 * 2 * 3;
+        assert!(decode_jpeg_within(&bytes, 100, 0, needed).is_some());
+        assert!(decode_jpeg_within(&bytes, 100, 0, needed - 1).is_none());
+        // 順次の JPEG は係数を原寸で持たないので、同じ上限でも通る
+        assert!(decode_jpeg_within(&jpeg(200, 200), 100, 0, 200 * 200 * 3).is_some());
+        // 上限の内側なら、普通に読める (image に回っても読めて、大きさは同じ)
+        let source = decode_for(&bytes, COVER_WIDTH, 0).unwrap();
+        assert_eq!((source.width, source.height), (200, 200));
+        // 辺の上限の内側でも、原寸の係数が展開の上限を超える大きさは断る
+        assert!(
+            wide_decode_bytes(20_000, 20_000, jpeg_decoder::PixelFormat::RGB24) > MAX_DECODE_BYTES
+        );
+        assert!(
+            wide_decode_bytes(4_000, 6_000, jpeg_decoder::PixelFormat::RGB24) < MAX_DECODE_BYTES
+        );
+    }
+
+    #[test]
+    fn an_extremely_thin_cover_fits_a_frame_without_a_huge_intermediate_image() {
+        // 幅 1 × 高さ 20,000 の PNG は 200 バイトに満たない。枠を埋める倍率をそのまま掛けると、
+        // 174 × 3,480,000 画素の中間画像を作って数 GB・十数秒かかった
+        let started = std::time::Instant::now();
+        for (width, height) in [(1, 20_000), (20_000, 1), (2, 4_000)] {
+            let source = decode_for(&png(width, height), 174, 261).unwrap();
+            let mut rgba = vec![0u8; 174 * 261 * 4];
+            fit_rgba_into(&source, 174, 261, &mut rgba);
+            let middle = &rgba[(130 * 174 + 87) * 4..][..4];
+            assert!(
+                middle[..3]
+                    .iter()
+                    .zip([30, 60, 90])
+                    .all(|(&a, b)| a.abs_diff(b) <= 2),
+                "{width}x{height}: {middle:?}"
+            );
+            assert_eq!(fit(&source, 174, 261).dimensions(), (174, 261));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn a_large_png_is_shrunk_to_a_jpeg() {
         let png = RgbImage::from_pixel(1000, 1500, image::Rgb([30, 60, 90]));
@@ -1221,6 +2014,42 @@ mod tests {
         let kept = shrink(original.clone(), "image/jpeg").unwrap();
 
         assert_eq!(kept.bytes, original, "焼き直さない");
+    }
+
+    /// 乱数のような模様の PNG (圧縮が効かず、画素数の割に大きいファイルになる)
+    fn noisy_png(width: u32, height: u32) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let image = RgbImage::from_fn(width, height, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let [a, b, c, ..] = state.to_le_bytes();
+            image::Rgb([a, b, c])
+        });
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn re_encodes_a_narrow_cover_whose_file_is_too_big_to_keep_as_it_is() {
+        // 幅は足りていても、ファイルが大きいままだと、メモリのキャッシュを占め、ディスクにも残せない
+        let big = noisy_png(300, 3000);
+        assert!(big.len() > MAX_KEPT_ORIGINAL_BYTES, "{}", big.len());
+
+        let cover = shrink(big.clone(), "image/png").unwrap();
+
+        assert_eq!(cover.content_type, "image/jpeg");
+        assert!(cover.bytes.len() < big.len());
+        assert!(cover.bytes.len() <= MAX_KEPT_ORIGINAL_BYTES);
+
+        // 小さいままで足りるものは、これまでどおり焼き直さない
+        let small = noisy_png(100, 100);
+        assert!(small.len() <= MAX_KEPT_ORIGINAL_BYTES);
+        let kept = shrink(small.clone(), "image/png").unwrap();
+        assert_eq!((kept.content_type, kept.bytes), ("image/png", small));
     }
 
     #[test]

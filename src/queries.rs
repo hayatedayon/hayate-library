@@ -49,8 +49,20 @@ pub(crate) struct BookDetailView {
 }
 
 pub(crate) fn get_book_view(state: &AppState, id: i64) -> CommandResult<BookDetailView> {
+    get_book_view_with(state, id, &mut |_| {})
+}
+
+/// [`get_book_view`] の本体。指紋が本棚に無い本は、ファイルを読んで指紋を作る (遅い場所では長い)。
+/// その間、画面の読み取り用の接続の鍵を持っていると、一覧のページを読めない。そこで、鍵の中では
+/// 本棚から引くだけにし、鍵を放してから指紋を作る。`before_fingerprint` は、指紋を作るために
+/// 本のファイルを読む直前に、そのパスで呼ぶ (テストが、指紋を作る途中で止めるための差し込み口)
+fn get_book_view_with(
+    state: &AppState,
+    id: i64,
+    before_fingerprint: &mut dyn FnMut(&str),
+) -> CommandResult<BookDetailView> {
     let library = state.library();
-    let (mut book, epub, fingerprint) = {
+    let (mut book, epub, stored) = {
         let conn = library.reader()?;
         let mut book = library::get_book(&conn, id)
             .map_err(internal)?
@@ -59,11 +71,14 @@ pub(crate) fn get_book_view(state: &AppState, id: i64) -> CommandResult<BookDeta
         book.organization =
             crate::organization::for_book_path(&conn, epub.as_deref()).map_err(internal)?;
         book.next_volume = library::next_volume(&conn, id).map_err(internal)?;
-        let fingerprint = epub
+        let stored = epub
             .as_deref()
-            .and_then(|path| moved_books::fingerprint_of(&conn, library.path(), path));
-        (book, epub, fingerprint)
+            .and_then(|path| moved_books::stored_fingerprint(&conn, path));
+        (book, epub, stored)
     };
+    let fingerprint = epub.as_deref().and_then(|path| {
+        moved_books::complete_fingerprint(&library, path, stored.as_ref(), before_fingerprint)
+    });
     let reading_marks = reading_marks::load(&state.reading_marks_file);
     let book_mark = epub.as_deref().and_then(|path| reading_marks.get(path));
     book.reading_mark = book_mark.and_then(|mark| mark.status);
@@ -132,15 +147,17 @@ pub(crate) fn get_book(state: &AppState, id: i64) -> CommandResult<library::Book
 #[cfg(test)]
 pub(crate) fn get_marks(state: &AppState, id: i64) -> CommandResult<Vec<annotations::Mark>> {
     let library = state.library();
-    let (epub, fingerprint) = {
+    let (epub, stored) = {
         let conn = library.reader()?;
         let epub = library::epub_path(&conn, id)
             .map_err(internal)?
             .ok_or(UserError::new("bookNotFound"))?;
-        // 本が移動していれば、Reader の記録は前の場所のまま。指紋で探す
-        let fingerprint = moved_books::fingerprint_of(&conn, library.path(), &epub);
-        (epub, fingerprint)
+        let stored = moved_books::stored_fingerprint(&conn, &epub);
+        (epub, stored)
     };
+    // 本が移動していれば、Reader の記録は前の場所のまま。指紋で探す
+    let fingerprint =
+        moved_books::complete_fingerprint(&library, &epub, stored.as_ref(), &mut |_| {});
     let sync = state.current_sync();
     Ok(load_marks_for(
         state,
@@ -199,11 +216,27 @@ fn merged_reading_with_sync(
     manual: &[reading_log::Manual],
     only: Option<&str>,
 ) -> std::collections::BTreeMap<String, reading_log::Totals> {
+    merged_reading_with_hook(state, sync, manual, only, &mut || {})
+}
+
+/// [`merged_reading_with_sync`] の本体。`after_log` は、ほかの端末の記録を 1 台分読むたびと、
+/// この端末の記録を読む直前に呼ぶ (テストが、同期のフォルダを読む途中で止めるための差し込み口)
+fn merged_reading_with_hook(
+    state: &AppState,
+    sync: Option<&crate::sync::Sync>,
+    manual: &[reading_log::Manual],
+    only: Option<&str>,
+    after_log: &mut dyn FnMut(),
+) -> std::collections::BTreeMap<String, reading_log::Totals> {
     let limit = reading_marks::Limit::now();
     let mut merger = reading_log::Merger::new(only, &limit);
     if let Some(sync) = sync {
-        sync.for_each_reading_log_for(only, |_, log| merger.add(log));
+        sync.for_each_reading_log_for(only, |_, log| {
+            merger.add(log);
+            after_log();
+        });
     }
+    after_log();
     let local_file = state.shared_dir.join(reading_log::FILE_NAME);
     let local = match only {
         Some(target) => reading_log::load_book(&local_file, target),
@@ -262,13 +295,18 @@ fn manual_key(path: &str) -> String {
 #[cfg(test)]
 pub(crate) fn get_book_reading(state: &AppState, id: i64) -> CommandResult<BookReading> {
     let library = state.library();
-    let conn = library.reader()?;
-    let epub = library::epub_path(&conn, id)
-        .map_err(internal)?
-        .ok_or(UserError::new("bookNotFound"))?;
+    let (epub, stored, mut manual) = {
+        let conn = library.reader()?;
+        let epub = library::epub_path(&conn, id)
+            .map_err(internal)?
+            .ok_or(UserError::new("bookNotFound"))?;
+        let stored = moved_books::stored_fingerprint(&conn, &epub);
+        let manual = manual_finishes(state, &conn, Some(&epub));
+        (epub, stored, manual)
+    };
     // 本が移動していても、Reader の記録は指紋で結ぶ
-    let fingerprint = moved_books::fingerprint_of(&conn, library.path(), &epub);
-    let mut manual = manual_finishes(state, &conn, Some(&epub));
+    let fingerprint =
+        moved_books::complete_fingerprint(&library, &epub, stored.as_ref(), &mut |_| {});
     // 手で付けた分の鍵は、指紋が分かればそれに、分からなければパスに合わせる
     let key = fingerprint.clone().unwrap_or_else(|| manual_key(&epub));
     for mark in &mut manual {
@@ -285,11 +323,25 @@ pub(crate) fn get_book_reading(state: &AppState, id: i64) -> CommandResult<BookR
 }
 
 /// 統計の画面に出す、読み終えた冊数と読んだ時間の元
+///
+/// 同期のフォルダの読書の記録は、遅い場所では読むのに長くかかる (上限は 512 MiB)。手で付けた
+/// 『読了』を本棚から引いたら、画面の読み取り用の接続の鍵を放してから読む
 pub(crate) fn get_reading_stats(state: &AppState) -> CommandResult<reading_log::Summary> {
+    get_reading_stats_with(state, &mut || {})
+}
+
+/// [`get_reading_stats`] の本体。`after_log` は [`merged_reading_with_hook`] の差し込み口
+fn get_reading_stats_with(
+    state: &AppState,
+    after_log: &mut dyn FnMut(),
+) -> CommandResult<reading_log::Summary> {
     let library = state.library();
-    let conn = library.reader()?;
-    let manual = manual_finishes(state, &conn, None);
-    let merged = merged_reading(state, &manual, None);
+    let manual = {
+        let conn = library.reader()?;
+        manual_finishes(state, &conn, None)
+    };
+    let sync = state.current_sync();
+    let merged = merged_reading_with_hook(state, sync.as_ref(), &manual, None, after_log);
     Ok(reading_log::summarize(&merged))
 }
 
@@ -352,16 +404,27 @@ pub(crate) fn finished_days_by_path(
 /// 統計の読み終えた 1 回の本を、本棚から探す (押して詳細を開くとき)。指紋で、移動した本も見つける。
 /// 本棚に無ければ None
 pub(crate) fn find_book(state: &AppState, fingerprint: &str) -> CommandResult<Option<i64>> {
+    find_book_with(state, fingerprint, &mut |_| {})
+}
+
+/// [`find_book`] の本体。指紋で探すときは、同じ大きさの本のうち指紋の無いものを読むので、
+/// 画面の読み取り用の接続の鍵を持たずに読む。`before_fingerprint` は、本のファイルを読む
+/// 直前に、そのパスで呼ぶ (テストが、指紋を作る途中で止めるための差し込み口)
+fn find_book_with(
+    state: &AppState,
+    fingerprint: &str,
+    before_fingerprint: &mut dyn FnMut(&str),
+) -> CommandResult<Option<i64>> {
     use rusqlite::OptionalExtension;
     let library = state.library();
-    let conn = library.reader()?;
     let path = match fingerprint.strip_prefix("path:") {
         Some(path) => Some(path.to_string()),
-        None => moved_books::Shelf::new(&conn, library.path()).find(fingerprint),
+        None => moved_books::find_outside_lock(&library, fingerprint, before_fingerprint),
     };
     let Some(path) = path else {
         return Ok(None);
     };
+    let conn = library.reader()?;
     conn.query_row(
         "SELECT id FROM books WHERE epub_path = ?1",
         [&path],
@@ -603,5 +666,309 @@ mod tests {
             get_book_view(&env.state, 999_999).err().unwrap().code,
             "bookNotFound"
         );
+    }
+
+    /// 別のスレッドから一覧を引いて、返ってきた冊数を返す。画面の読み取り用の接続の鍵を
+    /// 持ったままの呼び出しの途中から呼ぶと、ここで返ってこない
+    fn list_from_another_thread(library: &std::sync::Arc<crate::OpenLibrary>) -> usize {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let library = std::sync::Arc::clone(library);
+        std::thread::spawn(move || {
+            let list = list_books_in(&library, QueryParams::default()).unwrap();
+            let _ = sender.send(list.books.len());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("途中で、一覧の問い合わせが待たされている")
+    }
+
+    /// 本棚の指紋の列
+    fn stored_fingerprint(library: &crate::OpenLibrary, id: i64) -> Option<String> {
+        library
+            .reader()
+            .unwrap()
+            .query_row("SELECT fingerprint FROM books WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn own_fingerprint(env: &Env, title: &str) -> String {
+        crate::fingerprint::of_file(std::path::Path::new(&env.epub(title))).unwrap()
+    }
+
+    #[test]
+    fn the_list_is_readable_while_the_detail_builds_a_fingerprint() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Beta", "Gamma"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let id = env.id("Alpha");
+        assert_eq!(stored_fingerprint(&library, id), None);
+
+        let mut stopped = Vec::new();
+        let view = get_book_view_with(&env.state, id, &mut |path| {
+            stopped.push(path.to_string());
+            assert_eq!(list_from_another_thread(&library), 3);
+        })
+        .unwrap();
+        assert_eq!(stopped, vec![env.epub("Alpha")]);
+        assert_eq!(view.book.summary.id, id);
+        // 作った指紋は、本棚に残る
+        assert_eq!(
+            stored_fingerprint(&library, id),
+            Some(own_fingerprint(&env, "Alpha"))
+        );
+    }
+
+    #[test]
+    fn the_detail_shows_the_same_whether_or_not_the_fingerprint_was_built_before() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        write_reading_log(
+            &env,
+            "Alpha",
+            &[("2026-01-02T03:04:05.678Z", "2026-01-02")],
+            &[("2026-01-01", 900)],
+        );
+        let library = env.state.library();
+        let id = env.id("Alpha");
+
+        // 指紋が無いときは、読んで作る。読書の記録は指紋で結ぶので、記録が出ていれば同じ指紋
+        let mut read = 0;
+        let built = get_book_view_with(&env.state, id, &mut |_| read += 1).unwrap();
+        assert_eq!(read, 1);
+        assert_eq!(built.reading.seconds, 900);
+        assert_eq!(built.reading.finishes.len(), 1);
+        assert_eq!(
+            stored_fingerprint(&library, id),
+            Some(own_fingerprint(&env, "Alpha"))
+        );
+
+        // 作り置きがあるときは、読み直さずに、同じものを返す
+        let mut read = 0;
+        let kept = get_book_view_with(&env.state, id, &mut |_| read += 1).unwrap();
+        assert_eq!(read, 0);
+        assert_eq!(kept.reading, built.reading);
+        assert_eq!(kept.marks, built.marks);
+        assert_eq!(kept.book.reading_mark, built.book.reading_mark);
+        assert_eq!(kept.book.next_volume, built.book.next_volume);
+        assert_eq!(kept.reader_available, built.reader_available);
+        // 個別の問い合わせとも同じ
+        assert_eq!(kept.reading, get_book_reading(&env.state, id).unwrap());
+        assert_eq!(kept.marks, get_marks(&env.state, id).unwrap());
+    }
+
+    #[test]
+    fn a_fingerprint_is_not_kept_for_a_book_replaced_while_the_detail_builds_it() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        write_reading_log(&env, "Alpha", &[], &[("2026-01-01", 900)]);
+        let library = env.state.library();
+        let id = env.id("Alpha");
+
+        let view = get_book_view_with(&env.state, id, &mut |_| {
+            // 読んでいる間に、走査が本のファイルの変更に気づいて、更新時刻と大きさを書き直した
+            library
+                .ingest_db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE books SET epub_mtime = epub_mtime + 1, file_size = file_size + 1 WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+        })
+        .unwrap();
+        // 画面に出す値は、読んだファイルの指紋で決まる (前と同じ)
+        assert_eq!(view.reading.seconds, 900);
+        // 前のファイルの指紋を、変わった後の本に残さない
+        assert_eq!(stored_fingerprint(&library, id), None);
+    }
+
+    #[test]
+    fn the_detail_does_not_wait_for_a_busy_import_to_keep_the_fingerprint() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        write_reading_log(&env, "Alpha", &[], &[("2026-01-01", 900)]);
+        let library = env.state.library();
+        let id = env.id("Alpha");
+
+        // 取り込みが取り込み用の接続を使っている間も、詳細は待たずに返る。指紋は残さない
+        let busy = library.ingest_db.lock().unwrap();
+        let view = get_book_view(&env.state, id).unwrap();
+        drop(busy);
+        assert_eq!(view.reading.seconds, 900);
+        assert_eq!(stored_fingerprint(&library, id), None);
+        // 次に開いたときに、作って残す
+        get_book_view(&env.state, id).unwrap();
+        assert_eq!(
+            stored_fingerprint(&library, id),
+            Some(own_fingerprint(&env, "Alpha"))
+        );
+    }
+
+    /// ほかの端末 `device` の Reader の読書の記録を、同期のフォルダに置く
+    fn write_remote_reading_log(folder: &std::path::Path, device: &str, title: &str, fp: &str) {
+        let dir = folder
+            .join("hayate-sync/devices")
+            .join(device)
+            .join("reader");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(reading_log::FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "books": { fp: {
+                    "title": title,
+                    "finishes": [{ "at": "2026-02-03T04:05:06.000Z", "day": "2026-02-03" }],
+                    "days": { "2026-02-01": { "seconds": 300 } }
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// 同期のフォルダに、ほかの端末が 2 台あり、手で付けた『読了』もある本棚
+    fn env_with_synced_reading() -> Env {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let folder = env.home.join("Sync");
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::set_sync_folder(&env.state, Some(&folder)).unwrap();
+        let alpha = own_fingerprint(&env, "Alpha");
+        write_remote_reading_log(&folder, "0000000000000001", "Alpha", &alpha);
+        write_remote_reading_log(&folder, "0000000000000002", "Alpha", &alpha);
+        write_reading_log(
+            &env,
+            "Beta",
+            &[("2026-04-05T06:07:08.000Z", "2026-04-05")],
+            &[],
+        );
+        crate::set_reading_mark(
+            &env.state,
+            env.id("Beta"),
+            Some(reading_marks::Status::Finished),
+        )
+        .unwrap();
+        env
+    }
+
+    #[test]
+    fn the_list_is_readable_while_the_stats_read_the_sync_folder() {
+        let env = env_with_synced_reading();
+        let library = env.state.library();
+
+        let mut stopped = 0;
+        let summary = get_reading_stats_with(&env.state, &mut || {
+            stopped += 1;
+            // ほかの端末の記録を読む途中 (1 台ずつ読む) と、この端末の記録を読む前で止める
+            assert_eq!(list_from_another_thread(&library), 2);
+        })
+        .unwrap();
+        assert_eq!(stopped, 3);
+        assert!(!summary.finishes.is_empty());
+    }
+
+    #[test]
+    fn the_stats_show_what_they_showed_when_the_connection_was_held() {
+        let env = env_with_synced_reading();
+        let library = env.state.library();
+
+        // 前の作り: 接続の鍵を持ったまま、手で付けた『読了』と、同期のフォルダの記録を足し合わせる
+        let before = {
+            let conn = library.reader().unwrap();
+            let manual = manual_finishes(&env.state, &conn, None);
+            let merged = merged_reading(&env.state, &manual, None);
+            reading_log::summarize(&merged)
+        };
+        let after = get_reading_stats(&env.state).unwrap();
+        assert_eq!(after, before);
+        // Alpha は 2 台の端末に同じ時刻の記録があり、1 回に数える。Beta は Reader の記録 1 回と、
+        // 手で付けた『読了』の 1 回
+        assert_eq!(
+            after.finishes.iter().filter(|f| f.title == "Alpha").count(),
+            1
+        );
+        assert_eq!(
+            after.finishes.iter().filter(|f| f.title == "Beta").count(),
+            2
+        );
+        assert_eq!(after.days["2026-02-01"].seconds, 600);
+    }
+
+    #[test]
+    fn the_list_is_readable_while_a_finished_book_in_the_stats_is_found() {
+        let env = Env::new();
+        let root = env.library("Books");
+        // 題名の長さが同じなので、本のファイルの大きさも同じ (指紋の候補が 3 冊になる)
+        for title in ["Alpha", "Delta", "Gamma"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let wanted = own_fingerprint(&env, "Gamma");
+
+        let mut stopped = Vec::new();
+        let found = find_book_with(&env.state, &wanted, &mut |path| {
+            stopped.push(path.to_string());
+            assert_eq!(list_from_another_thread(&library), 3);
+        })
+        .unwrap();
+        assert_eq!(found, Some(env.id("Gamma")));
+        // パスの昇順に、当たるまで読む
+        assert_eq!(
+            stopped,
+            vec![env.epub("Alpha"), env.epub("Delta"), env.epub("Gamma")]
+        );
+        // 読んだ分の指紋は、本棚に残る
+        for title in ["Alpha", "Delta", "Gamma"] {
+            assert_eq!(
+                stored_fingerprint(&library, env.id(title)),
+                Some(own_fingerprint(&env, title))
+            );
+        }
+        // 作り置きがあれば読まずに、同じ結果になる。前の作り (Shelf::find) とも同じ
+        let mut again = 0;
+        assert_eq!(
+            find_book_with(&env.state, &wanted, &mut |_| again += 1).unwrap(),
+            found
+        );
+        assert_eq!(again, 0);
+        let gamma = env.epub("Gamma");
+        let conn = library.reader().unwrap();
+        let old = moved_books::Shelf::new(&conn, library.path()).find(&wanted);
+        assert_eq!(old, Some(gamma));
+    }
+
+    #[test]
+    fn a_fingerprint_of_the_same_size_but_no_book_finds_nothing_and_builds_the_rest() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Delta"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let size = std::fs::metadata(env.epub("Alpha")).unwrap().len();
+        let wanted = format!("v1:{size:x}:0123456789abcdef");
+        let mut read = 0;
+        assert_eq!(
+            find_book_with(&env.state, &wanted, &mut |_| read += 1).unwrap(),
+            None
+        );
+        assert_eq!(read, 2);
     }
 }

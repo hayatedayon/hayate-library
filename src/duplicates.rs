@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::error::UserError;
+use crate::moved_books::{store_fingerprints, StoredFingerprint};
 use crate::{fingerprint, internal, AppState, CommandResult};
 
 /// 指紋を作るときの並列数。本のファイルは NAS にあることもあり、待ちの重なりだけが目的
@@ -291,6 +292,16 @@ fn load_members(
 /// 指紋のまだ無い本のうち、大きさが別の本と同じもの (指紋が同じなら大きさも同じなので、
 /// 大きさの違う本は読まずに済む) の指紋を作ってキャッシュに残す。読めなかった本の数を返す
 fn fill_fingerprints(library: &crate::OpenLibrary, root: &Path) -> Result<usize, rusqlite::Error> {
+    fill_fingerprints_with(library, root, &|_| {})
+}
+
+/// [`fill_fingerprints`] の本体。`before_read` は、本のファイルを読む直前にそのパスで呼ぶ
+/// (テストが、読んでいる間の走査を再現するための差し込み口)
+fn fill_fingerprints_with(
+    library: &crate::OpenLibrary,
+    root: &Path,
+    before_read: &(dyn Fn(&str) + Sync),
+) -> Result<usize, rusqlite::Error> {
     let ids: Vec<i64> = {
         let conn = library
             .reader()
@@ -309,9 +320,11 @@ fn fill_fingerprints(library: &crate::OpenLibrary, root: &Path) -> Result<usize,
     if ids.is_empty() {
         return Ok(0);
     }
-    let compute = |(id, path): &(i64, String)| {
+    // 本のファイルを読む前に引いた更新時刻と大きさを一緒に持ち、書き戻すときに当てる
+    let compute = |(_, path): &(StoredFingerprint, String)| -> Option<String> {
         let real = resolve_in(root, Path::new(path))?;
-        fingerprint::of_file(&real).map(|fingerprint| (*id, fingerprint))
+        before_read(path);
+        fingerprint::of_file(&real)
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(FINGERPRINT_THREADS)
@@ -319,30 +332,51 @@ fn fill_fingerprints(library: &crate::OpenLibrary, root: &Path) -> Result<usize,
     let mut unreadable = 0;
     // 区切りながら進める (途中で止めても、それまでの分は残る)。パスは区切りごとに引く
     for chunk in ids.chunks(2000) {
-        let books: Vec<(i64, String)> = {
+        let books: Vec<(StoredFingerprint, String)> = {
             let conn = library
                 .reader()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let mut select = conn.prepare_cached("SELECT epub_path FROM books WHERE id = ?1")?;
+            let mut select = conn.prepare_cached(
+                "SELECT epub_path, epub_mtime, file_size FROM books WHERE id = ?1",
+            )?;
             chunk
                 .iter()
                 .filter_map(|&id| {
                     select
-                        .query_row([id], |row| row.get::<_, String>(0))
+                        .query_row([id], |row| {
+                            Ok((
+                                StoredFingerprint {
+                                    id,
+                                    fingerprint: None,
+                                    epub_mtime: row.get(1)?,
+                                    file_size: row.get(2)?,
+                                },
+                                row.get::<_, String>(0)?,
+                            ))
+                        })
                         .ok()
-                        .map(|path| (id, path))
                 })
                 .collect()
         };
-        let found: Vec<Option<(i64, String)>> = match &pool {
+        let values: Vec<Option<String>> = match &pool {
             Ok(pool) => pool.install(|| books.par_iter().map(compute).collect()),
             Err(_) => books.iter().map(compute).collect(),
         };
-        let found: Vec<(i64, String)> = found.into_iter().flatten().collect();
+        let found: Vec<(&StoredFingerprint, String)> = books
+            .iter()
+            .zip(values)
+            .filter_map(|((stored, _), value)| value.map(|value| (stored, value)))
+            .collect();
         unreadable += chunk.len() - found.len();
-        // 書き込みは取り込みの接続で (画面の読み取りを止めない)
-        if let Ok(mut conn) = library.ingest_db.lock() {
-            store_fingerprints(&mut conn, &found);
+        // 書き込みは取り込みの接続で (画面の読み取りを止めない)。読んでいる間に走査が本を
+        // 差し替えていたら、更新時刻と大きさが合わず、前のファイルの指紋は残らない
+        if let Ok(conn) = library.ingest_db.lock() {
+            store_fingerprints(
+                &conn,
+                found
+                    .iter()
+                    .map(|(stored, value)| (*stored, value.as_str())),
+            );
         }
     }
     Ok(unreadable)
@@ -359,21 +393,6 @@ fn resolve_in(root: &Path, file: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|meta| meta.is_file())
         .map(|_| real)
-}
-
-/// 作った指紋をキャッシュに残す (本のファイルが変われば、スキャンが NULL に戻す)
-fn store_fingerprints(conn: &mut rusqlite::Connection, found: &[(i64, String)]) {
-    let Ok(tx) = conn.transaction() else { return };
-    {
-        let Ok(mut update) = tx.prepare_cached("UPDATE books SET fingerprint = ?1 WHERE id = ?2")
-        else {
-            return;
-        };
-        for (id, fingerprint) in found {
-            let _ = update.execute(rusqlite::params![fingerprint, id]);
-        }
-    }
-    let _ = tx.commit();
 }
 
 /// 大きさの言い方 ("1.9 KB"、"5.3 MB")。1024 で割る。単位は言語に依らない
@@ -573,6 +592,46 @@ mod tests {
             let second = found(&env);
             assert_eq!(second.groups.len(), 1);
             assert_eq!(second.unreadable, 0);
+        }
+
+        #[test]
+        fn a_book_replaced_while_it_was_read_keeps_no_fingerprint_of_the_old_file() {
+            let env = Env::new();
+            let root = env.library("Books");
+            book(&root, "a/Alpha", "Alpha", "Ann", "book.epub", b"same bytes");
+            book(&root, "b/Beta", "Beta", "Bob", "book.epub", b"same bytes");
+            env.add_and_scan(&root);
+            let library = env.state.library();
+            let real_root = fs::canonicalize(library.path()).unwrap();
+            // Alpha を読む直前に、走査が Alpha を差し替えた (更新時刻が変わり、指紋を捨てた) ことにする
+            let replaced = |path: &str| {
+                if path.contains("Alpha") {
+                    library
+                        .ingest_db
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE books SET epub_mtime = epub_mtime + 1, fingerprint = NULL
+                              WHERE epub_path = ?1",
+                            [path],
+                        )
+                        .unwrap();
+                }
+            };
+            let unreadable = fill_fingerprints_with(&library, &real_root, &replaced).unwrap();
+            assert_eq!(unreadable, 0);
+
+            let conn = library.reader().unwrap();
+            let stored = |title: &str| -> Option<String> {
+                conn.query_row(
+                    "SELECT fingerprint FROM books WHERE title = ?1",
+                    [title],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(stored("Alpha"), None);
+            assert!(stored("Beta").is_some());
         }
 
         #[test]

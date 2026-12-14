@@ -34,13 +34,22 @@ pub(crate) fn scan_library(state: &Arc<AppState>) -> CommandResult<ScanProgress>
     if let Ok(mut status) = state.status.lock() {
         status.scanning = false;
     }
-    // 表紙が差し替わっているかもしれないので、ためてあるものは捨てる。
-    // ディスクに残したものは mtime を鍵にしてあるので、消えた本の分だけを片付ける
-    cover_store::invalidate();
-    library.covers.clear();
-    if let Ok(conn) = library.reader() {
-        if let Ok(ids) = library::all_book_ids(&conn) {
-            library.thumbnails.retain(&ids);
+    // 本が 1 冊も足されず・変わらず・消えなかったときは、ためてある表紙も、読書状態の取り込みの
+    // 印も、今のままで合っている。起動のたびの静かな調べ直しは、ほとんどがこれ。ここで全部を
+    // やり直すと、出したばかりの表紙を捨てて読み直し、読書の記録と同期のフォルダを読み直す。
+    // エラーで終わったときは、どこまで進んだか分からないので、今までどおり全部行う。
+    // 表紙ファイルの差し替え・追加も、更新に数えられる (cover_stamp・dir_stamp。scanner と
+    // この後のテストが確かめる)
+    let unchanged = is_unchanged(&result);
+    if !unchanged {
+        // 表紙が差し替わっているかもしれないので、ためてあるものは捨てる。
+        // ディスクに残したものは mtime を鍵にしてあるので、消えた本の分だけを片付ける
+        cover_store::invalidate();
+        library.covers.clear();
+        if let Ok(conn) = library.reader() {
+            if let Ok(ids) = library::all_book_ids(&conn) {
+                library.thumbnails.retain(&ids);
+            }
         }
     }
     if let Ok(progress) = &result {
@@ -49,18 +58,16 @@ pub(crate) fn scan_library(state: &Arc<AppState>) -> CommandResult<ScanProgress>
     }
     // 本が移動していれば、読書位置を今の場所の本に結びつけ直す (crate::moved_books)。
     // 共有ファイルは変わっていないので、取り込み直しを強いる。画面は走査を終えたら一覧を
-    // 読み込み直すので、その前に取り込んでおく
-    if let Ok(conn) = library.ingest_db.lock() {
-        if let Err(err) = db::invalidate_reading_state(&conn) {
-            eprintln!("hayate-library: {err}");
-        }
-        // メモ・マーカーの取り込み元のファイルと本の結び付きは、本が増減・移動したときだけ結び直す。
-        // 結び直しと取り込みは、初めてだと数秒かかるので、ここでは行わず、画面が走査のあとに
-        // 始める取り込み (src/ui/reading.rs) に任せる
-        let books_changed = result.as_ref().map_or(true, |progress| {
-            progress.updated > 0 || progress.removed > 0
-        });
-        if books_changed {
+    // 読み込み直すので、その前に取り込んでおく。本が変わっていないときは強いない
+    // (取り込みは、ファイルの更新時刻が前と同じならすぐ戻る)
+    if !unchanged {
+        if let Ok(conn) = library.ingest_db.lock() {
+            if let Err(err) = db::invalidate_reading_state(&conn) {
+                eprintln!("hayate-library: {err}");
+            }
+            // メモ・マーカーの取り込み元のファイルと本の結び付きは、本が増減・移動したときだけ
+            // 結び直す。結び直しと取り込みは、初めてだと数秒かかるので、ここでは行わず、画面が
+            // 走査のあとに始める取り込み (src/ui/reading.rs) に任せる
             if let Err(err) = db::invalidate_annotation_links(&conn) {
                 eprintln!("hayate-library: {err}");
             }
@@ -76,6 +83,11 @@ pub(crate) fn scan_library(state: &Arc<AppState>) -> CommandResult<ScanProgress>
     // 走査に使ったメモリ (初めての走査では 2 万冊で 100MB 近い) を、使い終えたら返す
     memory::release_freed();
     result
+}
+
+/// 走査が、本の追加・更新・削除を 1 つも見つけずに、エラーなく終わったか
+fn is_unchanged(result: &CommandResult<ScanProgress>) -> bool {
+    matches!(result, Ok(progress) if progress.updated == 0 && progress.removed == 0)
 }
 
 /// スキャンのあと、先に作っておく表紙の数の上限。これより多くの本が足された・変わった
@@ -160,6 +172,10 @@ mod tests {
     use super::*;
     use std::fs;
 
+    use std::path::Path;
+    use std::time::UNIX_EPOCH;
+
+    use crate::covers::Cover;
     use crate::fingerprint;
     use crate::reading_marks::Status as Mark;
     use crate::test_support::{add_book, Env};
@@ -201,5 +217,196 @@ mod tests {
         let marks = reading_marks::load(file);
         assert!(fingerprint::is_valid(&marks[&epub].fingerprint));
         assert_eq!(marks[&epub].status, Some(Mark::Finished));
+    }
+
+    /// フォルダの更新時刻を遠い過去にする。作ったばかりのフォルダの印は信用されず (0)、
+    /// 毎回読み直すので、「何も変わっていない」走査を作るには古くしておく
+    fn age_dir(dir: &Path) {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS: フォルダを開くのに要る
+            options.write(true).custom_flags(0x0200_0000);
+        }
+        options
+            .open(dir)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+    }
+
+    fn sample_cover() -> Arc<Cover> {
+        Arc::new(Cover {
+            content_type: "image/jpeg",
+            bytes: vec![1, 2, 3],
+        })
+    }
+
+    /// 取り込み済みの読書位置の行の数 (DB の `reading_state`)
+    fn reading_rows(env: &Env) -> i64 {
+        let library = env.state.library();
+        let conn = library.ingest_db.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM reading_state", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn reading_stamp(env: &Env) -> Option<String> {
+        let library = env.state.library();
+        let conn = library.ingest_db.lock().unwrap();
+        db::reading_state_stamp(&conn).unwrap()
+    }
+
+    /// 前提: 表紙ファイルを差し替えると、走査が「更新」に数える (表紙のキャッシュの破棄を
+    /// 更新があったときだけにしてよい根拠)。本のファイルと `metadata.opf` はそのまま
+    #[test]
+    fn a_replaced_cover_file_counts_as_an_update() {
+        let env = Env::new();
+        let root = env.library("Books");
+        let one = add_book(&root, "One", None).parent().unwrap().to_path_buf();
+        add_book(&root, "Two", None);
+        fs::write(one.join("cover.jpg"), b"old cover").unwrap();
+        age_dir(&one);
+        env.add_and_scan(&root);
+        let quiet = scan_library(&env.state).unwrap();
+        assert_eq!((quiet.updated, quiet.removed, quiet.skipped), (0, 0, 2));
+
+        // 大きさが変わる差し替え
+        fs::write(one.join("cover.jpg"), b"a different, longer cover").unwrap();
+        let swapped = scan_library(&env.state).unwrap();
+        assert_eq!((swapped.updated, swapped.removed), (1, 0));
+
+        // 同じ大きさの別の画像 (更新時刻だけが変わる)
+        let quiet = scan_library(&env.state).unwrap();
+        assert_eq!((quiet.updated, quiet.removed), (0, 0));
+        fs::write(one.join("cover.jpg"), b"A DIFFERENT, LONGER COVER").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(one.join("cover.jpg"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let same_size = scan_library(&env.state).unwrap();
+        assert_eq!((same_size.updated, same_size.removed), (1, 0));
+    }
+
+    /// 前提: 表紙ファイルが後から足されても、走査が「更新」に数える
+    #[test]
+    fn a_cover_file_added_later_counts_as_an_update() {
+        let env = Env::new();
+        let root = env.library("Books");
+        let one = add_book(&root, "One", None).parent().unwrap().to_path_buf();
+        add_book(&root, "Two", None);
+        age_dir(&one);
+        env.add_and_scan(&root);
+        let quiet = scan_library(&env.state).unwrap();
+        assert_eq!((quiet.updated, quiet.removed, quiet.skipped), (0, 0, 2));
+
+        fs::write(one.join("cover.jpg"), b"a new cover").unwrap();
+        let added = scan_library(&env.state).unwrap();
+        assert_eq!((added.updated, added.removed), (1, 0));
+    }
+
+    /// 何も変わらなかった走査は、ためてある表紙を捨てず、読書状態の取り込みを強いない
+    #[test]
+    fn a_scan_without_changes_keeps_the_covers_and_the_reading_stamp() {
+        let env = Env::new();
+        let root = env.library("Books");
+        let alpha = add_book(&root, "Alpha", None)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        age_dir(&alpha);
+        env.add_and_scan(&root);
+        env.write_reader_state(&[("Alpha", 0.5, false)]);
+        scan_library(&env.state).unwrap();
+        assert_eq!(reading_rows(&env), 1);
+
+        let library = env.state.library();
+        let id = env.id("Alpha");
+        library.covers.insert(id, sample_cover());
+        // 消えた本の分の表紙 (取り込み直しの片付けなら消える)
+        library.thumbnails.put(987_654, 1, &sample_cover());
+        let orphan = library.thumbnails.get(987_654, 1);
+        assert!(orphan.is_some());
+        // 印はそのままで、取り込んだ行だけを消す。取り込みが強いられれば、行は戻る
+        {
+            let conn = library.ingest_db.lock().unwrap();
+            conn.execute("DELETE FROM reading_state", []).unwrap();
+        }
+        let stamp = reading_stamp(&env);
+        assert!(stamp.is_some());
+
+        let progress = scan_library(&env.state).unwrap();
+        assert_eq!((progress.updated, progress.removed), (0, 0));
+        assert!(library.covers.get(id).is_some());
+        assert!(library.thumbnails.get(987_654, 1).is_some());
+        assert_eq!(reading_stamp(&env), stamp);
+        assert_eq!(reading_rows(&env), 0);
+    }
+
+    /// 変わったときは、今までどおり表紙を捨て、読書状態を取り込み直す
+    #[test]
+    fn a_scan_with_changes_still_clears_the_covers_and_forces_the_ingest() {
+        let env = Env::new();
+        let root = env.library("Books");
+        let alpha = add_book(&root, "Alpha", None)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        age_dir(&alpha);
+        env.add_and_scan(&root);
+        env.write_reader_state(&[("Alpha", 0.5, false)]);
+        scan_library(&env.state).unwrap();
+
+        let library = env.state.library();
+        let id = env.id("Alpha");
+        let prepare = |library: &OpenLibrary| {
+            library.covers.insert(id, sample_cover());
+            library.thumbnails.put(987_654, 1, &sample_cover());
+            let conn = library.ingest_db.lock().unwrap();
+            conn.execute("DELETE FROM reading_state", []).unwrap();
+        };
+
+        // 本が足された
+        prepare(&library);
+        add_book(&root, "Beta", None);
+        let progress = scan_library(&env.state).unwrap();
+        assert_eq!((progress.updated, progress.removed), (1, 0));
+        assert!(library.covers.get(id).is_none());
+        assert!(library.thumbnails.get(987_654, 1).is_none());
+        assert_eq!(reading_rows(&env), 1);
+
+        // 表紙だけが差し替わった
+        prepare(&library);
+        age_dir(&alpha);
+        scan_library(&env.state).unwrap();
+        prepare(&library);
+        fs::write(alpha.join("cover.jpg"), b"a new cover").unwrap();
+        let progress = scan_library(&env.state).unwrap();
+        assert_eq!((progress.updated, progress.removed), (1, 0));
+        assert!(library.covers.get(id).is_none());
+        assert_eq!(reading_rows(&env), 1);
+    }
+
+    /// エラーで終わったときも、今までどおり表紙を捨てる
+    #[test]
+    fn a_failed_scan_still_clears_the_covers() {
+        let env = Env::new();
+        let root = env.library("Books");
+        let alpha = add_book(&root, "Alpha", None)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        env.add_and_scan(&root);
+
+        let library = env.state.library();
+        let id = env.id("Alpha");
+        library.covers.insert(id, sample_cover());
+        // 本を覚えているのに、ライブラリが空に見える
+        fs::remove_dir_all(alpha).unwrap();
+        assert!(scan_library(&env.state).is_err());
+        assert!(library.covers.get(id).is_none());
     }
 }

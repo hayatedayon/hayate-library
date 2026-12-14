@@ -36,6 +36,11 @@ Hayate Library treats everything inside a library (titles, descriptions, files) 
 - ライブラリのフォルダの外にあるファイルが表示される、または開かれる / A file outside the library folder is displayed or opened
 - 本（EPUB・コミック・青空文庫形式のテキスト）ではないファイルが、既定のアプリや Hayate Reader で開かれる / A file that is not a book (EPUB, comic or Aozora Bunko text) is opened with the default application or Hayate Reader
 - 他のアプリや Web サイトからアプリを操作できる / Another application or website can control the app
+- 細工されたファイルで、アプリが落ちる、またはメモリを使い切って長く止まる / A crafted file crashes the app, or uses up memory and freezes it for a long time
+
+読むものの大きさと個数の上限は、[docs/security.md](docs/security.md) に一覧がある。
+
+The limits on how much the app reads are listed in [docs/en/security.md](docs/en/security.md).
 
 ## 検証済みのリリース / Verifying releases
 

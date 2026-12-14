@@ -124,11 +124,13 @@ pub fn to_text(html: &str) -> String {
             continue;
         }
         let Some(close) = tag_end(rest) else {
-            // 閉じていない < は文字として扱う
+            // 閉じていない < は、その 1 文字だけを文字として出して、後ろを読み続ける
+            // (後ろに本物のタグがあれば、それは取り除く)
             if dropping.is_none() {
-                builder.text(&unescape(rest));
+                builder.text("<");
             }
-            break;
+            rest = &rest[1..];
+            continue;
         };
         let tag = &rest[1..close];
         rest = &rest[close + 1..];
@@ -252,6 +254,21 @@ mod tests {
         assert_eq!(to_text("  前\n\n   後  "), "前 後");
         // 文字として書かれた < や > はそのまま
         assert_eq!(to_text("1 < 2"), "1 < 2");
+    }
+
+    #[test]
+    fn an_unclosed_angle_bracket_is_one_character_and_the_tags_after_it_are_still_removed() {
+        // 「<」が閉じないまま次の「<」に当たっても、止まらずに続きを読む
+        assert_eq!(to_text("1 < 2 <b>太字</b>の後"), "1 < 2 太字の後");
+        assert_eq!(to_text("a < b<script>x</script>c"), "a < bc");
+        assert_eq!(to_text("a <p>b</p> < c <i>d</i>"), "a\n\nb\n\n< c d");
+        // 引用符が閉じない位置にあっても、後ろのタグを文字のまま出さない
+        assert_eq!(to_text("a <\" b <p>c</p>"), "a <\" b\n\nc");
+        // 終わりの「<」は文字
+        assert_eq!(to_text("x <"), "x <");
+        assert_eq!(to_text("<<<"), "<<<");
+        // 中身を捨てているタグの中の「<」で、後ろまで捨てない
+        assert_eq!(to_text("<script>1 < 2</script>後"), "後");
     }
 
     #[test]

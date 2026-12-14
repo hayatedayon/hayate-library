@@ -14,6 +14,10 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 use crate::creators::{collapse_whitespace, normalize_role, Creator};
+use crate::limits::{
+    clamp_chars, MAX_AUTHORS, MAX_DATE_CHARS, MAX_DESCRIPTION_CHARS, MAX_LANGUAGES,
+    MAX_LANGUAGE_CHARS, MAX_NAME_CHARS, MAX_TAGS, MAX_TAG_CHARS, MAX_TITLE_CHARS,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpfMetadata {
@@ -31,6 +35,35 @@ pub struct OpfMetadata {
     pub tags: Vec<String>,
     /// 表紙の画像の href (OPF のあるフォルダからの相対パス)。EPUB の中の OPF のときだけ
     pub cover_href: Option<String>,
+}
+
+impl OpfMetadata {
+    /// 書誌の長さと個数を [`crate::limits`] の上限に収める。書誌は誰でも作れるので、DB に入れる前に
+    /// 切り詰める (長い題名はシリーズの推定を、多いタグは DB と絞り込みの一覧を膨らませる)
+    pub fn clamp(&mut self) {
+        clamp_chars(&mut self.title, MAX_TITLE_CHARS);
+        clamp_chars(&mut self.publisher, MAX_NAME_CHARS);
+        clamp_chars(&mut self.description, MAX_DESCRIPTION_CHARS);
+        clamp_chars(&mut self.published_date, MAX_DATE_CHARS);
+        clamp_chars(&mut self.series, MAX_TITLE_CHARS);
+        // `authors` と `creators` は同じ並びなので、同じ数で切る
+        self.authors.truncate(MAX_AUTHORS);
+        for name in &mut self.authors {
+            clamp_chars(name, MAX_NAME_CHARS);
+        }
+        self.creators.truncate(MAX_AUTHORS);
+        for creator in &mut self.creators {
+            clamp_chars(&mut creator.name, MAX_NAME_CHARS);
+        }
+        self.languages.truncate(MAX_LANGUAGES);
+        for language in &mut self.languages {
+            clamp_chars(language, MAX_LANGUAGE_CHARS);
+        }
+        self.tags.truncate(MAX_TAGS);
+        for tag in &mut self.tags {
+            clamp_chars(tag, MAX_TAG_CHARS);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -587,5 +620,66 @@ mod tests {
                 "creators.json: {name}: author"
             );
         }
+    }
+
+    #[test]
+    fn clamp_cuts_lengths_and_counts_but_leaves_ordinary_bibliography_alone() {
+        use crate::limits::*;
+        let ordinary = OpfMetadata {
+            title: "あ".repeat(200),
+            authors: (0..100).map(|n| format!("著者{n}")).collect(),
+            creators: (0..100)
+                .map(|n| Creator {
+                    name: format!("著者{n}"),
+                    role: "aut".into(),
+                })
+                .collect(),
+            publisher: "出版社".into(),
+            languages: vec!["ja".into(), "en-US".into()],
+            description: "説明".repeat(5_000),
+            published_date: "2026-12-12".into(),
+            series: "シリーズ".into(),
+            tags: (0..50).map(|n| format!("タグ{n}")).collect(),
+            ..OpfMetadata::default()
+        };
+        let mut clamped = ordinary.clone();
+        clamped.clamp();
+        assert_eq!(clamped, ordinary);
+
+        let mut huge = OpfMetadata {
+            title: "a".repeat(MAX_TITLE_CHARS * 3),
+            authors: vec!["a".repeat(MAX_NAME_CHARS * 2); MAX_AUTHORS + 10],
+            creators: vec![
+                Creator {
+                    name: "a".repeat(MAX_NAME_CHARS * 2),
+                    role: "aut".into(),
+                };
+                MAX_AUTHORS + 10
+            ],
+            publisher: "a".repeat(MAX_NAME_CHARS * 2),
+            languages: vec!["a".repeat(MAX_LANGUAGE_CHARS * 2); MAX_LANGUAGES + 1],
+            description: "a".repeat(MAX_DESCRIPTION_CHARS + 1),
+            published_date: "a".repeat(MAX_DATE_CHARS + 1),
+            series: "a".repeat(MAX_TITLE_CHARS + 1),
+            tags: vec!["a".repeat(MAX_TAG_CHARS + 1); MAX_TAGS + 1],
+            ..OpfMetadata::default()
+        };
+        huge.clamp();
+        assert_eq!(huge.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(huge.authors.len(), MAX_AUTHORS);
+        assert_eq!(huge.creators.len(), MAX_AUTHORS);
+        assert!(huge
+            .authors
+            .iter()
+            .all(|a| a.chars().count() == MAX_NAME_CHARS));
+        assert_eq!(huge.creators[0].name.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(huge.publisher.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(huge.languages.len(), MAX_LANGUAGES);
+        assert_eq!(huge.languages[0].chars().count(), MAX_LANGUAGE_CHARS);
+        assert_eq!(huge.description.chars().count(), MAX_DESCRIPTION_CHARS);
+        assert_eq!(huge.published_date.chars().count(), MAX_DATE_CHARS);
+        assert_eq!(huge.series.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(huge.tags.len(), MAX_TAGS);
+        assert_eq!(huge.tags[0].chars().count(), MAX_TAG_CHARS);
     }
 }

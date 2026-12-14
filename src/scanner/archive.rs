@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -37,9 +37,75 @@ pub struct Inside {
 
 pub(super) type Archive = ZipArchive<BufReader<File>>;
 
+/// EPUB・CBZ の項目の数の上限。実在の本は多くても数千 (コミックの 1 巻の頁数、EPUB の部品)。
+/// `.zip` を本として読むときの上限 (`zipbook.rs`。Hayate Reader と共通) はこれより小さいが、
+/// そちらは開いた後に数えるので、開く前に断るこの上限が先に効く
+pub(super) const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
+/// 末尾の目録 (中央ディレクトリ) の大きさの上限。項目 1 つが 100 バイトほどなので、
+/// [`MAX_ARCHIVE_ENTRIES`] の項目は 10 MB ほどになる
+pub(super) const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(super) fn open(path: &Path) -> Result<Archive, String> {
-    let file = File::open(path).map_err(|err| format!("本のファイルを開けません: {err}"))?;
+    let mut file = File::open(path).map_err(|err| format!("本のファイルを開けません: {err}"))?;
+    check_directory(&mut file, MAX_ARCHIVE_ENTRIES, MAX_CENTRAL_DIRECTORY_BYTES)?;
     ZipArchive::new(BufReader::new(file)).map_err(|err| format!("ZIP として読めません: {err}"))
+}
+
+/// ZIP の目録 (中央ディレクトリ) を読む前に、末尾の記録に書かれた項目の数と目録の大きさを
+/// 上限と比べる。`ZipArchive::new` は目録を全部読んで項目の一覧をメモリに作るので、数百万の
+/// 項目を持つファイルは、開くだけで数百 MB と数秒を使う。記録を読めないものは、`ZipArchive::new` が
+/// 読めないものとして断るので、ここでは通す
+fn check_directory(file: &mut File, max_entries: u64, max_bytes: u64) -> Result<(), String> {
+    let Some((entries, bytes)) = directory_size(file) else {
+        return Ok(());
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| format!("本のファイルを読めません: {err}"))?;
+    if entries > max_entries || bytes > max_bytes {
+        return Err(format!(
+            "ZIP の項目が多すぎます (項目 {entries}、目録 {bytes} バイト)"
+        ));
+    }
+    Ok(())
+}
+
+/// 末尾の記録 (EOCD。項目の数が 65,535 以上なら ZIP64 の記録) にある、項目の数と目録の大きさ
+fn directory_size(file: &mut File) -> Option<(u64, u64)> {
+    const EOCD_LEN: u64 = 22;
+    let len = file.metadata().ok()?.len();
+    // 記録の後ろには最大 65,535 バイトのコメントが続きうる
+    let tail_len = len.min(EOCD_LEN + 65_535);
+    file.seek(SeekFrom::Start(len - tail_len)).ok()?;
+    let mut tail = vec![0u8; usize::try_from(tail_len).ok()?];
+    file.read_exact(&mut tail).ok()?;
+    let at = tail.windows(4).rposition(|w| w == b"PK\x05\x06")?;
+    let record = tail.get(at..at + EOCD_LEN as usize)?;
+    let entries = u64::from(u16::from_le_bytes([record[10], record[11]]));
+    let bytes = u64::from(u32::from_le_bytes([
+        record[12], record[13], record[14], record[15],
+    ]));
+    if entries != 0xFFFF && bytes != 0xFFFF_FFFF {
+        return Some((entries, bytes));
+    }
+    // ZIP64: EOCD の 20 バイト前の位置指定が、ZIP64 の記録を指す
+    let eocd_at = len - tail_len + at as u64;
+    let mut locator = [0u8; 20];
+    file.seek(SeekFrom::Start(eocd_at.checked_sub(20)?)).ok()?;
+    file.read_exact(&mut locator).ok()?;
+    if &locator[..4] != b"PK\x06\x07" {
+        return Some((entries, bytes));
+    }
+    let zip64_at = u64::from_le_bytes(locator[8..16].try_into().ok()?);
+    let mut zip64 = [0u8; 56];
+    file.seek(SeekFrom::Start(zip64_at)).ok()?;
+    file.read_exact(&mut zip64).ok()?;
+    if &zip64[..4] != b"PK\x06\x06" {
+        return Some((entries, bytes));
+    }
+    Some((
+        u64::from_le_bytes(zip64[32..40].try_into().ok()?),
+        u64::from_le_bytes(zip64[40..48].try_into().ok()?),
+    ))
 }
 
 /// アーカイブの中の 1 つを、上限までの大きさなら読む
@@ -53,6 +119,30 @@ fn read_capped(archive: &mut Archive, name: &str, max_bytes: u64) -> Option<Vec<
 /// 本のファイルの中の 1 つ (表紙の画像) を読む。無い・大きすぎる・読めないときは None
 pub fn read_entry(path: &Path, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
     read_capped(&mut open(path).ok()?, name, max_bytes)
+}
+
+/// [`read_entry`] の、読む前に中身の大きさを `admit` に知らせる版。`admit` が返したもの
+/// (読んだバイト列を持っているあいだ手放さない札) を、バイト列と一緒に返す。
+///
+/// `admit` は待ってよい (呼んでいるあいだ、まだ中身を読んでいない)。大きさは ZIP が書いて
+/// いるもので、嘘も書ける。知らせた大きさより多く出てきたら、数えていない分を持たないよう
+/// そこで読むのをやめて None にする
+pub fn read_entry_admitted<T>(
+    path: &Path,
+    name: &str,
+    max_bytes: u64,
+    admit: impl FnOnce(u64) -> T,
+) -> Option<(Vec<u8>, T)> {
+    let mut archive = open(path).ok()?;
+    let entry = archive.by_name(name).ok()?;
+    let size = entry.size();
+    if size > max_bytes {
+        return None;
+    }
+    let admitted = admit(size);
+    let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    entry.take(size + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= size).then_some((data, admitted))
 }
 
 /// EPUB の書誌と表紙
@@ -362,6 +452,32 @@ mod tests {
     }
 
     #[test]
+    fn tells_an_entrys_size_before_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.epub");
+        epub(&path, "吾輩は猫である");
+        let (bytes, told) =
+            read_entry_admitted(&path, "images/cover 1.png", 1024, |size| size).unwrap();
+        assert_eq!(bytes, b"\x89PNG");
+        assert_eq!(told, 4);
+        // 上限を超えるものと、無いものは、大きさも知らせない
+        let mut asked = false;
+        assert!(read_entry_admitted(&path, "images/cover 1.png", 2, |_| asked = true).is_none());
+        assert!(read_entry_admitted(&path, "images/none.png", 1024, |_| asked = true).is_none());
+        assert!(!asked);
+        // 大きさを知らせるのは読む前。知らせたあとで中身が読めなくなったら、読めない
+        // (知らせるのが読んだあとなら、読めてしまう)
+        let unreadable = read_entry_admitted(&path, "images/cover 1.png", 1024, |_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+        });
+        assert!(unreadable.is_none());
+    }
+
+    #[test]
     fn an_epub_without_its_package_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.epub");
@@ -432,5 +548,60 @@ mod tests {
             r#"<!DOCTYPE c [<!ENTITY x "x">]><ComicInfo><Title>&x;</Title></ComicInfo>"#,
         );
         assert_eq!(info, OpfMetadata::default());
+    }
+
+    /// 空の項目を `count` 個持つ ZIP
+    fn zip_of_entries(path: &Path, count: usize) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for n in 0..count {
+            zip.start_file(format!("{n}"), options).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn an_archive_with_too_many_entries_is_refused_before_its_directory_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.cbz");
+        // 目録の大きさと項目の数が、末尾の記録から分かる
+        zip_of_entries(&path, 600);
+        let mut file = File::open(&path).unwrap();
+        let (entries, bytes) = directory_size(&mut file).unwrap();
+        assert_eq!(entries, 600);
+        assert!((600 * 46..600 * 100).contains(&(bytes as usize)), "{bytes}");
+
+        assert!(check_directory(&mut file, 600, MAX_CENTRAL_DIRECTORY_BYTES).is_ok());
+        assert!(check_directory(&mut file, 599, MAX_CENTRAL_DIRECTORY_BYTES).is_err());
+        assert!(check_directory(&mut file, 600, bytes - 1).is_err());
+        assert!(check_directory(&mut file, 600, bytes).is_ok());
+        // 検査のあとも、先頭から読める (`ZipArchive::new` は位置を探すが、念のため)
+        assert!(ZipArchive::new(BufReader::new(file)).is_ok());
+    }
+
+    #[test]
+    fn the_entry_count_of_a_zip64_archive_is_read_too() {
+        // 65,535 を超える項目は ZIP64 の記録に書かれる
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.cbz");
+        zip_of_entries(&path, 70_000);
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(directory_size(&mut file).unwrap().0, 70_000);
+        assert!(check_directory(&mut file, 69_999, MAX_CENTRAL_DIRECTORY_BYTES).is_err());
+        assert!(check_directory(&mut file, 70_000, MAX_CENTRAL_DIRECTORY_BYTES).is_ok());
+    }
+
+    #[test]
+    fn what_is_not_a_zip_is_left_for_the_zip_reader_to_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.epub");
+        std::fs::write(&path, b"not a zip at all").unwrap();
+        let mut file = File::open(&path).unwrap();
+        assert!(directory_size(&mut file).is_none());
+        assert!(check_directory(&mut file, 0, 0).is_ok());
+        assert!(open(&path).unwrap_err().contains("ZIP として読めません"));
+        std::fs::write(&path, b"").unwrap();
+        assert!(open(&path).is_err());
     }
 }

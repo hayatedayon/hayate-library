@@ -347,17 +347,44 @@ impl Sync {
         self.root.join(DEVICES_DIR).join(device)
     }
 
+    #[cfg(test)]
     fn reader_books_dir(&self, device: &str) -> PathBuf {
         self.device_dir(device).join(READER_DIR).join(BOOKS_DIR)
     }
 
+    #[cfg(test)]
     fn library_dir(&self, device: &str) -> PathBuf {
         self.device_dir(device).join(LIBRARY_DIR)
     }
 
+    /// ほかの端末の Reader の本のフォルダ。読むときに使う。`reader`・`books` のどれかがリンクなら、
+    /// 同期のフォルダに書ける相手が、その先の別のフォルダを読ませられるので、None (書く側の
+    /// `ensure_real_dirs` と同じ見方)
+    fn readable_books_dir(&self, device: &str) -> Option<PathBuf> {
+        real_dirs_below(&self.device_dir(device), &[READER_DIR, BOOKS_DIR])
+    }
+
+    /// ほかの端末の Reader のフォルダ (読んだ時間の記録がある)。読むときに使う。リンクなら None
+    fn readable_reader_dir(&self, device: &str) -> Option<PathBuf> {
+        real_dirs_below(&self.device_dir(device), &[READER_DIR])
+    }
+
+    /// ほかの端末のこのアプリのフォルダ。読むときに使う。リンクなら None
+    fn readable_library_dir(&self, device: &str) -> Option<PathBuf> {
+        real_dirs_below(&self.device_dir(device), &[LIBRARY_DIR])
+    }
+
     /// ほかの端末 (フォルダがあるもの)。いつも同じ順
     fn other_devices(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(self.root.join(DEVICES_DIR)) else {
+        // 同期のフォルダの中の `hayate-sync` と `devices` がリンクなら、読まない
+        let Some(devices_dir) = self
+            .root
+            .parent()
+            .and_then(|folder| real_dirs_below(folder, &[SYNC_DIR, DEVICES_DIR]))
+        else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(devices_dir) else {
             return Vec::new();
         };
         let mut devices: Vec<String> = entries
@@ -379,8 +406,10 @@ impl Sync {
         times.extend(self.other_devices().iter().map(|device| {
             format!(
                 "{device}:{}:{}",
-                mtime_ms(&self.reader_books_dir(device)),
-                mtime_ms(&self.library_dir(device).join(MARKS_FILE))
+                self.readable_books_dir(device)
+                    .map_or(0, |dir| mtime_ms(&dir)),
+                self.readable_library_dir(device)
+                    .map_or(0, |dir| mtime_ms(&dir.join(MARKS_FILE)))
             )
         }));
         fingerprint::hash_hex(times.join(",").as_bytes())
@@ -392,7 +421,10 @@ impl Sync {
     pub fn reader_states(&self, limit: &Limit) -> Vec<RemoteState> {
         let mut latest = LatestStates::default();
         for device in self.other_devices() {
-            let Ok(entries) = fs::read_dir(self.reader_books_dir(&device)) else {
+            let Some(books_dir) = self.readable_books_dir(&device) else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(books_dir) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -423,10 +455,10 @@ impl Sync {
         if !is_device_id(device) || !is_book_file(name) {
             return BookRead::Unreadable;
         }
-        let Some(book) =
-            read_book::<SyncedBookState>(&self.reader_books_dir(device).join(name), |book| {
-                &book.fingerprint
-            })
+        let Some(dir) = self.readable_books_dir(device) else {
+            return BookRead::Unreadable;
+        };
+        let Some(book) = read_book::<SyncedBookState>(&dir.join(name), |book| &book.fingerprint)
         else {
             return BookRead::Unreadable;
         };
@@ -470,7 +502,10 @@ impl Sync {
         let name = book_file_name(fingerprint);
         let mut budget = Budget::new(total);
         for device in self.other_devices() {
-            let file = self.reader_books_dir(&device).join(&name);
+            let Some(dir) = self.readable_books_dir(&device) else {
+                continue;
+            };
+            let file = dir.join(&name);
             if !budget.take(&file, MAX_BOOK_BYTES) {
                 break;
             }
@@ -498,7 +533,9 @@ impl Sync {
     pub fn reader_books_stamp(&self) -> String {
         let mut stamp = self.root.to_string_lossy().into_owned();
         for device in self.other_devices() {
-            let at = crate::annotations::dir_stamp(&self.reader_books_dir(&device));
+            let at = self
+                .readable_books_dir(&device)
+                .map_or(0, |dir| crate::annotations::dir_stamp(&dir));
             stamp.push_str(&format!(",{device}:{at}"));
         }
         stamp
@@ -510,7 +547,10 @@ impl Sync {
     pub fn reader_book_files(&self) -> Vec<(String, String, String)> {
         let mut files = Vec::new();
         for device in self.other_devices() {
-            let Ok(entries) = fs::read_dir(self.reader_books_dir(&device)) else {
+            let Some(books_dir) = self.readable_books_dir(&device) else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(books_dir) else {
                 continue;
             };
             let mut found: Vec<(String, String)> = entries
@@ -541,10 +581,8 @@ impl Sync {
         if !is_device_id(device) || !is_book_file(name) {
             return None;
         }
-        let book =
-            read_book::<SyncedBookHeader>(&self.reader_books_dir(device).join(name), |book| {
-                &book.fingerprint
-            })?;
+        let dir = self.readable_books_dir(device)?;
+        let book = read_book::<SyncedBookHeader>(&dir.join(name), |book| &book.fingerprint)?;
         (name == book_file_name(&book.fingerprint)).then_some(book.fingerprint)
     }
 
@@ -559,7 +597,7 @@ impl Sync {
         if !is_device_id(device) || !is_book_file(name) {
             return None;
         }
-        let file = self.reader_books_dir(device).join(name);
+        let file = self.readable_books_dir(device)?.join(name);
         if !budget.take(&file, MAX_BOOK_BYTES) {
             return None;
         }
@@ -596,10 +634,10 @@ impl Sync {
     ) {
         let mut budget = Budget::new(total);
         for device in self.other_devices() {
-            let file = self
-                .device_dir(&device)
-                .join(READER_DIR)
-                .join(crate::reading_log::FILE_NAME);
+            let Some(dir) = self.readable_reader_dir(&device) else {
+                continue;
+            };
+            let file = dir.join(crate::reading_log::FILE_NAME);
             if !budget.take(&file, crate::reading_log::MAX_FILE_BYTES) {
                 break;
             }
@@ -620,7 +658,10 @@ impl Sync {
     fn for_each_library_record_within(&self, total: u64, mut add: impl FnMut(LibraryRecord)) {
         let mut budget = Budget::new(total);
         for device in self.other_devices() {
-            let file = self.library_dir(&device).join(MARKS_FILE);
+            let Some(dir) = self.readable_library_dir(&device) else {
+                continue;
+            };
+            let file = dir.join(MARKS_FILE);
             if !budget.take(&file, MAX_MARKS_BYTES) {
                 break;
             }
@@ -731,6 +772,19 @@ fn book_file_name(fingerprint: &str) -> String {
 }
 
 /// Reader の 1 冊の記録。指紋 (`fingerprint_of` で取り出す) の形をしていなければ使わない
+/// `base` の下の `parts` を順にたどり、どれも本物のフォルダ (リンクでない) なら、たどり着いた
+/// 場所を返す。途中にリンクや、フォルダでないものがあれば None
+fn real_dirs_below(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut dir = base.to_path_buf();
+    for part in parts {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir).ok()?.file_type().is_dir() {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
 fn read_book<T: serde::de::DeserializeOwned>(
     file: &Path,
     fingerprint_of: impl Fn(&T) -> &String,
@@ -1340,6 +1394,82 @@ mod tests {
         }
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load_settings(&shared), before);
+    }
+
+    /// ほかの端末のフォルダの中の `reader`・`books`・`library`、同期のフォルダの `devices` が
+    /// リンクにすり替えられていたら、その先は読まない (リンクでなければ読む)
+    #[cfg(unix)]
+    #[test]
+    fn folders_that_are_links_below_another_computers_folder_are_not_read() {
+        use std::os::unix::fs::symlink;
+        let (dir, _shared, sync) = folder();
+        let elsewhere = dir.path().join("elsewhere");
+        let reader_json = format!(
+            r#"{{"fingerprint":"{FP}","state":{{"progress":0.5,"finished":false,"lastReadAt":"{T1}"}}}}"#
+        );
+        let log_json = r#"{"version":1,"books":{"v1:6:da01564fe7117561":{"title":"猫","days":{"2026-03-01":{"seconds":60}}}}}"#;
+        let marks_json = format!(r#"{{"version":2,"finished":{{"{FP}":"{T1}"}}}}"#);
+        let read_all = |sync: &Sync| {
+            let states = sync.reader_states(&Limit::unlimited()).len();
+            let files = sync.reader_book_files().len();
+            let mut logs = 0;
+            sync.for_each_reading_log(|_, log| logs += log.books.len());
+            let mut records = 0;
+            sync.for_each_library_record(|record| records += record.finished.len());
+            (states, files, logs, records)
+        };
+
+        // リンクでなければ、どれも読める
+        let device = "000000000000000a";
+        put_reader_book(&sync, device, FP, &reader_json);
+        fs::write(
+            sync.device_dir(device)
+                .join(READER_DIR)
+                .join(crate::reading_log::FILE_NAME),
+            log_json,
+        )
+        .unwrap();
+        fs::create_dir_all(sync.library_dir(device)).unwrap();
+        fs::write(sync.library_dir(device).join(MARKS_FILE), &marks_json).unwrap();
+        assert_eq!(read_all(&sync), (1, 1, 1, 1));
+
+        // 同じ中身を、リンクの先に移して、元の場所をリンクにする。どの層でも、読まない
+        let swap = |place: PathBuf, name: &str| {
+            let target = elsewhere.join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::rename(&place, &target).unwrap();
+            symlink(&target, &place).unwrap();
+            (place, target)
+        };
+        let device_dir = sync.device_dir(device);
+        let mut swapped = vec![
+            swap(sync.library_dir(device), "library"),
+            swap(device_dir.join(READER_DIR).join(BOOKS_DIR), "books"),
+        ];
+        let (library_state, ..) = (read_all(&sync), ());
+        assert_eq!(library_state, (0, 0, 1, 0), "library と books を外した");
+        swapped.push(swap(device_dir.join(READER_DIR), "reader"));
+        assert_eq!(read_all(&sync), (0, 0, 0, 0));
+        assert_eq!(sync.reader_books_stamp(), {
+            let mut stamp = sync.root.to_string_lossy().into_owned();
+            stamp.push_str(&format!(",{device}:0"));
+            stamp
+        });
+
+        // 戻せば、また読める (リンクの先に置いたものを元に戻す)
+        for (place, target) in swapped.into_iter().rev() {
+            fs::remove_file(&place).unwrap();
+            fs::rename(&target, &place).unwrap();
+        }
+        assert_eq!(read_all(&sync), (1, 1, 1, 1));
+
+        // devices そのものがリンクなら、どの端末も見えない
+        let devices = sync.root.join(DEVICES_DIR);
+        let moved = elsewhere.join("devices");
+        fs::rename(&devices, &moved).unwrap();
+        symlink(&moved, &devices).unwrap();
+        assert!(sync.other_devices().is_empty());
+        assert_eq!(read_all(&sync), (0, 0, 0, 0));
     }
 
     #[test]
