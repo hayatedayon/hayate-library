@@ -854,10 +854,15 @@ mod tests {
         std::fs::rename(&beta, &moved).unwrap();
         env.rescan();
         assert_eq!(rows("SELECT COUNT(*) FROM book_files"), 1);
-        assert_eq!(
-            rows("SELECT COUNT(*) FROM book_files WHERE path LIKE '%/Moved/%'"),
-            1
-        );
+        // パスの区切りに依らないように、Path で組み立てたパスと等しいかで確かめる
+        let stored: Vec<String> = {
+            let conn = library.ingest_db.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT path FROM book_files").unwrap();
+            let paths = stmt.query_map([], |row| row.get(0)).unwrap();
+            paths.map(Result::unwrap).collect()
+        };
+        let expected = moved.join("book.epub").to_string_lossy().into_owned();
+        assert_eq!(stored, [expected]);
         assert_eq!(rows(orphans), 0);
     }
 }
