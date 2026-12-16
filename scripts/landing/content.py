@@ -1,11 +1,14 @@
 """Hayate Library の紹介ページの中身 (build.py が骨組みを作る)。文言は README.md・README.en.md から取る"""
 
-from build import ph, ph_html, band, series_section, story, figure, link_list, more, table, speed_section
+from build import ph, ph_html, band, story, figure, more, table, speed_section
+import series  # build が shared/ を import の道に足している
 
 REPOSITORY = "https://github.com/hayatedayon/hayate-library"
 READER = "https://hayatedayon.github.io/hayate-reader/"
 FONTS = "https://hayatedayon.github.io/dokusho-ud-fonts/"
 SLINT = "https://slint.dev"
+
+_MINE = next(i for i in series.DATA["items"] if i["key"] == "library")
 
 APP = {
     "name": "Hayate Library",
@@ -17,13 +20,9 @@ APP = {
     "layout": "showcase",
     "key": "library",
     "wordmark_accent": "#ff5b3a",
-    "accent": {"light": {"accent": "#bd3017", "btn_bg": "#bd3017", "btn_ink": "#ffffff"},  # アイコンの暗い面の朱赤 #d8391c を少し濃く。和紙の地・帯・カードの上で 4.65:1 以上、白い文字は 5.8:1
-               "dark": {"accent": "#ff7a5e", "btn_bg": "#ff7a5e", "btn_ink": "#1a0a06"}},  # アイコンの明るい面 #ff5b3a を少し明るく。墨の地・帯・カードの上で 6.1:1 以上
-    "series": [
-        {"key": "reader", "icon": "series-reader.svg", "name": "Hayate Reader", "url": {"ja": READER, "en": READER + "en/"}},
-        {"key": "library", "icon": "series-library.svg", "name": "Hayate Library", "url": {"ja": "https://hayatedayon.github.io/hayate-library/", "en": "https://hayatedayon.github.io/hayate-library/en/"}},
-        {"key": "fonts", "name": {"ja": "読書 UD", "en": "Dokusho UD"}, "url": {"ja": FONTS, "en": FONTS + "en/"}},
-    ],
+    # 差し色の文字用の色は、シリーズの一覧 (shared/series.json) の文字用の色。ボタンの文字は、ボタンの地の上で読める色
+    "accent": {"light": {"accent": _MINE["color"]["text"]["light"], "btn_bg": _MINE["color"]["text"]["light"], "btn_ink": "#ffffff"},
+               "dark": {"accent": _MINE["color"]["text"]["dark"], "btn_bg": _MINE["color"]["text"]["dark"], "btn_ink": "#1a0a06"}},
     "image_sources": {
         # 明暗で替わる 1 組 (明るいテーマと暗いテーマ。同じライブラリ・同じ操作で、scripts/agent/screenshots.js を
         # HAYATE_SHOT_THEME=light|dark で動かして撮る)
@@ -65,7 +64,6 @@ APP = {
     "text": {
         "ja": {
             "name": "Hayate Library",
-            "series_label": "Hayate シリーズ",
             "headline": "<span>電子書籍の|ライブラリを、</span><span>速く探せる|本棚に。</span>",
             "kind": "電子書籍を探すためのデスクトップアプリ",
             "points": ["calibre の|ライブラリを|そのまま開ける", "日本語の|部分一致検索に|対応", "2 万冊でも、|一覧が|すぐに出る", "ネットワーク通信を|しない"],
@@ -96,7 +94,6 @@ APP = {
         },
         "en": {
             "name": "Hayate Library",
-            "series_label": "The Hayate series",
             "headline": 'Turn your <span class="nw">e-book</span> library into a fast, searchable bookshelf.',
             "kind": "A desktop app for finding your e-books",
             "points": ["Opens calibre libraries as they are", "Substring search that works in Japanese", "The list appears at once, even with 20,000 books", "No network connections"],
@@ -263,12 +260,6 @@ def main_showcase(lang: str, imgs: dict) -> str:
                   '<p>現在のリリースはコード署名を行っていないため、初回起動時に OS の確認画面が表示されます。macOS は「システム設定」の「プライバシーとセキュリティ」で「このまま開く」を、Windows は確認の画面で「詳細情報」から「実行」を選びます。</p>')
         tested = '<p class="note">Linux と Windows（64bit・32bit）は実機で動作を確認しています。macOS 版は CI でビルドとテストを行っていて、実機での動作確認はこれからです。</p>'
         dl_h, series_h = "ダウンロードと|対応 OS", "Hayate シリーズ"
-        series_links = link_list([
-            (READER, "Hayate Reader", "縦書き対応の EPUB・コミック|リーダー。|本を読む"),
-            (APP["pages"], "Hayate Library", "このページ"),
-            (FONTS, "読書 UD", "本を読むための|フォント。|画面の標準フォントに|同梱しています"),
-            (REPOSITORY, "GitHub", "ソース、リリース、Issue"),
-        ])
     else:
         shelf = table(["What you place", "What goes on the shelf"], [
             ["A book folder with <code>metadata.opf</code> (as made by calibre and similar)", "<code>.epub</code>, else <code>.cbz</code>, else <code>.txt</code>. Data comes from the OPF; the cover from <code>cover.jpg</code> or similar, or from inside the book"],
@@ -299,12 +290,6 @@ def main_showcase(lang: str, imgs: dict) -> str:
                   '<p>The current releases are not code-signed, so your OS shows a confirmation screen on first launch. On macOS, choose "Open Anyway" in System Settings under Privacy and Security. On Windows, choose "More info" and then "Run anyway".</p>')
         tested = '<p class="note">Linux and Windows (64-bit and 32-bit) have been tested on real machines. The macOS build is built and tested in CI, but has not yet been tried on a real Mac.</p>'
         dl_h, series_h = "Download and requirements", "The Hayate series"
-        series_links = link_list([
-            (READER + "en/", "Hayate Reader", "An EPUB and comic reader for vertical Japanese. For reading"),
-            (APP["pages"] + "en/", "Hayate Library", "This page"),
-            (FONTS + "en/", "Dokusho UD", "Fonts for reading books, bundled as the interface font"),
-            (REPOSITORY, "GitHub", "Source, releases and issues"),
-        ])
 
     # Reader と使う: 本文と、しおり・メモ・マーカーの画面
     marks = figure(imgs["marks"], "", "", lazy=True)
@@ -317,5 +302,5 @@ def main_showcase(lang: str, imgs: dict) -> str:
     parts.append(band(dl_h, dl_body, "download", alt=True, sub="Download"))
     parts.append(band(reader_sec[0], f'<div class="split lib"><div class="prose">{reader_sec[1]}</div>{marks}</div>', sub="With Reader"))  # Reader と使う: ダウンロードの後ろ
     gh = f'<p class="note"><a href="{REPOSITORY}">{t["github"]}</a></p>'
-    parts.append(band(series_h, series_section(APP["series"], "library", lang, "" if ja else "../") + gh, alt=True, sub="The series"))
+    parts.append(band(series_h, series.cards("library", lang, ("" if ja else "../") + "assets/") + gh, alt=True, sub="The series"))
     return "".join(parts)

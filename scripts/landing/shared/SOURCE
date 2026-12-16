@@ -1,0 +1,11 @@
+repository: https://github.com/hayatedayon/hayate-shared
+commit: 255ea0817762f769de4e1b8db557aa18e39d501b
+path: landing
+files:
+adca0fce66261c7e29e8efa3816cf9034a83c14650405a46a59f50febfb65256  series.json
+1e9b154171934b54eb0eb85abb688fc85e087ea3fa3bce0abb38c4f959cd0127  series.py
+7e02ca3c7dae623c054520869a9b7bc46e5eb18bb5565488763631ec72ce8e3f  sync.py
+4a45740696b94c8d9c236ccb116e04564aec40af769ac52f45b11efa8f12df61  marks/fonts.svg
+91122d4fe53c7009c3c602308e1f5098d1a42aa9caacd57fbf5b232c7d9c88a0  marks/kumihan.svg
+2fb1e044cb326dc4010e78dba4c632c6ee4ea81e8ee734d1c8d02660f69bc353  marks/library.svg
+2391f9ef07b91a93759efee4a9f38b9b272ac9be15291c50602bc2d3ff50f101  marks/reader.svg

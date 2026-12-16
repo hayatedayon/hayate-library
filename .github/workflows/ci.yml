@@ -407,6 +407,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: npm run lint:workflows
 
+  # 紹介ページのシリーズの欄が、hayate-shared の landing/ の写し (scripts/landing/shared/) のとおりであること。
+  # 写しが手で変えられていないこと、一覧の検査、site/ の行き来・カード・CSS・印が一覧から組んだものと同じであること。
+  # 標準ライブラリの Python だけで動く。
+  landing:
+    name: Landing page series
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the copy and the page
+        run: python3 scripts/landing/check.py
+
+      - name: Check the series list
+        run: python3 scripts/landing/shared/series.py --check
+
   dependency-review:
     name: Dependency review
     if: ${{ !github.event.repository.private && github.event_name == 'pull_request' }}
@@ -431,6 +453,7 @@ jobs:
       - licenses
       - secrets
       - workflows
+      - landing
       - dependency-review
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1,0 +1,141 @@
+{
+ "schema": 3,
+ "label": {
+  "ja": "Hayate シリーズ",
+  "en": "The Hayate series"
+ },
+ "here": {
+  "ja": "このページ",
+  "en": "This page"
+ },
+ "items": [
+  {
+   "key": "reader",
+   "logo": "hayate-reader",
+   "name": {
+    "ja": [
+     "Hayate ",
+     "Reader"
+    ],
+    "en": [
+     "Hayate ",
+     "Reader"
+    ]
+   },
+   "url": "https://hayatedayon.github.io/hayate-reader/",
+   "mark": "marks/reader.svg",
+   "line": {
+    "ja": "日本語の縦書きを、きれいに、軽快に読める EPUB・コミック・青空文庫リーダー",
+    "en": "A clean, fast EPUB, comic and Aozora Bunko reader for vertical text"
+   },
+   "short": true,
+   "color": {
+    "deep": "#1f4fd6",
+    "bright": "#3b7bff",
+    "text": {
+     "light": "#1f4fd6",
+     "dark": "#5f93ff"
+    }
+   }
+  },
+  {
+   "key": "library",
+   "logo": "hayate-library",
+   "name": {
+    "ja": [
+     "Hayate ",
+     "Library"
+    ],
+    "en": [
+     "Hayate ",
+     "Library"
+    ]
+   },
+   "url": "https://hayatedayon.github.io/hayate-library/",
+   "mark": "marks/library.svg",
+   "line": {
+    "ja": "電子書籍のライブラリを、速く探せる本棚に",
+    "en": "A bookshelf for finding books in your e-book library fast"
+   },
+   "short": true,
+   "color": {
+    "deep": "#d8391c",
+    "bright": "#ff5b3a",
+    "text": {
+     "light": "#bd3017",
+     "dark": "#ff7a5e"
+    }
+   }
+  },
+  {
+   "key": "kumihan",
+   "logo": "hayate-kumihan",
+   "name": {
+    "ja": [
+     "Hayate ",
+     "Kumihan"
+    ],
+    "en": [
+     "Hayate ",
+     "Kumihan"
+    ]
+   },
+   "url": "https://hayatedayon.github.io/hayate-kumihan/",
+   "mark": "marks/kumihan.svg",
+   "line": {
+    "ja": "日本語の本を組んで、画面に描ける形にするライブラリ",
+    "en": "A library that typesets Japanese books into a form a screen can draw"
+   },
+   "short": true,
+   "color": {
+    "deep": "#5b3fe0",
+    "bright": "#7a5cff",
+    "text": {
+     "light": "#5b3fe0",
+     "dark": "#9d86ff"
+    }
+   }
+  },
+  {
+   "key": "fonts",
+   "logo": "dokusho-ud",
+   "name": {
+    "ja": [
+     "読書 ",
+     "UD"
+    ],
+    "en": [
+     "Dokusho ",
+     "UD"
+    ]
+   },
+   "url": "https://hayatedayon.github.io/dokusho-ud-fonts/",
+   "mark": "marks/fonts.svg",
+   "line": {
+    "ja": "縦書きでも横書きでも、本と同じ組み方で読める明朝体・ゴシック体のフォント",
+    "en": "Mincho and Gothic fonts that read like a book, vertical or horizontal"
+   },
+   "short": false,
+   "color": {
+    "deep": "#0b8a8f",
+    "bright": "#12a0a6",
+    "text": {
+     "light": "#097175",
+     "dark": "#12a0a6"
+    }
+   }
+  }
+ ],
+ "surfaces": {
+  "light": {
+   "card": "#fbf8f1",
+   "bg": "#f6f1e7",
+   "band": "#ece5d6"
+  },
+  "dark": {
+   "card": "#26231e",
+   "bg": "#181613",
+   "band": "#211f1a"
+  }
+ }
+}
