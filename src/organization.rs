@@ -180,7 +180,7 @@ pub(crate) fn record_keys(conn: &Connection, multi: bool, path: &str) -> Vec<Str
 
 /// 本の記録を、鍵の並びのとおりに重ねた、見えている記録。お気に入り・評価・コレクション
 /// 入れごとに、どのファイルの記録でも、いちばん新しい日時のものを採る (外した記録も記録なので、
-/// 新しければ古い記録に勝つ)。日時が同じなら、並びの早い鍵の記録が残る
+/// 新しければ古い記録に勝つ)。日時が同じなら、`Change::update` の全順序 (外した記録、値の大きい記録の順) で決まり、鍵の並びには依らない
 pub(crate) fn visible_changes(records: &Records, keys: &[String]) -> BookChanges {
     let mut merged = BookChanges::default();
     for key in keys {

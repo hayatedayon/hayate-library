@@ -58,14 +58,26 @@ pub struct Mark {
     pub fingerprint: String,
 }
 
+impl Status {
+    /// 日時が同じ印のどちらを採るかの順位。読了、読書中、未読の順に大きい (進んでいる方を採る)。
+    /// 印の順 ([`Mark::order_key`]) と、1 つの記録に当たる印の選び方 (`prefer_mark`) が同じ順位を使う
+    fn rank(self) -> u8 {
+        match self {
+            Status::Finished => 2,
+            Status::Reading => 1,
+            Status::Unread => 0,
+        }
+    }
+}
+
 impl Mark {
     /// 同じ本の印が複数のファイルにあるときの、新しさの順。日時、同じなら外した印、
-    /// それでも同じなら状態の名前。大きいほうが採られる (端末の優先には依らない)
-    pub fn order_key(&self) -> (String, bool, String) {
+    /// それでも同じなら進んでいる状態 ([`Status::rank`])。大きいほうが採られる (端末の優先には依らない)
+    pub fn order_key(&self) -> (String, bool, u8) {
         (
             self.set_at.clone(),
             self.status.is_none(),
-            format!("{:?}", self.status),
+            self.status.map_or(0, Status::rank),
         )
     }
 }
@@ -232,14 +244,9 @@ fn prefer_entry(a: &Entry, b: &Entry) -> std::cmp::Ordering {
 /// どちらを採るか。後から付けた方、日時が同じなら進んでいる方 (読了、読書中、未読の順)、
 /// それも同じならパスの小さい方。`Greater` が採る方
 fn prefer_mark(a: (&String, &Mark, Status), b: (&String, &Mark, Status)) -> std::cmp::Ordering {
-    let rank = |status: Status| match status {
-        Status::Finished => 2,
-        Status::Reading => 1,
-        Status::Unread => 0,
-    };
     a.1.set_at
         .cmp(&b.1.set_at)
-        .then(rank(a.2).cmp(&rank(b.2)))
+        .then(a.2.rank().cmp(&b.2.rank()))
         .then(b.0.cmp(a.0))
 }
 

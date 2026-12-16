@@ -106,9 +106,11 @@ pub(crate) fn ingest_reading_state_for(
     };
     // 本のどのファイルの控えも、その本の控えとして、代表のファイルに寄せて重ねる (控えのファイルは
     // 書き換えない)
-    match moved_books::viewed_by_representative(&shelf, &history, |finished| {
-        finished.last_read_at.clone()
-    }) {
+    match moved_books::viewed_by_representative(
+        &shelf,
+        &history,
+        reading_history::Finished::order_key,
+    ) {
         Some(viewed) => reading_history::apply(&mut snapshot, &viewed),
         None => reading_history::apply(&mut snapshot, &history),
     }
@@ -459,6 +461,78 @@ mod tests {
 
         prefer(&[Kind::Epub, Kind::Mobi]);
         assert!(env.reading("Alpha").is_none());
+    }
+
+    /// Reader が代表でないファイル (MOBI) の指紋で書いた読了は、指紋で本棚の本に結びつき、
+    /// その本の読了として見える。控えは代表の鍵に寄る
+    #[test]
+    fn a_finish_written_with_the_fingerprint_of_a_file_that_is_not_the_primary_reaches_the_book() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let mobi = epub.replace(".epub", ".mobi");
+        fs::write(&mobi, b"a mobi file of Alpha, which is not the primary").unwrap();
+        let mobi_fingerprint = fingerprint::of_file(Path::new(&mobi)).unwrap();
+        assert_ne!(
+            Some(mobi_fingerprint.clone()),
+            fingerprint::of_file(Path::new(&epub))
+        );
+        let library = env.state.library();
+        {
+            let conn = library.ingest_db.lock().unwrap();
+            let size = i64::try_from(fs::metadata(&mobi).unwrap().len()).unwrap();
+            conn.execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', ?3, 1)",
+                rusqlite::params![id, mobi, size],
+            )
+            .unwrap();
+        }
+        // Reader は、いまは無い場所のパスと、MOBI の指紋で読了を書いた
+        let file = reading_state::file_path(&env.local);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = "/moved/away/Alpha.mobi";
+        let json = serde_json::json!({ "version": 1, "books": { old: {
+            "path": old,
+            "fingerprint": mobi_fingerprint,
+            "progress": 1.0,
+            "finished": true,
+            "lastReadAt": "2026-09-01T00:00:00.000Z",
+        } } });
+        fs::write(&file, json.to_string()).unwrap();
+        crate::test_support::bump_mtime(&file);
+
+        ingest_reading_state(&env.state).unwrap();
+        let reading = env.reading("Alpha").expect("the finish reaches the book");
+        assert!(reading.finished);
+        assert!(env.reading("Beta").is_none());
+        // 読了の控えは、この本のどのファイルの鍵にあっても、代表の鍵に寄せて見える
+        let history = reading_history::load(&env.state.reading_history_file);
+        let conn = library.ingest_db.lock().unwrap();
+        let shelf = Shelf::new(&conn, library.path());
+        let viewed = moved_books::viewed_by_representative(
+            &shelf,
+            &history,
+            reading_history::Finished::order_key,
+        )
+        .unwrap();
+        assert_eq!(viewed[&epub].fingerprint, mobi_fingerprint);
+        drop(conn);
+        // 代表を MOBI に替えても、同じ本の読了のまま
+        crate::book_files::reselect_primaries(
+            &library.ingest_db.lock().unwrap(),
+            &crate::book_files::Priority::with_kinds(&[
+                crate::book_files::Kind::Mobi,
+                crate::book_files::Kind::Epub,
+            ]),
+        )
+        .unwrap();
+        ingest_reading_state(&env.state).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
     }
 
     #[test]

@@ -45,6 +45,14 @@ pub struct Finished {
     pub fingerprint: String,
 }
 
+impl Finished {
+    /// 同じ本の控えが複数のファイルにあるときの、新しさの順。日時、同じなら指紋の大きい控え。
+    /// 大きいほうが採られる (端末の優先には依らない。印の順 `Mark::order_key` と同じ考え)
+    pub fn order_key(&self) -> (String, String) {
+        (self.last_read_at.clone(), self.fingerprint.clone())
+    }
+}
+
 impl Fingerprinted for Finished {
     fn fingerprint(&self) -> &str {
         &self.fingerprint

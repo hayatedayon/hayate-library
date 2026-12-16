@@ -549,8 +549,8 @@ pub fn marks_by_representative(
 /// 記録の鍵を、その本の代表のファイルのパスに寄せた、表示用の写し。記録のファイルは書き換えない。
 /// 本のどのファイルの記録も、その本の記録として読み、各端末は自分の代表に寄せて見せる。
 /// 同じ本の記録が複数のファイルにあれば、`order` の値がいちばん大きい (新しい) 記録を採る。
-/// 値が同じなら、パスの昇順の先頭の記録を採る (代表のファイルにも記録の並びにも依らない)。外した記録 (取り消し) も記録なので、新しければ古い記録に勝つ。本棚に無い
-/// ファイルの鍵はそのまま。寄せるものが無ければ None (写しを作らない)
+/// 値が同じなら、パスの昇順の先頭の記録を採る (代表のファイルにも記録の並びにも依らない)。
+/// 外した記録 (取り消し) も記録なので、新しければ古い記録に勝つ。本棚に無いファイルの鍵はそのまま。寄せるものが無ければ None (写しを作らない)
 pub fn viewed_by_representative<V: Clone, K: Ord>(
     shelf: &Shelf,
     records: &BTreeMap<String, V>,
@@ -736,44 +736,42 @@ mod tests {
             last_read_at: at.into(),
             fingerprint: fingerprint.into(),
         };
-        let cases: Vec<(Option<Status>, Option<Status>)> = vec![
-            (Some(Status::Reading), Some(Status::Finished)),
-            (Some(Status::Finished), None),
-            (None, Some(Status::Unread)),
+        // (epub の印, mobi の印, 採られる印): 日時が同じなら、外した印、進んでいる状態の順
+        let cases: Vec<(Option<Status>, Option<Status>, Option<Status>)> = vec![
+            (
+                Some(Status::Reading),
+                Some(Status::Finished),
+                Some(Status::Finished),
+            ),
+            (
+                Some(Status::Unread),
+                Some(Status::Reading),
+                Some(Status::Reading),
+            ),
+            (Some(Status::Finished), None, None),
+            (None, Some(Status::Unread), None),
         ];
         for primary in [&epub, &mobi] {
             conn.execute("UPDATE books SET epub_path = ?1", [primary])
                 .unwrap();
             let shelf = Shelf::new(&conn, &root);
-            for (on_epub, on_mobi) in &cases {
+            for (on_epub, on_mobi, expected) in &cases {
                 let marks: BTreeMap<String, Mark> = [
                     (epub.clone(), mark(*on_epub)),
                     (mobi.clone(), mark(*on_mobi)),
                 ]
                 .into();
                 let seen = marks_by_representative(&shelf, &marks);
-                let expected = match (on_epub, on_mobi) {
-                    (Some(Status::Reading), Some(Status::Finished)) => Some(Status::Reading),
-                    (None, _) | (_, None) => None,
-                    _ => unreachable!(),
-                };
-                let expected = if *on_mobi == Some(Status::Unread) {
-                    None
-                } else {
-                    expected
-                };
                 assert_eq!(
-                    seen[primary].status, expected,
+                    seen[primary].status, *expected,
                     "{primary} {on_epub:?} {on_mobi:?}"
                 );
             }
-            // 読了の控え: 日時が同じなら、パスの昇順で先のファイルの控え
+            // 読了の控え: 日時が同じなら、指紋の大きい控え (パスにも代表にも依らない)
             let records: BTreeMap<String, Finished> =
-                [(epub.clone(), history("e")), (mobi.clone(), history("m"))].into();
-            let seen =
-                viewed_by_representative(&shelf, &records, |f| f.last_read_at.clone()).unwrap();
-            let first = if epub < mobi { "e" } else { "m" };
-            assert_eq!(seen[primary].fingerprint, first);
+                [(epub.clone(), history("m")), (mobi.clone(), history("e"))].into();
+            let seen = viewed_by_representative(&shelf, &records, Finished::order_key).unwrap();
+            assert_eq!(seen[primary].fingerprint, "m");
         }
     }
 

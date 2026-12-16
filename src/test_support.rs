@@ -128,7 +128,7 @@ impl Env {
 /// 更新時刻を少し進める (ファイルシステムの時刻の細かさに左右されないように)。
 /// 取り込みは更新時刻 (ms) の変化だけを見る。書く間隔が 1ms より短いと `now + 2s` が同じ値になり、
 /// 変わっていないと見なされるので、前に付けた時刻より必ず後にする
-fn bump_mtime(file: &Path) {
+pub(crate) fn bump_mtime(file: &Path) {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     static LAST_MS: Mutex<u64> = Mutex::new(0);
