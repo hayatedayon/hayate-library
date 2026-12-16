@@ -71,6 +71,9 @@ fn get_book_view_with(
         book.organization =
             crate::organization::for_book_path(&conn, epub.as_deref()).map_err(internal)?;
         book.next_volume = library::next_volume(&conn, id).map_err(internal)?;
+        book.other_files =
+            crate::book_files::other_files(&conn, id, &state.settings.format_priority())
+                .map_err(internal)?;
         let stored = epub
             .as_deref()
             .and_then(|path| moved_books::stored_fingerprint(&conn, path));
@@ -139,6 +142,8 @@ pub(crate) fn get_book(state: &AppState, id: i64) -> CommandResult<library::Book
     book.organization =
         crate::organization::for_book_path(&conn, epub.as_deref()).map_err(internal)?;
     book.next_volume = library::next_volume(&conn, id).map_err(internal)?;
+    book.other_files = crate::book_files::other_files(&conn, id, &state.settings.format_priority())
+        .map_err(internal)?;
     Ok(book)
 }
 

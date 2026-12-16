@@ -178,6 +178,64 @@ pub(crate) fn record_keys(conn: &Connection, multi: bool, path: &str) -> Vec<Str
     keys
 }
 
+/// 複数のファイルを持つ本の記録の鍵を、先にまとめて引いておく ([`record_keys`] と同じ並び)。
+/// 全冊の記録を作り直すときに、本ごとに問い合わせない (2 万冊で 4 万回になる) ための写し。
+/// 複数のファイルを持つ本が無ければ空で、`keys` はパスだけを返す
+pub(crate) struct RecordKeys {
+    /// ファイルのパス → その本の代表のパス (複数のファイルを持つ本のファイルだけ)。同じパスが
+    /// 2 冊の本にあれば、番号の小さい本を採る ([`moved_books::representative_of`] と同じ)
+    representative: std::collections::HashMap<String, String>,
+    /// 代表のパス → 鍵の並び (代表が先、残りはパスの昇順)
+    keys: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl RecordKeys {
+    pub(crate) fn load(conn: &Connection, multi: bool) -> Self {
+        let mut index = Self {
+            representative: std::collections::HashMap::new(),
+            keys: std::collections::HashMap::new(),
+        };
+        if !multi {
+            return index;
+        }
+        let rows: rusqlite::Result<Vec<(String, String)>> = conn
+            .prepare(
+                "SELECT book_files.path, books.epub_path
+                 FROM book_files JOIN books ON books.id = book_files.book_id
+                 WHERE book_files.book_id IN
+                   (SELECT book_id FROM book_files GROUP BY book_id HAVING COUNT(*) > 1)
+                 ORDER BY book_files.book_id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            });
+        for (path, representative) in rows.unwrap_or_default() {
+            index
+                .representative
+                .entry(path.clone())
+                .or_insert_with(|| representative.clone());
+            index.keys.entry(representative).or_default().push(path);
+        }
+        for (representative, keys) in &mut index.keys {
+            keys.sort();
+            keys.dedup();
+            keys.retain(|key| key != representative);
+            keys.insert(0, representative.clone());
+        }
+        index
+    }
+
+    /// `path` の本の記録の鍵の並び。[`record_keys`] と同じ
+    pub(crate) fn keys(&self, path: &str) -> Vec<String> {
+        let representative = self.representative.get(path).map_or(path, String::as_str);
+        match self.keys.get(representative) {
+            Some(keys) => keys.clone(),
+            None => vec![representative.to_string()],
+        }
+    }
+}
+
 /// 本の記録を、鍵の並びのとおりに重ねた、見えている記録。お気に入り・評価・コレクション
 /// 入れごとに、どのファイルの記録でも、いちばん新しい日時のものを採る (外した記録も記録なので、
 /// 新しければ古い記録に勝つ)。日時が同じなら、`Change::update` の全順序 (外した記録、値の大きい記録の順) で決まり、鍵の並びには依らない
@@ -258,8 +316,13 @@ fn update_cache(
             tx.prepare("INSERT INTO collection_books (collection_id, epub_path) VALUES (?1, ?2)")?;
         // 本ごとに 1 行。変えた本だけを引き直すときも、同じ本のほかのファイルの記録を重ねる
         let mut done: BTreeSet<String> = BTreeSet::new();
+        // 全冊の作り直しでは、鍵を先にまとめて引く (本ごとに問い合わせない)
+        let index = changed.is_none().then(|| RecordKeys::load(&tx, multi));
         for path in books {
-            let keys = record_keys(&tx, multi, path);
+            let keys = match &index {
+                Some(index) => index.keys(path),
+                None => record_keys(&tx, multi, path),
+            };
             let representative = keys[0].clone();
             if !done.insert(representative.clone()) {
                 continue;
@@ -863,6 +926,61 @@ mod tests {
             after.books[&mobi].changes.favorite.as_ref().unwrap().value,
             None
         );
+    }
+
+    /// 先にまとめて引いた鍵は、本ごとに問い合わせた鍵と、どのパスでも同じ並びになる
+    /// (複数のファイルを持つ本の代表・代表でないファイル、1 つのファイルの本、本棚に無いパス)
+    #[test]
+    fn the_keys_loaded_at_once_equal_the_keys_asked_one_book_at_a_time() {
+        let env = Env::new();
+        let root = env.library("Books");
+        for title in ["Alpha", "Beta", "Gamma"] {
+            add_book(&root, title, None);
+        }
+        env.add_and_scan(&root);
+        let lib = env.state.library();
+        let alpha = env.epub("Alpha");
+        let gamma = env.epub("Gamma");
+        let alpha_mobi = add_mobi(&lib, env.id("Alpha"), &alpha);
+        let alpha_pdf = alpha.replace(".epub", ".pdf");
+        lib.ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'pdf', 5, 1)",
+                params![env.id("Alpha"), alpha_pdf],
+            )
+            .unwrap();
+        // Gamma の代表を、後から足したファイルにする。代表でない側のパスからも、同じ並びになる
+        let gamma_mobi = add_mobi(&lib, env.id("Gamma"), &gamma);
+        prefer(&env, &lib, &MOBI_FIRST);
+        // 一覧を引く接続を借りる前に、本のパスを引いておく (同じ接続を二重に借りない)
+        let beta = env.epub("Beta");
+        let conn = lib.reader().unwrap();
+        let multi = book_files::any_book_has_other_files(&conn);
+        assert!(multi);
+        let index = RecordKeys::load(&conn, multi);
+        for path in [
+            &alpha,
+            &alpha_mobi,
+            &alpha_pdf,
+            &gamma,
+            &gamma_mobi,
+            &beta,
+            &"/nowhere/else.epub".to_string(),
+        ] {
+            assert_eq!(index.keys(path), record_keys(&conn, multi, path), "{path}");
+        }
+        // 代表が先で、残りはパスの昇順
+        let keys = index.keys(&alpha_pdf);
+        assert_eq!(keys[0], alpha_mobi);
+        let mut rest = [alpha_pdf.clone(), alpha.clone()];
+        rest.sort();
+        assert_eq!(keys[1..], rest[..]);
+        // 複数のファイルを持つ本が無ければ、パスだけ
+        let none = RecordKeys::load(&conn, false);
+        assert_eq!(none.keys(&alpha), std::slice::from_ref(&alpha));
     }
 
     /// 同じ日時の記録が 2 つのファイルにあっても、どちらを代表にしている端末も同じに見える

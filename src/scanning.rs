@@ -24,12 +24,19 @@ pub(crate) fn scan_library(state: &Arc<AppState>) -> CommandResult<ScanProgress>
 
     let library = state.library();
     let shared = Arc::clone(&state.status);
-    let result = scanner::scan_library(&library.db_path, library.path(), &|progress| {
-        if let Ok(mut status) = shared.lock() {
-            status.progress = Some(progress.clone());
-        }
-    })
-    .map_err(|err| err.user_error());
+    let priority = state.settings.format_priority();
+    let mut result =
+        scanner::scan_library(&library.db_path, library.path(), &priority, &|progress| {
+            if let Ok(mut status) = shared.lock() {
+                status.progress = Some(progress.clone());
+            }
+        })
+        .map_err(|err| err.user_error());
+    // 走査の間に優先が変わっていたら、走査が足した本の代表も今の優先に合わせる (変わっていなければ
+    // 何もしない)
+    if let Ok(progress) = &mut result {
+        progress.updated += crate::app_settings::apply_priority_to(state, &library).unwrap_or(0);
+    }
 
     if let Ok(mut status) = state.status.lock() {
         status.scanning = false;

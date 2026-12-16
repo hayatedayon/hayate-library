@@ -8,16 +8,20 @@
 
 mod path;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::book_files::Priority;
 use crate::private_file;
 pub use path::validate_library_path;
 
-/// settings.json の版。形を変えたら (欄を足すだけでも) 上げる。これより新しい版のファイルは、
-/// このビルドは読まず (既定値で動く)、書き直さない (crate::private_file)
+/// settings.json の版。形を変えたら上げる。これより新しい版のファイルは、このビルドは読まず
+/// (既定値で動く)、書き直さない (crate::private_file)。**欄を足すだけでは上げない**: 古いビルドは
+/// 知らない欄を無視して読めるので、上げると、古いビルドに戻したときにライブラリが見えなくなる
+/// (欄を足したビルドから戻して古いビルドが書き直すと、足した欄は消える。そのときは既定の順に戻る)
 const FORMAT_VERSION: u32 = 1;
 /// 設定ファイルとして読む最大サイズ。これより大きいものは壊れているとみなす
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
@@ -42,6 +46,13 @@ struct StoredSettings {
     current_library_id: Option<String>,
     /// 縮小した表紙をディスクに残すか。無ければ既定 (残す)
     cache_thumbnails: Option<bool>,
+    /// 同じ本の複数のファイルから代表を選ぶ、項目の順 (`book_files::Kind::key`)。知らない値は
+    /// 無視し、無い値は既定の順で後ろに足す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_order: Option<Vec<String>>,
+    /// 項目の中の拡張子の順 (項目の名前 → 拡張子)。書いていない項目は既定の順
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension_order: Option<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -121,6 +132,8 @@ pub struct Settings {
     home: PathBuf,
     libraries: Mutex<Libraries>,
     cache_thumbnails: Mutex<bool>,
+    /// 同じ本の複数のファイルから代表を選ぶ優先
+    format_priority: Mutex<Priority>,
     /// 起動したときにファイルを読めた (または無かった)。読めなかったときは既定値で動くが、
     /// ファイルには書かない (既定値で上書きすると、登録したライブラリがすべて消える)
     writable: bool,
@@ -163,6 +176,10 @@ impl Settings {
             cache_thumbnails: Mutex::new(
                 stored.cache_thumbnails.unwrap_or(DEFAULT_CACHE_THUMBNAILS),
             ),
+            format_priority: Mutex::new(Priority::from_stored(
+                &stored.format_order.unwrap_or_default(),
+                &stored.extension_order.unwrap_or_default(),
+            )),
             writable,
         }
     }
@@ -260,7 +277,7 @@ impl Settings {
         let Some(result) = change(&mut next) else {
             return Ok(None);
         };
-        self.write(&next, self.cache_thumbnails())?;
+        self.write(&next, self.cache_thumbnails(), &self.format_priority())?;
         *guard = next;
         Ok(Some(result))
     }
@@ -294,15 +311,41 @@ impl Settings {
             .libraries
             .lock()
             .map_err(|_| std::io::Error::other("settings lock"))?;
-        self.write(&libraries, enabled)?;
+        self.write(&libraries, enabled, &self.format_priority())?;
         if let Ok(mut guard) = self.cache_thumbnails.lock() {
             *guard = enabled;
         }
         Ok(())
     }
 
+    /// 同じ本の複数のファイルから代表を選ぶ優先
+    pub fn format_priority(&self) -> Priority {
+        self.format_priority
+            .lock()
+            .map(|priority| priority.clone())
+            .unwrap_or_default()
+    }
+
+    /// 優先を保存する。書けたときだけ、今の設定にする
+    pub fn save_format_priority(&self, priority: &Priority) -> std::io::Result<()> {
+        let libraries = self
+            .libraries
+            .lock()
+            .map_err(|_| std::io::Error::other("settings lock"))?;
+        self.write(&libraries, self.cache_thumbnails(), priority)?;
+        if let Ok(mut guard) = self.format_priority.lock() {
+            *guard = priority.clone();
+        }
+        Ok(())
+    }
+
     /// 設定をまとめて書き出す。片方だけ変えても、もう片方が消えないように
-    fn write(&self, libraries: &Libraries, cache_thumbnails: bool) -> std::io::Result<()> {
+    fn write(
+        &self,
+        libraries: &Libraries,
+        cache_thumbnails: bool,
+        priority: &Priority,
+    ) -> std::io::Result<()> {
         if !self.writable {
             return Err(std::io::Error::other(
                 "settings.json could not be read at startup, so it is not written over",
@@ -325,6 +368,9 @@ impl Settings {
             ),
             current_library_id: libraries.current().map(|library| library.id.clone()),
             cache_thumbnails: Some(cache_thumbnails),
+            // 既定の順のときは書かない (一度も変えていない設定ファイルは、前の版と同じ形のまま)
+            format_order: (*priority != Priority::default()).then(|| priority.to_stored().0),
+            extension_order: Some(priority.to_stored().1).filter(|order| !order.is_empty()),
         };
         private_file::write_json(&self.file, &stored)
     }
@@ -626,5 +672,162 @@ mod newer_version_tests {
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(written["version"], FORMAT_VERSION);
+    }
+}
+
+/// 同じ本の複数の形式の優先の保存
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+
+    #[test]
+    fn the_format_priority_is_saved_and_read_back() {
+        use crate::book_files::Kind;
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("settings.json");
+        let settings = Settings::load(file.clone(), data.path().to_path_buf());
+        assert_eq!(settings.format_priority(), Priority::default());
+        let mut priority = Priority::default();
+        priority.move_kind(4, -4);
+        priority.move_extension(Kind::Kfx, 2, -2);
+        settings.save_format_priority(&priority).unwrap();
+        assert_eq!(settings.format_priority(), priority);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(written["version"], FORMAT_VERSION);
+        assert_eq!(written["formatOrder"][0], "mobi");
+        assert_eq!(
+            written["extensionOrder"]["kfx"],
+            serde_json::json!(["azw8", "kfx-zip", "kfx"])
+        );
+        let reloaded = Settings::load(file, data.path().to_path_buf());
+        assert_eq!(reloaded.format_priority(), priority);
+    }
+
+    /// 優先を変えても、ほかの設定 (ライブラリ・表紙) は残り、ほかの設定を変えても優先は残る
+    #[test]
+    fn saving_the_priority_and_the_other_settings_keeps_each_other() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let books = home.path().join("books");
+        std::fs::create_dir(&books).unwrap();
+        let file = data.path().join("settings.json");
+        let settings = Settings::load(file.clone(), home.path().to_path_buf());
+        let id = settings
+            .add_library(&std::fs::canonicalize(&books).unwrap())
+            .unwrap();
+        let mut priority = Priority::default();
+        priority.move_kind(0, 1);
+        settings.save_format_priority(&priority).unwrap();
+        settings.save_cache_thumbnails(false).unwrap();
+        settings.rename_library(&id, "名前").unwrap();
+        let reloaded = Settings::load(file, home.path().to_path_buf());
+        assert_eq!(reloaded.format_priority(), priority);
+        assert!(!reloaded.cache_thumbnails());
+        assert_eq!(reloaded.libraries().len(), 1);
+        assert_eq!(reloaded.libraries()[0].name, "名前");
+    }
+
+    /// 優先を一度も変えていない設定ファイルは、前の版と同じ欄だけを書く。変えて既定に戻したときも同じ
+    #[test]
+    fn the_default_priority_is_not_written() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("settings.json");
+        let settings = Settings::load(file.clone(), data.path().to_path_buf());
+        settings.save_cache_thumbnails(true).unwrap();
+        let keys = |file: &Path| -> Vec<String> {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert!(!keys(&file).iter().any(|key| key.ends_with("Order")));
+        let mut priority = Priority::default();
+        priority.move_kind(0, 1);
+        settings.save_format_priority(&priority).unwrap();
+        assert!(keys(&file).contains(&"formatOrder".to_string()));
+        settings.save_format_priority(&Priority::default()).unwrap();
+        assert!(!keys(&file).iter().any(|key| key.ends_with("Order")));
+    }
+
+    /// 知らない値・壊れた値は無視して、既定の順で動く
+    #[test]
+    fn unknown_or_broken_priority_values_are_ignored() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("settings.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "formatOrder": ["pdf", "hologram", 7, "pdf"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // 型が違う値 (配列の中の数) があると、設定ファイルは読めなかったことになり、既定で動く
+        let settings = Settings::load(file.clone(), data.path().to_path_buf());
+        assert_eq!(settings.format_priority(), Priority::default());
+
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "formatOrder": ["pdf", "hologram", "pdf"],
+                "extensionOrder": {"mobi": ["prc"], "nonsense": ["x"]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = Settings::load(file, data.path().to_path_buf());
+        let priority = settings.format_priority();
+        assert_eq!(priority.kinds[0], crate::book_files::Kind::Pdf);
+        assert_eq!(priority.kinds.len(), 8);
+        assert_eq!(
+            priority.extensions_of(crate::book_files::Kind::Mobi),
+            ["prc", "mobi", "azw"]
+        );
+    }
+
+    /// 前の版 (0.2.2) は、設定の版を上げていないので、優先の欄がある設定ファイルを読める。
+    /// 前の版と同じ形の読み取り (知らない欄を無視する) で、ライブラリが見えることを確かめる
+    #[test]
+    fn a_build_that_does_not_know_the_priority_still_reads_the_file() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Version1 {
+            #[serde(default)]
+            version: u32,
+            libraries: Option<Vec<StoredLibrary>>,
+            current_library_id: Option<String>,
+            cache_thumbnails: Option<bool>,
+        }
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let books = home.path().join("books");
+        std::fs::create_dir(&books).unwrap();
+        let file = data.path().join("settings.json");
+        let settings = Settings::load(file.clone(), home.path().to_path_buf());
+        settings
+            .add_library(&std::fs::canonicalize(&books).unwrap())
+            .unwrap();
+        let mut priority = Priority::default();
+        priority.move_kind(0, 1);
+        priority.move_extension(crate::book_files::Kind::Mobi, 0, 1);
+        settings.save_format_priority(&priority).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("formatOrder") && text.contains("extensionOrder"));
+        let old: Version1 = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.version, 1);
+        assert_eq!(old.libraries.unwrap().len(), 1);
+        assert!(old.current_library_id.is_some());
+        assert_eq!(old.cache_thumbnails, Some(true));
+        // 前の版の読み取りと同じ関数 (版の確かめ) も通る
+        assert!(
+            private_file::read_versioned_for_update::<serde_json::Value>(
+                &file,
+                MAX_SETTINGS_BYTES,
+                1
+            )
+            .is_ok()
+        );
     }
 }

@@ -8,9 +8,9 @@
 import { AboutSlint, ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ManageCollections } from "organization.slint";
-import { Duplicates, LibraryEntry, Organization, Prefs, StatusKind } from "state.slint";
+import { Duplicates, FormatItem, LibraryEntry, Organization, Prefs, StatusKind } from "state.slint";
 import { Messages } from "messages.slint";
-import { AppButton, AppCheckbox, AppLineEdit, AppSelect, AppTabs, DialogBar, Help, Label, Scrim, StatusText } from "widgets.slint";
+import { AppButton, AppCheckbox, AppLineEdit, AppSelect, AppTabs, DialogBar, Help, Icons, Label, Scrim, StatusText } from "widgets.slint";
 
 component Section inherits VerticalLayout {
     spacing: 8px;
@@ -59,6 +59,120 @@ component AboutSection inherits Section {
         interval: 4s;
         running: false;
         triggered => { self.running = false; }
+    }
+}
+
+/// 優先の一覧の 1 項目。上下のボタンで動かす。拡張子が複数ある項目は、開くと中の拡張子の順を動かせる
+component FormatRow inherits VerticalLayout {
+    in property <int> index;
+    in property <int> count;
+    in property <FormatItem> item;
+    in property <bool> expanded;
+    callback toggle-expanded();
+    spacing: 4px;
+
+    property <string> name: Messages.format-item-name(item.key);
+
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.bg;
+        // 順位と名前の読み上げ。「2 番目: KFX」
+        accessible-role: groupbox;
+        accessible-label: @tr("Priority {0}: {1}", root.index + 1, root.name);
+
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 8px;
+            Text {
+                text: root.index + 1;
+                color: Theme.text-muted;
+                font-size: Theme.font-body;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                min-width: 20px;
+            }
+
+            Text {
+                text: root.name;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            if item.extensions.length > 0: AppButton {
+                text: @tr("File types");
+                label: @tr("File types of {0}", root.name);
+                small: true;
+                toggle: true;
+                active: root.expanded;
+                clicked => { root.toggle-expanded(); }
+            }
+
+            AppButton {
+                icon: Icons.up;
+                icon-only: true;
+                small: true;
+                text: @tr("Move up");
+                label: @tr("Move {0} up", root.name);
+                enabled: root.index > 0;
+                clicked => { Prefs.format-moved(root.index, -1); }
+            }
+
+            AppButton {
+                icon: Icons.down;
+                icon-only: true;
+                small: true;
+                text: @tr("Move down");
+                label: @tr("Move {0} down", root.name);
+                enabled: root.index < root.count - 1;
+                clicked => { Prefs.format-moved(root.index, 1); }
+            }
+        }
+    }
+
+    if root.expanded: VerticalLayout {
+        padding-left: 28px;
+        spacing: 4px;
+        for extension[position] in item.extensions: Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.bg-card;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 8px;
+                Text {
+                    text: "." + extension;
+                    color: Theme.text;
+                    font-size: Theme.font-body;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                AppButton {
+                    icon: Icons.up;
+                    icon-only: true;
+                    small: true;
+                    text: @tr("Move up");
+                    label: @tr("Move .{0} up", extension);
+                    enabled: position > 0;
+                    clicked => { Prefs.extension-moved(root.index, position, -1); }
+                }
+
+                AppButton {
+                    icon: Icons.down;
+                    icon-only: true;
+                    small: true;
+                    text: @tr("Move down");
+                    label: @tr("Move .{0} down", extension);
+                    enabled: position < item.extensions.length - 1;
+                    clicked => { Prefs.extension-moved(root.index, position, 1); }
+                }
+            }
+        }
     }
 }
 
@@ -160,6 +274,10 @@ export component SettingsDialog inherits Rectangle {
             tabs.take-focus();
         }
     }
+
+    /// 拡張子の順を開いている項目 (`FormatItem.key`)。無ければ空。項目を動かして一覧が作り直されても、
+    /// 開いたままにするため、ここに持つ
+    property <string> open-format;
 
     /// 狭いウィンドウ。詳細と同じく、ウィンドウいっぱいに出す
     property <bool> narrow: root.width <= 600px;
@@ -373,6 +491,31 @@ export component SettingsDialog inherits Rectangle {
                         if Prefs.cache-status.kind != StatusKind.none: StatusText {
                             text: Messages.status(Prefs.cache-status);
                             is-error: Prefs.cache-status.kind == StatusKind.error;
+                        }
+                    }
+
+                    if !Prefs.first-run: Section {
+                        Label {
+                            text: @tr("Formats to show first");
+                        }
+
+                        Help {
+                            text: @tr("When one book is in several formats in the same folder, the book is listed once, in the format that comes first here. The others appear in the book's details. Favorites, ratings, finished books and collections stay with the book, but the reading position, bookmarks and highlights belong to each file, so after you change the order a book may open at a different place. The change is applied when you close the settings.");
+                        }
+
+                        for item[index] in Prefs.format-items: FormatRow {
+                            index: index;
+                            count: Prefs.format-items.length;
+                            item: item;
+                            expanded: root.open-format == item.key;
+                            toggle-expanded => {
+                                root.open-format = root.open-format == item.key ? "" : item.key;
+                            }
+                        }
+
+                        if Prefs.format-status.kind != StatusKind.none: StatusText {
+                            text: Messages.status(Prefs.format-status);
+                            is-error: Prefs.format-status.kind == StatusKind.error;
                         }
                     }
                 }

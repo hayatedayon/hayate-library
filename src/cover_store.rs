@@ -639,7 +639,13 @@ mod tests {
                 true,
             )
             .unwrap();
-            crate::scanner::scan_library(&library.db_path, &self.root, &|_| {}).unwrap();
+            crate::scanner::scan_library(
+                &library.db_path,
+                &self.root,
+                &crate::book_files::Priority::default(),
+                &|_| {},
+            )
+            .unwrap();
             Arc::new(library)
         }
     }
@@ -687,7 +693,13 @@ mod tests {
     /// 走査し直して、画面が走査の後にすること (lib.rs の scan_library) と同じように、
     /// ためてあるメモリの表紙を捨てる
     fn rescan(env: &Env, library: &OpenLibrary) -> crate::scanner::ScanProgress {
-        let progress = crate::scanner::scan_library(&library.db_path, &env.root, &|_| {}).unwrap();
+        let progress = crate::scanner::scan_library(
+            &library.db_path,
+            &env.root,
+            &crate::book_files::Priority::default(),
+            &|_| {},
+        )
+        .unwrap();
         invalidate();
         library.covers.clear();
         progress

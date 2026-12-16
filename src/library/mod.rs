@@ -65,6 +65,8 @@ pub struct BookDetail {
     /// シリーズの次の巻。シリーズに属さない本や、最後の巻では None
     pub next_volume: Option<Volume>,
     pub(crate) organization: crate::organization::BookOrganization,
+    /// 同じ本の、代表でないファイル (詳細の「ほかの形式」)。優先の順。`crate::get_book` が埋める
+    pub other_files: Vec<crate::book_files::OtherFile>,
 }
 
 /// シリーズの中の 1 冊を指すもの。詳細の「次の巻」やシリーズの「続きを読む」に使う
@@ -403,6 +405,7 @@ pub fn get_book(conn: &Connection, id: i64) -> rusqlite::Result<Option<BookDetai
                 reading_mark: None,
                 next_volume: None,
                 organization: Default::default(),
+                other_files: Vec::new(),
             })
         },
     )

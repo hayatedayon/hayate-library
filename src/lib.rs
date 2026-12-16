@@ -303,8 +303,9 @@ fn internal<E: std::fmt::Display>(err: E) -> UserError {
 
 pub(crate) use annotation_index::{ingest_annotations, search_marks};
 pub(crate) use app_settings::{
-    add_library, get_licenses, get_settings, list_libraries, remove_library, rename_library,
-    set_cache_thumbnails, set_sync_folder, switch_library, sync_folder, SettingsView,
+    add_library, apply_format_priority, get_format_priority, get_licenses, get_settings,
+    list_libraries, remove_library, rename_library, set_cache_thumbnails, set_format_priority,
+    set_sync_folder, switch_library, sync_folder, SettingsView,
 };
 pub(crate) use ingest::{ingest_reading_state, set_reading_mark};
 pub(crate) use opening::{open_book, reader_app_available, reveal_book};

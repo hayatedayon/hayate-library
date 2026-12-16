@@ -247,6 +247,7 @@ const UPSERT_SQL: &str = "
 pub fn scan_library(
     db_path: &Path,
     library_path: &Path,
+    priority: &crate::book_files::Priority,
     on_progress: &dyn Fn(&ScanProgress),
 ) -> Result<ScanProgress, ScanError> {
     // シンボリックリンクを解決した実体を基準にする。配信時の「ライブラリの内側か」の判定とそろえるため
@@ -255,12 +256,16 @@ pub fn scan_library(
         .filter(|path| path.is_dir())
         .ok_or(ScanError::LibraryUnavailable)?;
     let conn = db::open(db_path)?;
-    scan_with_connection(&conn, &root, on_progress)
+    scan_with_connection(&conn, &root, priority, on_progress)
 }
 
+/// `priority` は、同じ本の複数のファイルから代表を選ぶ優先。走査の初めに、前の優先で選んだ代表を
+/// DB の中だけで選び直す (フォルダは読まない)。ほかのライブラリを開いている間に優先を変えたとき、
+/// そのライブラリの本は、次に走査するときに今の優先に追いつく。選び直した本は、更新に数える
 pub fn scan_with_connection(
     conn: &Connection,
     root: &Path,
+    priority: &crate::book_files::Priority,
     on_progress: &dyn Fn(&ScanProgress),
 ) -> Result<ScanProgress, ScanError> {
     // 別のライブラリのキャッシュが残っていれば消す
@@ -290,6 +295,7 @@ pub fn scan_with_connection(
         total,
         ..ScanProgress::default()
     };
+    progress.updated += crate::book_files::apply_priority(conn, priority)?.len();
 
     let multi_file_books = if existing == 0 {
         HashSet::new()
@@ -310,7 +316,7 @@ pub fn scan_with_connection(
                 chunk
                     .par_iter()
                     .zip(cached.into_par_iter())
-                    .map(|(item, cached)| inspect(item, cached))
+                    .map(|(item, cached)| inspect(item, cached, priority))
                     .collect()
             });
 
@@ -359,12 +365,7 @@ pub fn scan_with_connection(
                                 |r| r.get(0),
                             )?;
                             // 見つけたファイルをすべて渡す。代表は優先の順で選ぶ
-                            crate::book_files::sync_files(
-                                &tx,
-                                book_id,
-                                &row.files,
-                                &crate::book_files::Priority::default(),
-                            )?;
+                            crate::book_files::sync_files(&tx, book_id, &row.files, priority)?;
                             db::replace_book_tags(&tx, book_id, &m.tags)?;
                             db::replace_book_description(&tx, book_id, &m.description)?;
                             if progress.updated == 0 {
@@ -525,15 +526,23 @@ fn remove_unseen(
 }
 
 /// 1冊分の処理。差分が無い・対象外なら Ok(None)、読み込めないなら Err
-fn inspect(item: &Item, cached: Option<Cached>) -> Result<Option<BookRow>, String> {
+fn inspect(
+    item: &Item,
+    cached: Option<Cached>,
+    priority: &crate::book_files::Priority,
+) -> Result<Option<BookRow>, String> {
     match item {
-        Item::Folder(dir) => inspect_folder(dir, cached),
+        Item::Folder(dir) => inspect_folder(dir, cached, priority),
         Item::File(file) => inspect_file(file, cached),
     }
 }
 
 /// OPF の本のフォルダ
-fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>, String> {
+fn inspect_folder(
+    dir: &Path,
+    cached: Option<Cached>,
+    priority: &crate::book_files::Priority,
+) -> Result<Option<BookRow>, String> {
     let opf_path = dir.join("metadata.opf");
     let Some(opf_meta) = regular_file_metadata(&opf_path) else {
         return Ok(None); // metadata.opf が無いフォルダは対象外
@@ -579,9 +588,7 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
         })
         .collect();
     // 代表は、一覧に出すファイル (書誌と表紙の読み元でもある)。優先の順で選ぶ
-    let Some(primary) =
-        crate::book_files::choose_found(&found, &crate::book_files::Priority::default())
-    else {
+    let Some(primary) = crate::book_files::choose_found(&found, priority) else {
         return Ok(None);
     };
     let Some(format) = Format::from_db(&primary.format) else {
@@ -949,7 +956,13 @@ mod tests {
 
     fn scan(conn: &Connection, root: &Path) -> ScanProgress {
         let root = fs::canonicalize(root).unwrap();
-        scan_with_connection(conn, &root, &|_| {}).unwrap()
+        scan_with_connection(
+            conn,
+            &root,
+            &crate::book_files::Priority::default(),
+            &|_| {},
+        )
+        .unwrap()
     }
 
     /// 役割 (訳・絵) は表示のための別の列に持ち、並べ替え・絞り込み・検索の鍵の `authors` は
@@ -1565,7 +1578,12 @@ mod tests {
         // NAS が外れてマウント先が空に見えている状態
         fs::remove_dir_all(lib.path().join("Test Author")).unwrap();
         let root = fs::canonicalize(lib.path()).unwrap();
-        let result = scan_with_connection(&conn, &root, &|_| {});
+        let result = scan_with_connection(
+            &conn,
+            &root,
+            &crate::book_files::Priority::default(),
+            &|_| {},
+        );
         assert!(matches!(result, Err(ScanError::LibraryLooksEmpty)));
         assert_eq!(titles(&conn), ["One"]);
     }
@@ -2210,6 +2228,72 @@ mod tests {
         assert_eq!((again.updated, again.skipped), (0, 9));
     }
 
+    fn scan_with(
+        conn: &Connection,
+        root: &Path,
+        priority: &crate::book_files::Priority,
+    ) -> ScanProgress {
+        let root = fs::canonicalize(root).unwrap();
+        scan_with_connection(conn, &root, priority, &|_| {}).unwrap()
+    }
+
+    /// 優先を変えると、次の走査の初めに、DB の中だけで代表が替わる (フォルダは読み直さない)。
+    /// 同じ優先で走査し直しても、何も更新しない。優先を元に戻せば、代表も戻る
+    #[test]
+    fn a_changed_priority_moves_the_primary_at_the_next_scan_without_reading_the_folder() {
+        use crate::book_files::{Kind, Priority};
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        opf_folder(
+            lib.path(),
+            "Two (1)",
+            "Two",
+            &["book.epub", "book.mobi", "cover.jpg"],
+        );
+        let mobi_first = Priority::with_kinds(&[Kind::Mobi, Kind::Epub]);
+        let first = scan_with(&conn, lib.path(), &mobi_first);
+        assert_eq!(first.updated, 1);
+        assert_eq!(
+            primary_of(&conn, "Two"),
+            ("book.mobi".to_string(), "mobi".to_string())
+        );
+        let again = scan_with(&conn, lib.path(), &mobi_first);
+        assert_eq!((again.updated, again.skipped), (0, 1));
+
+        // 優先を戻す。フォルダは読まず (書誌は同じ)、代表だけが替わる
+        let back = scan_with(&conn, lib.path(), &Priority::default());
+        assert_eq!((back.updated, back.errors), (1, 0));
+        assert_eq!(
+            primary_of(&conn, "Two"),
+            ("book.epub".to_string(), "epub".to_string())
+        );
+        let settled = scan_with(&conn, lib.path(), &Priority::default());
+        assert_eq!((settled.updated, settled.skipped), (0, 1));
+        // どちらのファイルも残っている
+        assert_eq!(files_of(&conn, "Two").len(), 2);
+    }
+
+    /// 優先は、フォルダを読み直す本 (ファイルを足した・書き換えた) の代表にも使う
+    #[test]
+    fn a_changed_book_is_read_again_with_the_current_priority() {
+        use crate::book_files::{Kind, Priority};
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let dir = opf_folder(lib.path(), "One (1)", "One", &["book.epub"]);
+        let pdf_first = Priority::with_kinds(&[Kind::Pdf, Kind::Epub]);
+        scan_with(&conn, lib.path(), &pdf_first);
+        assert_eq!(primary_of(&conn, "One").1, "epub");
+        fs::write(dir.join("book.pdf"), b"%PDF-1.4\n").unwrap();
+        let progress = scan_with(&conn, lib.path(), &pdf_first);
+        assert_eq!(progress.updated, 1);
+        assert_eq!(
+            primary_of(&conn, "One"),
+            ("book.pdf".to_string(), "pdf".to_string())
+        );
+    }
+
     #[test]
     fn the_default_order_picks_the_primary_whatever_the_names() {
         let lib = tempfile::tempdir().unwrap();
@@ -2425,7 +2509,13 @@ mod tests {
                 }
                 let conn = db::open(&db_path).unwrap();
                 let started = std::time::Instant::now();
-                let progress = scan_with_connection(&conn, &lib, &|_| {}).unwrap();
+                let progress = scan_with_connection(
+                    &conn,
+                    &lib,
+                    &crate::book_files::Priority::default(),
+                    &|_| {},
+                )
+                .unwrap();
                 println!(
                     "MEASURE first_ms={} updated={} errors={} {}",
                     started.elapsed().as_millis(),
@@ -2440,7 +2530,13 @@ mod tests {
                 let mut times = Vec::new();
                 for _ in 0..6 {
                     let started = std::time::Instant::now();
-                    let progress = scan_with_connection(&conn, &lib, &|_| {}).unwrap();
+                    let progress = scan_with_connection(
+                        &conn,
+                        &lib,
+                        &crate::book_files::Priority::default(),
+                        &|_| {},
+                    )
+                    .unwrap();
                     times.push((
                         started.elapsed().as_millis(),
                         progress.updated,
@@ -2477,6 +2573,74 @@ mod tests {
                 println!(
                     "MEASURE org_runs={times:?} books={} {}",
                     paths.len(),
+                    measure_hwm()
+                );
+            }
+            // 優先を切り替えて戻すことを繰り返す。1 回ごとに、代表の選び直し (DB の中だけ) と、そのあとの
+            // 組織のキャッシュの作り直しの時間を測り、RSS の増え方を見る (HAYATE_MEASURE_ROUNDS 往復)
+            "switch" => {
+                use crate::book_files::{apply_priority, Kind, Priority};
+                use crate::book_organization::{BookRecord, Change, Records};
+                let rounds: usize = std::env::var("HAYATE_MEASURE_ROUNDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(6);
+                let conn = db::open(&db_path).unwrap();
+                let paths: Vec<String> = conn
+                    .prepare("SELECT epub_path FROM books")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                let mut records = Records::default();
+                for path in &paths {
+                    let mut record = BookRecord::default();
+                    record.changes.favorite = Some(Change {
+                        value: Some(true),
+                        updated_at: "2026-12-16T00:00:00.000Z".into(),
+                    });
+                    records.books.insert(path.clone(), record);
+                }
+                let pdf_first = Priority::with_kinds(&[
+                    Kind::Pdf,
+                    Kind::ComicTar,
+                    Kind::Mobi,
+                    Kind::Azw3,
+                    Kind::Kfx,
+                    Kind::Comic,
+                    Kind::Epub,
+                    Kind::Text,
+                ]);
+                let default = Priority::default();
+                let rss = || {
+                    std::fs::read_to_string("/proc/self/status")
+                        .unwrap_or_default()
+                        .lines()
+                        .find(|l| l.starts_with("VmRSS"))
+                        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let mut reselect = Vec::new();
+                let mut org = Vec::new();
+                let mut changed = Vec::new();
+                let mut series = Vec::new();
+                for round in 0..rounds {
+                    for priority in [&pdf_first, &default] {
+                        let started = std::time::Instant::now();
+                        let changes = apply_priority(&conn, priority).unwrap();
+                        reselect.push(started.elapsed().as_micros());
+                        changed.push(changes.len());
+                        let started = std::time::Instant::now();
+                        crate::organization::refresh_cache(&conn, &records, Some("stamp")).unwrap();
+                        org.push(started.elapsed().as_millis());
+                    }
+                    if round % (rounds / 10).max(1) == 0 || round + 1 == rounds {
+                        series.push((round + 1, rss()));
+                    }
+                }
+                println!(
+                    "MEASURE switch_reselect_us={reselect:?} org_ms={org:?} changed={changed:?} rss_kib_by_round={series:?} {}",
                     measure_hwm()
                 );
             }
