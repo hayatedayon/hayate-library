@@ -1,7 +1,7 @@
 //! 本を OS の既定のアプリか、Hayate Reader で開く。
 //!
-//! 本は EPUB、コミック (CBZ)、青空文庫形式のテキスト (crate::scanner::Format)。どれも
-//! 開く前に中身がその形式らしいかを確かめる。既定のアプリの選び方は拡張子だけでなく
+//! 本は EPUB、コミック (CBZ・CBT)、青空文庫形式のテキスト、MOBI 系、KFX 系、PDF
+//! (crate::scanner::Format)。どれも開く前に中身がその形式らしいかを確かめる。既定のアプリの選び方は拡張子だけでなく
 //! 中身にもよるので、名前だけ .epub や .txt のスクリプトを渡さないため。
 
 use std::fs::File;
@@ -22,6 +22,8 @@ const COMIC_MIME: &str = "application/vnd.comicbook+zip";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const COMIC_MIME_ALIASES: [&str; 3] = [COMIC_MIME, "application/x-cbz", "application/zip"];
 const ZIP_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+/// tar のヘッダの長さ
+const TAR_BLOCK: usize = 512;
 /// テキストか確かめるために読む先頭の長さ
 const TEXT_SNIFF_BYTES: u64 = 8 * 1024;
 
@@ -46,9 +48,11 @@ pub fn open_book(path: &Path, format: Format) -> Result<(), UserError> {
             linux::check_text(path)?;
             open_path(path)
         }
-        // 開く前の確かめは、拡張子を拾うときに足す。それまでは開かない
         Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => {
-            Err(UserError::new("openFailed"))
+            check_signature(path, format)?;
+            #[cfg(target_os = "linux")]
+            linux::check_book(path, format)?;
+            open_path(path)
         }
     }
 }
@@ -174,7 +178,7 @@ pub fn open_with_reader(
             Format::Epub | Format::Comic => check_archive(path)?,
             Format::Text => check_text(path)?,
             Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => {
-                return Err(UserError::new("openFailed"));
+                check_signature(path, format)?;
             }
         }
     }
@@ -203,6 +207,79 @@ pub fn check_openable(path: &Path) -> Result<(), UserError> {
     #[cfg(target_os = "linux")]
     linux::check(path)?;
     Ok(())
+}
+
+/// 絶対パスの、MOBI 系・KFX 系・PDF・CBT のファイルか。先頭の印だけを確かめる (中身は読まない)。
+/// 既定のアプリの選び方は拡張子だけでなく中身にもよるので、名前だけ .pdf や .mobi のスクリプトを
+/// 渡さないため
+fn check_signature(path: &Path, format: Format) -> Result<(), UserError> {
+    if !path.is_absolute() {
+        return Err(UserError::new("invalidPath"));
+    }
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(TAR_BLOCK as u64).read_to_end(&mut head))
+        .map_err(|_| UserError::new("bookFileNotFound"))?;
+    if has_signature(&head, format) {
+        Ok(())
+    } else {
+        Err(UserError::with_detail("notBookFile", format.as_str()))
+    }
+}
+
+/// `head` (ファイルの先頭の 512 バイトまで) が、その形式の印を持つか。
+/// MOBI 系は Palm データベースの種類と作成者の `BOOKMOBI` (60〜67 バイト目)、KFX 系は
+/// コンテナの `CONT` か、それを入れた ZIP (.kfx-zip)、PDF は `%PDF-`、CBT は tar の
+/// ヘッダ (チェックサムが合う)
+fn has_signature(head: &[u8], format: Format) -> bool {
+    match format {
+        Format::Mobi => head.get(60..68) == Some(b"BOOKMOBI".as_slice()),
+        Format::Kfx => head.starts_with(b"CONT") || head.starts_with(&ZIP_SIGNATURE),
+        Format::Pdf => head.starts_with(b"%PDF-"),
+        Format::ComicTar => is_tar_header(head),
+        Format::Epub | Format::Comic | Format::Text => false,
+    }
+}
+
+/// tar のヘッダ (先頭の 512 バイト) か。チェックサム (148〜155 バイト目、8 進数) が、
+/// その欄を空白として数えた合計と合うこと。符号付きで数える古い tar も受ける
+fn is_tar_header(head: &[u8]) -> bool {
+    if head.len() < TAR_BLOCK {
+        return false;
+    }
+    let field = &head[148..156];
+    let text: String = field
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as char)
+        .collect();
+    let Ok(stored) = i64::from_str_radix(text.trim(), 8) else {
+        return false;
+    };
+    let in_field = |index: usize| (148..156).contains(&index);
+    let unsigned: i64 = head[..TAR_BLOCK]
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            if in_field(index) {
+                32
+            } else {
+                i64::from(*byte)
+            }
+        })
+        .sum();
+    let signed: i64 = head[..TAR_BLOCK]
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            if in_field(index) {
+                32
+            } else {
+                i64::from(*byte as i8)
+            }
+        })
+        .sum();
+    stored == unsigned || stored == signed
 }
 
 /// 絶対パスの ZIP か
@@ -252,6 +329,39 @@ mod linux {
 
     use super::{COMIC_MIME, COMIC_MIME_ALIASES, EPUB_MIME, TEXT_MIME};
     use crate::error::UserError;
+    use crate::scanner::Format;
+
+    /// MOBI 系・KFX 系・PDF・CBT を既定のアプリで開く前の確認。中身で判定した種類が、その形式の
+    /// 種類 (とその別名) であり、その種類を開く既定のアプリの割り当てがあること。種類の
+    /// 一覧に無いものは、既定のアプリに渡さない (種類の定義を持たない環境では、KFX は開けない)
+    pub fn check_book(path: &Path, format: Format) -> Result<(), UserError> {
+        let Some(mime) = detected_type(path) else {
+            return Err(UserError::new("unknownFileType"));
+        };
+        if !book_mime_types(format).contains(&mime.as_str()) {
+            return Err(UserError::with_detail("notBookFile", mime));
+        }
+        if default_app(&mime).is_some_and(|app| app.is_empty()) {
+            return Err(UserError::new("noBookApp"));
+        }
+        Ok(())
+    }
+
+    /// その形式の中身の種類 (shared-mime-info の名前と、よくある別名)
+    pub fn book_mime_types(format: Format) -> &'static [&'static str] {
+        match format {
+            Format::Mobi => &[
+                "application/x-mobipocket-ebook",
+                "application/vnd.amazon.mobi8-ebook",
+                "application/x-mobi8-ebook",
+                "application/vnd.amazon.ebook",
+            ],
+            Format::Kfx => &["application/x-kfx", "application/vnd.amazon.kfx"],
+            Format::Pdf => &["application/pdf"],
+            Format::ComicTar => &["application/x-cbt", "application/x-tar"],
+            Format::Epub | Format::Comic | Format::Text => &[],
+        }
+    }
 
     /// テキストを既定のアプリで開く前の確認。割り当てがあり、中身で判定した種類が
     /// テキスト (text/plain とその仲間) であること
@@ -479,5 +589,139 @@ mod tests {
             reveal_in_file_manager(Path::new("book.epub")),
             Err(UserError::new("invalidPath"))
         );
+    }
+    /// 形式ごとの、印だけを持つファイルの中身
+    fn signed(format: Format) -> Vec<u8> {
+        match format {
+            Format::Mobi => {
+                let mut bytes = vec![0u8; 80];
+                bytes[60..68].copy_from_slice(b"BOOKMOBI");
+                bytes
+            }
+            Format::Kfx => b"CONT\x00\x00\x00\x00".to_vec(),
+            Format::Pdf => b"%PDF-1.7\n".to_vec(),
+            Format::ComicTar => tar_header("page1.png"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// チェックサムの合う tar のヘッダ 1 つ
+    fn tar_header(name: &str) -> Vec<u8> {
+        let mut header = vec![0u8; TAR_BLOCK];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        header
+    }
+
+    #[test]
+    fn the_signature_of_each_new_format_is_checked_before_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        for (format, name) in [
+            (Format::Mobi, "book.azw3"),
+            (Format::Kfx, "book.kfx"),
+            (Format::Pdf, "book.pdf"),
+            (Format::ComicTar, "book.cbt"),
+        ] {
+            let book = dir.path().join(name);
+            std::fs::write(&book, signed(format)).unwrap();
+            assert_eq!(check_signature(&book, format), Ok(()), "{name}");
+
+            // 名前だけ本のスクリプトや、別の形式のファイルは開かない
+            let script = dir.path().join(format!("script-{name}"));
+            std::fs::write(&script, "#!/bin/sh\necho pwned\n").unwrap();
+            assert_eq!(
+                check_signature(&script, format),
+                Err(UserError::with_detail("notBookFile", format.as_str())),
+                "{name}"
+            );
+            let empty = dir.path().join(format!("empty-{name}"));
+            std::fs::write(&empty, b"").unwrap();
+            assert!(check_signature(&empty, format).is_err(), "{name}");
+        }
+        assert_eq!(
+            check_signature(Path::new("book.pdf"), Format::Pdf),
+            Err(UserError::new("invalidPath"))
+        );
+        assert_eq!(
+            check_signature(&dir.path().join("missing.pdf"), Format::Pdf),
+            Err(UserError::new("bookFileNotFound"))
+        );
+    }
+
+    #[test]
+    fn each_format_has_only_its_own_signature() {
+        let formats = [Format::Mobi, Format::Kfx, Format::Pdf, Format::ComicTar];
+        for format in formats {
+            for other in formats {
+                assert_eq!(
+                    has_signature(&signed(other), format),
+                    format == other,
+                    "{format:?} と {other:?}"
+                );
+            }
+        }
+        // KFX は .kfx-zip の ZIP も受ける。PDF と MOBI は ZIP を受けない
+        assert!(has_signature(&ZIP_SIGNATURE, Format::Kfx));
+        assert!(!has_signature(&ZIP_SIGNATURE, Format::Pdf));
+        // MOBI の印は 60〜67 バイト目。ほかの Palm データベースは受けない
+        let mut palm_doc = signed(Format::Mobi);
+        palm_doc[60..68].copy_from_slice(b"TEXtREAd");
+        assert!(!has_signature(&palm_doc, Format::Mobi));
+        // tar はチェックサムが合わなければ受けない
+        let mut broken = tar_header("page1.png");
+        broken[0] = b'x';
+        assert!(!has_signature(&broken, Format::ComicTar));
+        assert!(!has_signature(&[0u8; TAR_BLOCK], Format::ComicTar));
+    }
+
+    #[test]
+    fn a_new_format_opens_in_the_reader_only_when_it_has_its_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = dir.path().join("hayate-reader-missing");
+        for (format, name) in [
+            (Format::Mobi, "book.mobi"),
+            (Format::Kfx, "book.kfx"),
+            (Format::Pdf, "book.pdf"),
+            (Format::ComicTar, "book.cbt"),
+        ] {
+            let script = dir.path().join(name);
+            std::fs::write(&script, "#!/bin/sh\necho pwned\n").unwrap();
+            assert_eq!(
+                open_with_reader(&reader, &script, format, None),
+                Err(UserError::with_detail("notBookFile", format.as_str())),
+                "{name}"
+            );
+            std::fs::write(&script, signed(format)).unwrap();
+            // 印が合えば、確かめは通り、Reader の起動で失敗する (Reader が無い)
+            assert_eq!(
+                open_with_reader(&reader, &script, format, None),
+                Err(UserError::new("openFailed")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_format_is_not_handed_to_the_default_app_without_its_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("book.pdf");
+        std::fs::write(&script, "#!/bin/sh\necho pwned\n").unwrap();
+        assert_eq!(
+            open_book(&script, Format::Pdf),
+            Err(UserError::with_detail("notBookFile", "pdf"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_accepts_only_the_types_of_the_format() {
+        for format in [Format::Mobi, Format::Kfx, Format::Pdf, Format::ComicTar] {
+            let types = linux::book_mime_types(format);
+            assert!(!types.is_empty());
+            assert!(!types.contains(&"application/octet-stream"));
+            assert!(!types.iter().any(|mime| mime.starts_with("text/")));
+        }
     }
 }

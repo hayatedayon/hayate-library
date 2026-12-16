@@ -338,6 +338,12 @@ msgstr "コミック (CBZ) を開けるアプリが登録されていません�
 msgid "Files not recognized as comics (CBZ) cannot be opened ({0})"
 msgstr "コミック (CBZ) として認識されないファイルは開けません ({0})"
 
+msgid "Files not recognized as this kind of book cannot be opened ({0})"
+msgstr "この種類の本として認識されないファイルは開けません ({0})"
+
+msgid "No app is registered to open this kind of book. Install Hayate Reader to read it"
+msgstr "この種類の本を開くアプリが登録されていません。Hayate Reader を入れると読めます"
+
 msgid "The file type could not be determined, so the file was not opened"
 msgstr "ファイルの種類を確認できないため開けません"
 

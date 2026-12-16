@@ -5,7 +5,7 @@
 //!   Library/
 //!     Author Name/
 //!       Book Title (ID)/        OPF の本のフォルダ
-//!         book.epub             本のファイル (EPUB、無ければ CBZ、無ければ .txt)
+//!         book.epub             本のファイル (同じ本の別の形式もここに置ける。代表は優先で選ぶ)
 //!         metadata.opf          書誌 ([`opf`])
 //!         cover.jpg             表紙 (無ければ本のファイルの中の表紙)
 //!     Comics/
@@ -13,9 +13,11 @@
 //!     Aozora/
 //!       kokoro.txt              青空文庫形式のテキスト。表題と著者は見出しから読む ([`aozora`])
 //!
-//! OPF の本のフォルダに EPUB が無く、コミック (.cbz) か青空文庫形式のテキスト (.txt) が
-//! あれば、それを本として扱う (本を管理するソフトは、ほかの形式の本も同じ形で置く)。フォルダに置いただけの
-//! .txt は、青空文庫形式 (凡例か底本の記載がある) のものだけを本にする。
+//! OPF の本のフォルダには、EPUB・コミック (.cbz・.cbt)・MOBI 系・KFX 系・PDF・青空文庫形式の
+//! テキスト (.txt) を置ける (本を管理するソフトは、ほかの形式の本も同じ形で置く)。同じ形式の
+//! ファイルが 2 つ以上あっても、フォルダは 1 冊。見つけたファイルはすべて `book_files` に入れ、
+//! 一覧に出す代表は優先で選ぶ。.txt は、ほかに本のファイルが無いときだけ本にする。フォルダに
+//! 置いただけの .txt は、青空文庫形式 (凡例か底本の記載がある) のものだけを本にする。
 //!
 //! 2回目以降は差分スキャンになる。metadata.opf と本のファイルの mtime が前回と
 //! 同じ書籍は、readdir も XML の解析も行わず、キャッシュの行にも触らない。
@@ -27,6 +29,7 @@ pub mod opf;
 pub mod walk;
 pub mod zipbook;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -180,9 +183,11 @@ struct BookRow {
     /// 本のフォルダの表紙ファイル (cover.jpg など) の印 (`cover_stamp`)。本のファイルの
     /// 中の表紙・表紙の無い本は 0
     cover_stamp: i64,
-    /// 表紙ファイルが無い本の、本のフォルダの更新時刻の印 (`dir_stamp`)。表紙ファイルのある
-    /// 本は 0
+    /// 本のフォルダの更新時刻の印 (`dir_stamp`)。本のファイルや表紙ファイルが足された・
+    /// 消されたことに気づくための印 (フォルダに置いただけの本は 0)
     dir_stamp: i64,
+    /// 見つけた本のファイルすべて (代表を含む)。同じ本の複数の形式は `book_files` に入る
+    files: Vec<crate::book_files::Found>,
 }
 
 /// 差分判定に使う、キャッシュに入っている前回の状態
@@ -195,6 +200,8 @@ struct Cached {
     cover_file: Option<String>,
     cover_stamp: i64,
     dir_stamp: i64,
+    /// 代表のほかのファイルの (パス、更新時刻、大きさ)。ファイルが 1 つの本は空
+    other_files: Vec<(String, i64, i64)>,
 }
 
 const UPSERT_SQL: &str = "
@@ -284,6 +291,11 @@ pub fn scan_with_connection(
         ..ScanProgress::default()
     };
 
+    let multi_file_books = if existing == 0 {
+        HashSet::new()
+    } else {
+        multi_file_book_ids(conn)?
+    };
     let mut walk = || -> Result<(), ScanError> {
         let pool_ref = pool.as_ref().unwrap();
         let items_ref = items.as_deref().unwrap();
@@ -292,7 +304,7 @@ pub fn scan_with_connection(
             let cached = if existing == 0 {
                 (0..chunk.len()).map(|_| None).collect()
             } else {
-                load_cached(conn, chunk)?
+                load_cached(conn, chunk, &multi_file_books)?
             };
             let results: Vec<Result<Option<BookRow>, String>> = pool_ref.install(|| {
                 chunk
@@ -346,17 +358,11 @@ pub fn scan_with_connection(
                                 },
                                 |r| r.get(0),
                             )?;
-                            // 代表は、走査のあとも優先の順で選ぶ (今は 1 冊に 1 つのファイルだけを
-                            // 見つける)
+                            // 見つけたファイルをすべて渡す。代表は優先の順で選ぶ
                             crate::book_files::sync_files(
                                 &tx,
                                 book_id,
-                                &[crate::book_files::Found {
-                                    path: row.epub_path.clone(),
-                                    format: row.format.as_str().to_string(),
-                                    file_size: row.file_size,
-                                    mtime: row.epub_mtime,
-                                }],
+                                &row.files,
                                 &crate::book_files::Priority::default(),
                             )?;
                             db::replace_book_tags(&tx, book_id, &m.tags)?;
@@ -415,9 +421,20 @@ pub fn scan_with_connection(
     Ok(progress)
 }
 
-fn load_cached(conn: &Connection, items: &[Item]) -> rusqlite::Result<Vec<Option<Cached>>> {
+/// 複数のファイルを持つ本の番号。ほとんどの本はファイルが 1 つなので、走査の初めに 1 回だけ引く
+fn multi_file_book_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
+    conn.prepare("SELECT book_id FROM book_files GROUP BY book_id HAVING COUNT(*) > 1")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+fn load_cached(
+    conn: &Connection,
+    items: &[Item],
+    multi_file_books: &HashSet<i64>,
+) -> rusqlite::Result<Vec<Option<Cached>>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT epub_path, file_size, opf_mtime, epub_mtime,
+        "SELECT id, epub_path, file_size, opf_mtime, epub_mtime,
                     CASE WHEN cover_entry IS NULL THEN cover_path END, cover_stamp, dir_stamp
              FROM books WHERE path = ?1",
     )?;
@@ -425,18 +442,39 @@ fn load_cached(conn: &Connection, items: &[Item]) -> rusqlite::Result<Vec<Option
         .iter()
         .map(|item| {
             let path = item.path().to_string_lossy();
-            stmt.query_row([path.as_ref()], |row| {
-                Ok(Cached {
-                    epub_path: row.get(0)?,
-                    file_size: row.get(1)?,
-                    opf_mtime: row.get(2)?,
-                    epub_mtime: row.get(3)?,
-                    cover_file: row.get(4)?,
-                    cover_stamp: row.get(5)?,
-                    dir_stamp: row.get(6)?,
+            let found = stmt
+                .query_row([path.as_ref()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        Cached {
+                            epub_path: row.get(1)?,
+                            file_size: row.get(2)?,
+                            opf_mtime: row.get(3)?,
+                            epub_mtime: row.get(4)?,
+                            cover_file: row.get(5)?,
+                            cover_stamp: row.get(6)?,
+                            dir_stamp: row.get(7)?,
+                            other_files: Vec::new(),
+                        },
+                    ))
                 })
-            })
-            .optional()
+                .optional()?;
+            let Some((book_id, mut cached)) = found else {
+                return Ok(None);
+            };
+            // ファイルが 1 つの本 (ほとんどの本) は、books の行だけで足りる
+            if multi_file_books.contains(&book_id) {
+                let mut others = conn.prepare_cached(
+                    "SELECT path, mtime, file_size FROM book_files
+                     WHERE book_id = ?1 AND path <> ?2",
+                )?;
+                cached.other_files = others
+                    .query_map(rusqlite::params![book_id, cached.epub_path], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            Ok(Some(cached))
         })
         .collect()
 }
@@ -512,6 +550,7 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
             if opf_mtime == cached.opf_mtime
                 && mtime_ms(&book_meta) == cached.epub_mtime
                 && file_size_of(&book_meta) == cached.file_size
+                && other_files_unchanged(cached)
                 && cover_unchanged(dir, cached)
             {
                 return Ok(None);
@@ -523,10 +562,32 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
     // フォルダの更新時刻は、中を読む前に控える。読んだ後に表紙ファイルが足されても、次の
     // 走査で更新時刻が違って見えるように
     let dir_stamp_before = dir_stamp(dir);
-    let (book_file, cover_path) = read_book_dir(dir)?;
-    let Some((book_path, format)) = book_file else {
+    let BookDir {
+        files: book_files,
+        cover: cover_path,
+    } = read_book_dir(dir)?;
+    let found: Vec<crate::book_files::Found> = book_files
+        .iter()
+        .filter_map(|(path, format)| {
+            let meta = regular_file_metadata(path)?;
+            Some(crate::book_files::Found {
+                path: path_string(path),
+                format: format.as_str().to_string(),
+                file_size: file_size_of(&meta),
+                mtime: mtime_ms(&meta),
+            })
+        })
+        .collect();
+    // 代表は、一覧に出すファイル (書誌と表紙の読み元でもある)。優先の順で選ぶ
+    let Some(primary) =
+        crate::book_files::choose_found(&found, &crate::book_files::Priority::default())
+    else {
         return Ok(None);
     };
+    let Some(format) = Format::from_db(&primary.format) else {
+        return Ok(None);
+    };
+    let book_path = PathBuf::from(&primary.path);
     let Some(book_meta) = regular_file_metadata(&book_path) else {
         return Ok(None);
     };
@@ -544,13 +605,9 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
         .as_deref()
         .and_then(regular_file_metadata)
         .map_or(0, |meta| cover_stamp(&meta));
-    // 表紙ファイルが無ければ、フォルダの更新時刻を残す (後から表紙ファイルが足されたことに
-    // 気づくため)。あるときは表紙ファイルの印で足りる
-    let dir_stamp_now = if cover_path.is_some() {
-        0
-    } else {
-        dir_stamp_before
-    };
+    // フォルダの更新時刻を残す。後から本のファイルや表紙ファイルが足された・消されたことに
+    // 気づくため (表紙ファイルの差し替えは、表紙ファイルの印で見る)
+    let dir_stamp_now = dir_stamp_before;
     let (cover_path, cover_entry) = match cover_path {
         Some(cover) => (Some(cover), None),
         None => match archive::cover_entry(&book_path, format) {
@@ -572,23 +629,35 @@ fn inspect_folder(dir: &Path, cached: Option<Cached>) -> Result<Option<BookRow>,
         epub_mtime: mtime_ms(&book_meta),
         cover_stamp: cover_stamp_now,
         dir_stamp: dir_stamp_now,
+        files: found,
     }))
 }
 
-/// 本のフォルダの表紙が、前回の走査から変わっていないか (stat 1 回。readdir はしない)。
+/// 代表のほかのファイル (同じ本の別の形式) が、前回の走査から変わっていないか (stat だけ)。
+/// 別の形式が足された・消されたことは、フォルダの更新時刻 ([`cover_unchanged`]) で見る
+fn other_files_unchanged(cached: &Cached) -> bool {
+    cached.other_files.iter().all(|(path, mtime, size)| {
+        regular_file_metadata(Path::new(path))
+            .is_some_and(|meta| mtime_ms(&meta) == *mtime && file_size_of(&meta) == *size)
+    })
+}
+
+/// 本のフォルダの表紙とフォルダの中身が、前回の走査から変わっていないか (stat だけ。readdir は
+/// しない)。
 ///
 /// - 表紙ファイル (cover.jpg など) があった本: 表紙ファイルの更新時刻と大きさの印を確かめる。
 ///   差し替えても `metadata.opf` と本のファイルは変わらないため。無くなっていれば
 ///   (stat できなければ) 変わったとする
-/// - 表紙ファイルが無かった本 (表紙なし、本のファイルの中の表紙): フォルダの更新時刻の印を
-///   確かめる。表紙ファイルが足されれば、フォルダの更新時刻が変わる。残した印が 0 (信用して
-///   いなかった。[`dir_stamp`]) なら、変わったとして読み直す
+/// - どの本でも、フォルダの更新時刻の印を確かめる。表紙ファイルや別の形式の本のファイルが
+///   足されれば、フォルダの更新時刻が変わる。残した印が 0 (信用していなかった。[`dir_stamp`]) なら、
+///   変わったとして読み直す
 fn cover_unchanged(dir: &Path, cached: &Cached) -> bool {
-    match &cached.cover_file {
+    let cover_unchanged = match &cached.cover_file {
         Some(cover) => regular_file_metadata(Path::new(cover))
             .is_some_and(|meta| cover_stamp(&meta) == cached.cover_stamp),
-        None => cached.dir_stamp != 0 && dir_stamp(dir) == cached.dir_stamp,
-    }
+        None => true,
+    };
+    cover_unchanged && cached.dir_stamp != 0 && dir_stamp(dir) == cached.dir_stamp
 }
 
 /// フォルダに置いただけの本。書誌と表紙は本のファイルの中から読む
@@ -662,6 +731,12 @@ fn inspect_file(file: &Path, cached: Option<Cached>) -> Result<Option<BookRow>, 
         epub_mtime: mtime,
         cover_stamp: 0,
         dir_stamp: 0,
+        files: vec![crate::book_files::Found {
+            path: path_string(file),
+            format: format.as_str().to_string(),
+            file_size: file_size_of(&meta),
+            mtime,
+        }],
     }))
 }
 
@@ -674,42 +749,66 @@ const COVER_FILE_NAMES: [&str; 5] = [
     "cover.gif",
 ];
 
-/// 1度の readdir で本のファイルとカバーを拾う。本のファイルは EPUB を優先し、
-/// 無ければコミック (.cbz)、それも無ければ青空文庫形式のテキスト (.txt) にする。
+/// 本のフォルダにある本のファイルと表紙
+#[derive(Debug, Default)]
+struct BookDir {
+    /// 本のファイル。パスの順 (readdir の順には依らない)
+    files: Vec<(PathBuf, Format)>,
+    cover: Option<PathBuf>,
+}
+
+/// 本のフォルダの本のファイルの形式。拡張子 (小文字の名前の終わり) で決める
+fn folder_book_format(lower_name: &str) -> Option<Format> {
+    const EXTENSIONS: [(&str, Format); 12] = [
+        (".epub", Format::Epub),
+        (".cbz", Format::Comic),
+        (".txt", Format::Text),
+        (".mobi", Format::Mobi),
+        (".azw", Format::Mobi),
+        (".azw3", Format::Mobi),
+        (".prc", Format::Mobi),
+        (".kfx", Format::Kfx),
+        (".azw8", Format::Kfx),
+        (".kfx-zip", Format::Kfx),
+        (".pdf", Format::Pdf),
+        (".cbt", Format::ComicTar),
+    ];
+    EXTENSIONS
+        .iter()
+        .find(|(extension, _)| lower_name.ends_with(extension))
+        .map(|(_, format)| *format)
+}
+
+/// 1度の readdir で本のファイルとカバーを拾う。本のファイルはすべて返し、どれを代表にするかは
+/// 優先で決める ([`crate::book_files::choose`])。`.txt` は本とは限らない (青空文庫形式かは
+/// 確かめていない) ので、ほかに本のファイルが無いときだけ本のファイルにする。
 /// 通常のファイルだけを対象にする。シンボリックリンクはライブラリの外を指せるので辿らない
-#[allow(clippy::type_complexity)]
-fn read_book_dir(dir: &Path) -> Result<(Option<(PathBuf, Format)>, Option<PathBuf>), String> {
+fn read_book_dir(dir: &Path) -> Result<BookDir, String> {
     let entries = fs::read_dir(dir).map_err(|err| format!("フォルダを読めません: {err}"))?;
-    let mut epub = None;
-    let mut comic = None;
-    let mut text = None;
+    let mut files = Vec::new();
     let mut cover = None;
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if epub.is_none() && name.ends_with(".epub") {
-            epub = Some(entry.path());
-        } else if comic.is_none() && name.ends_with(".cbz") {
-            comic = Some(entry.path());
-        } else if text.is_none() && name.ends_with(".txt") {
-            text = Some(entry.path());
+        if let Some(format) = folder_book_format(&name) {
+            files.push((entry.path(), format));
         } else if let Some(rank) = COVER_FILE_NAMES.iter().position(|n| *n == name) {
             // 優先の高い名前を採る。フォルダの中の並びには頼らない
             if cover.as_ref().is_none_or(|(best, _)| rank < *best) {
                 cover = Some((rank, entry.path()));
             }
         }
-        if epub.is_some() && cover.as_ref().is_some_and(|(rank, _)| *rank == 0) {
-            break;
-        }
     }
-    let book = epub
-        .map(|path| (path, Format::Epub))
-        .or_else(|| comic.map(|path| (path, Format::Comic)))
-        .or_else(|| text.map(|path| (path, Format::Text)));
-    Ok((book, cover.map(|(_, path)| path)))
+    if files.iter().any(|(_, format)| *format != Format::Text) {
+        files.retain(|(_, format)| *format != Format::Text);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(BookDir {
+        files,
+        cover: cover.map(|(_, path)| path),
+    })
 }
 
 /// 通常のファイルなら metadata を返す。存在しない・シンボリックリンク・FIFO などは None
@@ -1105,7 +1204,7 @@ mod tests {
                 fs::write(dir.path().join(name), b"img").unwrap();
             }
             fs::write(dir.path().join("book.epub"), b"x").unwrap();
-            let (_, cover) = read_book_dir(dir.path()).unwrap();
+            let cover = read_book_dir(dir.path()).unwrap().cover;
             assert_eq!(
                 cover,
                 Some(dir.path().join(names[start])),
@@ -1116,9 +1215,9 @@ mod tests {
         let only_gif = tempfile::tempdir().unwrap();
         fs::write(only_gif.path().join("cover.gif"), b"img").unwrap();
         fs::write(only_gif.path().join("a.epub"), b"x").unwrap();
-        let (book, cover) = read_book_dir(only_gif.path()).unwrap();
-        assert!(book.is_some());
-        assert_eq!(cover, Some(only_gif.path().join("cover.gif")));
+        let listing = read_book_dir(only_gif.path()).unwrap();
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.cover, Some(only_gif.path().join("cover.gif")));
     }
 
     #[test]
@@ -1908,5 +2007,480 @@ mod tests {
             .query_row("SELECT cover_path FROM books", [], |row| row.get(0))
             .unwrap();
         assert_eq!(cover, None);
+    }
+    // ---- 本のフォルダに置く、いろいろな形式 ----
+
+    /// 本のフォルダに、中身の無い (形式の印だけが要らない) ファイルを置く
+    fn put(dir: &Path, names: &[&str]) {
+        for name in names {
+            fs::write(dir.join(name), name.as_bytes()).unwrap();
+        }
+    }
+
+    /// 走査が `book_files` に入れたファイルの (名前, 形式) を、名前の順に
+    fn files_of(conn: &Connection, title: &str) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, f.format FROM book_files f JOIN books b ON b.id = f.book_id
+                 WHERE b.title = ?1 ORDER BY f.path",
+            )
+            .unwrap();
+        stmt.query_map([title], |row| {
+            let path: String = row.get(0)?;
+            Ok((
+                Path::new(&path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                row.get(1)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    /// 代表のファイルの名前と形式
+    fn primary_of(conn: &Connection, title: &str) -> (String, String) {
+        conn.query_row(
+            "SELECT epub_path, format FROM books WHERE title = ?1",
+            [title],
+            |row| {
+                let path: String = row.get(0)?;
+                Ok((
+                    Path::new(&path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    row.get(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    fn opf_folder(root: &Path, name: &str, title: &str, files: &[&str]) -> PathBuf {
+        let dir = root.join("Test Author").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("metadata.opf"), opf(title, "")).unwrap();
+        put(&dir, files);
+        dir
+    }
+
+    #[test]
+    fn a_book_folder_lists_every_book_file_in_path_order() {
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            &[
+                "l.cbz",
+                "k.AZW",
+                "j.mobi",
+                "i.kfx",
+                "h.azw8",
+                "g.prc",
+                "f.txt",
+                "e.cbt",
+                "d.kfx-zip",
+                "c.azw3",
+                "b.EPUB",
+                "a.pdf",
+                "cover.jpg",
+                "notes.docx",
+            ],
+        );
+        let listing = read_book_dir(dir.path()).unwrap();
+        let found: Vec<_> = listing
+            .files
+            .iter()
+            .map(|(path, format)| {
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    *format,
+                )
+            })
+            .collect();
+        // 青空文庫形式か確かめていない .txt は、ほかに本のファイルがあれば本のファイルにしない
+        let expected = [
+            ("a.pdf", Format::Pdf),
+            ("b.EPUB", Format::Epub),
+            ("c.azw3", Format::Mobi),
+            ("d.kfx-zip", Format::Kfx),
+            ("e.cbt", Format::ComicTar),
+            ("g.prc", Format::Mobi),
+            ("h.azw8", Format::Kfx),
+            ("i.kfx", Format::Kfx),
+            ("j.mobi", Format::Mobi),
+            ("k.AZW", Format::Mobi),
+            ("l.cbz", Format::Comic),
+        ]
+        .map(|(name, format)| (name.to_string(), format));
+        assert_eq!(found, expected);
+        assert_eq!(listing.cover, Some(dir.path().join("cover.jpg")));
+
+        // .txt だけなら、それが本のファイル
+        let only_text = tempfile::tempdir().unwrap();
+        put(only_text.path(), &["story.txt"]);
+        assert_eq!(read_book_dir(only_text.path()).unwrap().files.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_with_several_formats_is_one_book_that_keeps_every_file() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        opf_folder(
+            lib.path(),
+            "Many (1)",
+            "Many",
+            &["a.pdf", "b.mobi", "c.azw3", "d.kfx", "e.cbt", "f.epub"],
+        );
+        let progress = scan(&conn, lib.path());
+        assert_eq!((progress.updated, progress.errors), (1, 0));
+        assert_eq!(titles(&conn), ["Many"]);
+        assert_eq!(
+            files_of(&conn, "Many"),
+            [
+                ("a.pdf", "pdf"),
+                ("b.mobi", "mobi"),
+                ("c.azw3", "mobi"),
+                ("d.kfx", "kfx"),
+                ("e.cbt", "cbt"),
+                ("f.epub", "epub"),
+            ]
+            .map(|(name, format)| (name.to_string(), format.to_string()))
+        );
+        assert_eq!(
+            primary_of(&conn, "Many"),
+            ("f.epub".to_string(), "epub".to_string())
+        );
+        // どの行にも、ファイルの更新時刻と大きさが入る
+        let empty: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM book_files WHERE mtime = 0 OR file_size = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(empty, 0);
+    }
+
+    #[test]
+    fn a_folder_with_only_a_new_format_is_a_book_of_that_format() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let books = [
+            ("Mobi", "book.mobi", "mobi"),
+            ("Azw", "book.azw", "mobi"),
+            ("Azw3", "book.azw3", "mobi"),
+            ("Prc", "book.prc", "mobi"),
+            ("Kfx", "book.kfx", "kfx"),
+            ("Azw8", "book.azw8", "kfx"),
+            ("KfxZip", "book.kfx-zip", "kfx"),
+            ("Pdf", "book.pdf", "pdf"),
+            ("Cbt", "book.cbt", "cbt"),
+        ];
+        for (title, file, _) in books {
+            opf_folder(lib.path(), title, title, &[file, "cover.jpg"]);
+        }
+        let progress = scan(&conn, lib.path());
+        assert_eq!((progress.updated, progress.errors), (9, 0));
+        for (title, file, format) in books {
+            assert_eq!(
+                primary_of(&conn, title),
+                (file.to_string(), format.to_string()),
+                "{title}"
+            );
+            // 表紙は cover.jpg から。本のファイルの中は読まない
+            let (cover, entry): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT cover_path, cover_entry FROM books WHERE title = ?1",
+                    [title],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(cover.unwrap().ends_with("cover.jpg"), "{title}");
+            assert_eq!(entry, None, "{title}");
+        }
+        // 変わっていなければ、読み直さない
+        let again = scan(&conn, lib.path());
+        assert_eq!((again.updated, again.skipped), (0, 9));
+    }
+
+    #[test]
+    fn the_default_order_picks_the_primary_whatever_the_names() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        // 既定の順は EPUB → CBZ → KFX → AZW3 → MOBI → PDF → CBT。名前の順とは逆にしてある
+        opf_folder(
+            lib.path(),
+            "Order (1)",
+            "Order",
+            &["a.cbt", "b.pdf", "c.mobi", "d.azw3", "e.kfx"],
+        );
+        // 項目の中の拡張子の順は .mobi → .azw → .prc、.kfx → .kfx-zip → .azw8
+        opf_folder(
+            lib.path(),
+            "Extension (2)",
+            "Extension",
+            &["a.prc", "b.azw", "c.mobi"],
+        );
+        opf_folder(
+            lib.path(),
+            "KfxExtension (3)",
+            "KfxExtension",
+            &["a.azw8", "b.kfx-zip"],
+        );
+        // 同じ形式のファイルが 2 つ以上あっても 1 冊。同じ拡張子なら、パスの名前順で先のもの
+        opf_folder(
+            lib.path(),
+            "Twins (4)",
+            "Twins",
+            &["z.pdf", "b.pdf", "m.PDF", "A.pdf"],
+        );
+        scan(&conn, lib.path());
+        assert_eq!(primary_of(&conn, "Order").0, "e.kfx");
+        assert_eq!(primary_of(&conn, "Extension").0, "c.mobi");
+        assert_eq!(primary_of(&conn, "KfxExtension").0, "b.kfx-zip");
+        assert_eq!(primary_of(&conn, "Twins").0, "A.pdf");
+        assert_eq!(files_of(&conn, "Twins").len(), 4);
+        assert_eq!(titles(&conn).len(), 4);
+        // 走査をやり直しても同じファイルが代表
+        set_dir_mtime(&lib.path().join("Test Author").join("Twins (4)"), 1_000);
+        scan(&conn, lib.path());
+        assert_eq!(primary_of(&conn, "Twins").0, "A.pdf");
+    }
+
+    #[test]
+    fn a_book_file_added_or_removed_later_is_picked_up_even_next_to_a_cover_file() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let dir = opf_folder(
+            lib.path(),
+            "Later (1)",
+            "Later",
+            &["book.epub", "cover.jpg"],
+        );
+        set_dir_mtime(&dir, 1_000);
+        scan(&conn, lib.path());
+        assert_eq!(files_of(&conn, "Later").len(), 1);
+
+        // 何も足さなければ、読み直さず、書き込みもしない
+        let changes = conn.total_changes();
+        let again = scan(&conn, lib.path());
+        assert_eq!((again.updated, again.skipped), (0, 1));
+        assert_eq!(conn.total_changes(), changes);
+
+        // 表紙ファイルのある本でも、別の形式が足されたことに気づく
+        put(&dir, &["book.pdf"]);
+        let added = scan(&conn, lib.path());
+        assert_eq!((added.updated, added.skipped), (1, 0));
+        assert_eq!(files_of(&conn, "Later").len(), 2);
+        assert_eq!(primary_of(&conn, "Later").0, "book.epub");
+
+        // 読み直したあと、直近の更新でなくなれば、また読み直さない
+        set_dir_mtime(&dir, 2_000);
+        scan(&conn, lib.path());
+        let changes = conn.total_changes();
+        let settled = scan(&conn, lib.path());
+        assert_eq!((settled.updated, settled.skipped), (0, 1));
+        assert_eq!(conn.total_changes(), changes);
+
+        // 代表でないファイルの中身だけが変わっても (フォルダの更新時刻は変わらない)、気づく
+        let pdf = dir.join("book.pdf");
+        fs::write(&pdf, b"%PDF-1.7 changed and longer").unwrap();
+        set_dir_mtime(&dir, 2_000);
+        let changed = scan(&conn, lib.path());
+        assert_eq!((changed.updated, changed.skipped), (1, 0));
+        let size: i64 = conn
+            .query_row(
+                "SELECT f.file_size FROM book_files f WHERE f.path LIKE '%.pdf'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(size, 27);
+
+        // 消せば、その行も消える
+        fs::remove_file(&pdf).unwrap();
+        let removed = scan(&conn, lib.path());
+        assert_eq!((removed.updated, removed.skipped), (1, 0));
+        assert_eq!(files_of(&conn, "Later").len(), 1);
+    }
+
+    #[test]
+    fn removing_the_primary_file_promotes_the_next_one() {
+        // 代表のファイルを消すと、残ったファイルが代表になる (本は 1 冊のまま)
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let dir = opf_folder(lib.path(), "Gone (1)", "Gone", &["book.epub", "book.mobi"]);
+        scan(&conn, lib.path());
+        assert_eq!(primary_of(&conn, "Gone").0, "book.epub");
+        fs::remove_file(dir.join("book.epub")).unwrap();
+        let progress = scan(&conn, lib.path());
+        assert_eq!((progress.updated, progress.removed), (1, 0));
+        assert_eq!(titles(&conn), ["Gone"]);
+        assert_eq!(
+            primary_of(&conn, "Gone"),
+            ("book.mobi".to_string(), "mobi".to_string())
+        );
+        assert_eq!(files_of(&conn, "Gone").len(), 1);
+    }
+    // ---- 2 万冊の走査の測定 (手で測る。環境変数 HAYATE_MEASURE_DIR に作業フォルダ、
+    // HAYATE_MEASURE_KIND に plain か mixed) ----
+
+    fn measure_hwm() -> String {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn measure_library(base: &Path, kind: &str) -> PathBuf {
+        use archive::testing::{epub, write_zip};
+        let lib = base.join(format!("lib-{kind}"));
+        if lib.join("DONE").exists() {
+            return lib;
+        }
+        const N: usize = 20_000;
+        for i in 0..N {
+            let dir = lib
+                .join(format!("Author{:03}", i / 50))
+                .join(format!("Book {i} ({i})"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("metadata.opf"), opf(&format!("Book{i}"), "説明")).unwrap();
+            if i % 2 == 0 {
+                fs::write(dir.join("cover.jpg"), [0xFF, 0xD8, 0xFF, (i % 251) as u8]).unwrap();
+            }
+            let make_epub = |name: &str| {
+                if i % 10 < 3 {
+                    epub(&dir.join(name), &format!("Book{i}"));
+                } else {
+                    write_zip(&dir.join(name), &[("mimetype", b"application/epub+zip")]);
+                }
+            };
+            let stub = |name: &str| fs::write(dir.join(name), format!("stub{i}")).unwrap();
+            let comic = |name: &str| write_zip(&dir.join(name), &[("p1.png", b"x".as_slice())]);
+            if kind == "plain" {
+                if i % 10 < 7 {
+                    make_epub("b.epub");
+                } else {
+                    comic("b.cbz");
+                }
+            } else {
+                match i % 20 {
+                    0..=9 => make_epub("b.epub"),
+                    10..=12 => comic("b.cbz"),
+                    13 => {
+                        make_epub("b.epub");
+                        stub("b.pdf");
+                    }
+                    14 => {
+                        make_epub("b.epub");
+                        stub("b.azw3");
+                        stub("b.kfx");
+                    }
+                    15 => stub("b.mobi"),
+                    16 => stub("b.kfx"),
+                    17 => stub("b.pdf"),
+                    18 => stub("b.cbt"),
+                    _ => {
+                        stub("b.pdf");
+                        stub("b.mobi");
+                    }
+                }
+            }
+        }
+        fs::write(lib.join("DONE"), b"").unwrap();
+        lib
+    }
+
+    /// 作る・初回の走査・変更のない走査・組織のキャッシュの作り直しを、段階 (HAYATE_MEASURE_PHASE) ごとに測る
+    #[test]
+    #[ignore]
+    fn measure_scan_twenty_thousand_books() {
+        let base = PathBuf::from(std::env::var("HAYATE_MEASURE_DIR").unwrap());
+        let kind = std::env::var("HAYATE_MEASURE_KIND").unwrap_or("plain".into());
+        let phase = std::env::var("HAYATE_MEASURE_PHASE").unwrap();
+        let db_path = base.join(format!(
+            "db-{kind}-{}.db",
+            std::env::var("HAYATE_MEASURE_TAG").unwrap_or_default()
+        ));
+        match phase.as_str() {
+            "generate" => {
+                measure_library(&base, &kind);
+            }
+            "first" => {
+                let lib = fs::canonicalize(measure_library(&base, &kind)).unwrap();
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = fs::remove_file(format!("{}{suffix}", db_path.display()));
+                }
+                let conn = db::open(&db_path).unwrap();
+                let started = std::time::Instant::now();
+                let progress = scan_with_connection(&conn, &lib, &|_| {}).unwrap();
+                println!(
+                    "MEASURE first_ms={} updated={} errors={} {}",
+                    started.elapsed().as_millis(),
+                    progress.updated,
+                    progress.errors,
+                    measure_hwm()
+                );
+            }
+            "rescan" => {
+                let lib = fs::canonicalize(measure_library(&base, &kind)).unwrap();
+                let conn = db::open(&db_path).unwrap();
+                let mut times = Vec::new();
+                for _ in 0..6 {
+                    let started = std::time::Instant::now();
+                    let progress = scan_with_connection(&conn, &lib, &|_| {}).unwrap();
+                    times.push((
+                        started.elapsed().as_millis(),
+                        progress.updated,
+                        progress.skipped,
+                    ));
+                }
+                println!("MEASURE rescan_runs={times:?} {}", measure_hwm());
+            }
+            "org" => {
+                use crate::book_organization::{BookRecord, Change, Records};
+                let conn = db::open(&db_path).unwrap();
+                let paths: Vec<String> = conn
+                    .prepare("SELECT epub_path FROM books")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                let mut records = Records::default();
+                for path in &paths {
+                    let mut record = BookRecord::default();
+                    record.changes.favorite = Some(Change {
+                        value: Some(true),
+                        updated_at: "2026-12-16T00:00:00.000Z".into(),
+                    });
+                    records.books.insert(path.clone(), record);
+                }
+                let mut times = Vec::new();
+                for _ in 0..6 {
+                    let started = std::time::Instant::now();
+                    crate::organization::refresh_cache(&conn, &records, Some("stamp")).unwrap();
+                    times.push(started.elapsed().as_millis());
+                }
+                println!(
+                    "MEASURE org_runs={times:?} books={} {}",
+                    paths.len(),
+                    measure_hwm()
+                );
+            }
+            _ => panic!("unknown phase"),
+        }
     }
 }

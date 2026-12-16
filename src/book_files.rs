@@ -159,6 +159,22 @@ pub fn choose<'a>(files: &'a [File], priority: &Priority) -> Option<&'a File> {
         .map(|(_, _, _, file)| file)
 }
 
+/// 走査が見つけたファイルから、優先で先にあるものを選ぶ ([`choose`] と同じ規則)
+pub fn choose_found<'a>(found: &'a [Found], priority: &Priority) -> Option<&'a Found> {
+    let files: Vec<File> = found
+        .iter()
+        .map(|file| File {
+            path: file.path.clone(),
+            format: file.format.clone(),
+            file_size: file.file_size,
+            mtime: file.mtime,
+            fingerprint: None,
+        })
+        .collect();
+    let chosen = choose(&files, priority)?;
+    found.iter().find(|file| file.path == chosen.path)
+}
+
 /// 走査が見つけたファイル
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
