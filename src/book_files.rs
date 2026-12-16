@@ -1,0 +1,409 @@
+//! 同じ本の複数のファイルから、一覧に出す代表を選ぶ。
+//!
+//! 本 (`books` の 1 行) は複数のファイル (`book_files`) を持てる。一覧・検索・並べ替えは
+//! `books` の代表のファイルの値だけを読むので、代表を選び直すのは DB の中だけで済み、
+//! フォルダを読み直さない。選ぶ順は形式の種類の並びで決める。
+
+// 代表の選び直しを呼ぶ側 (優先の画面、複数のファイルを 1 冊にまとめる走査) はこの先の変更で入る。
+// それまでは、テストだけが使う
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::scanner::Format;
+
+/// 代表を選ぶときに順位を付ける、ファイルの種類。形式の系統 (`Format`) より細かく、
+/// MOBI 系は拡張子で AZW3 と MOBI を分ける。`.kepub`・`.ibooks` は EPUB と同じ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Epub,
+    Comic,
+    Kfx,
+    Azw3,
+    Mobi,
+    Pdf,
+    ComicTar,
+    /// 青空文庫形式のテキスト
+    Text,
+}
+
+/// 既定の順番。EPUB → CBZ → KFX → AZW3 → MOBI → PDF → CBT → 青空文庫のテキスト
+pub const DEFAULT_ORDER: [Kind; 8] = [
+    Kind::Epub,
+    Kind::Comic,
+    Kind::Kfx,
+    Kind::Azw3,
+    Kind::Mobi,
+    Kind::Pdf,
+    Kind::ComicTar,
+    Kind::Text,
+];
+
+impl Kind {
+    /// `books.format` の値と、本のファイルのパスから
+    pub fn of(format: Format, path: &str) -> Kind {
+        match format {
+            Format::Epub => Kind::Epub,
+            Format::Comic => Kind::Comic,
+            Format::Text => Kind::Text,
+            Format::Kfx => Kind::Kfx,
+            Format::Pdf => Kind::Pdf,
+            Format::ComicTar => Kind::ComicTar,
+            Format::Mobi => {
+                let extension = Path::new(path).extension().and_then(|e| e.to_str());
+                match extension.map(str::to_ascii_lowercase).as_deref() {
+                    Some("azw3") => Kind::Azw3,
+                    _ => Kind::Mobi,
+                }
+            }
+        }
+    }
+}
+
+/// 代表の候補になるファイル
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub format: String,
+    pub file_size: i64,
+    pub mtime: i64,
+    pub fingerprint: Option<String>,
+}
+
+/// 順番の中で先にある種類のファイルを代表にする。同じ種類が複数あるときはパスの昇順で先の
+/// もの (走査の順に依らず、いつも同じファイルになる)。順番に無い種類と、知らない形式の値の
+/// ファイルは、順番にある種類のファイルが無いときだけ、同じ規則で選ぶ
+pub fn choose<'a>(files: &'a [File], order: &[Kind]) -> Option<&'a File> {
+    files
+        .iter()
+        .filter_map(|file| {
+            let format = Format::from_db(&file.format)?;
+            let rank = order
+                .iter()
+                .position(|kind| *kind == Kind::of(format, &file.path))
+                .unwrap_or(order.len());
+            Some((rank, &file.path, file))
+        })
+        .min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+        .map(|(_, _, file)| file)
+}
+
+/// 代表が替わった本
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub book_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+}
+
+/// 複数のファイルを持つ本の代表を、`order` で選び直して `books` に反映する。DB の中だけで
+/// 済み、ファイルは読まない。替わった本を返す。
+///
+/// 一覧に出す題名・著者・表紙は代表を替えても変えない (本のフォルダの書誌と表紙はどのファイルでも
+/// 同じ。ファイルごとに書誌が違う本は、まとめる側がファイルごとの書誌を持ってから扱う)
+pub fn reselect_primaries(conn: &Connection, order: &[Kind]) -> rusqlite::Result<Vec<Change>> {
+    let tx = conn.unchecked_transaction()?;
+    let mut by_book: BTreeMap<i64, Vec<File>> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT book_id, path, format, file_size, mtime, fingerprint FROM book_files
+             WHERE book_id IN (SELECT book_id FROM book_files GROUP BY book_id HAVING COUNT(*) > 1)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            by_book.entry(row.get(0)?).or_default().push(File {
+                path: row.get(1)?,
+                format: row.get(2)?,
+                file_size: row.get(3)?,
+                mtime: row.get(4)?,
+                fingerprint: row.get(5)?,
+            });
+        }
+    }
+    let mut changes = Vec::new();
+    for (book_id, files) in by_book {
+        let Some(chosen) = choose(&files, order) else {
+            continue;
+        };
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT epub_path FROM books WHERE id = ?1",
+                [book_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else { continue };
+        if current == chosen.path {
+            continue;
+        }
+        tx.execute(
+            "UPDATE books SET epub_path = ?1, format = ?2, file_size = ?3, epub_mtime = ?4,
+                              fingerprint = ?5
+             WHERE id = ?6",
+            rusqlite::params![
+                chosen.path,
+                chosen.format,
+                chosen.file_size,
+                chosen.mtime,
+                chosen.fingerprint,
+                book_id
+            ],
+        )?;
+        changes.push(Change {
+            book_id,
+            old_path: current,
+            new_path: chosen.path.clone(),
+        });
+    }
+    // 代表が替わると、本ごとの記録 (お気に入り・評価・本棚・手で付けた状態) を寄せる先が替わる。
+    // 次の取り込みで、記録のファイルは書き換えずに、キャッシュだけ代表に寄せ直させる
+    if !changes.is_empty() {
+        crate::db::invalidate_reading_state(&tx)?;
+    }
+    tx.commit()?;
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, format: &str) -> File {
+        File {
+            path: path.into(),
+            format: format.into(),
+            file_size: 10,
+            mtime: 5,
+            fingerprint: None,
+        }
+    }
+
+    fn picked(files: &[File], order: &[Kind]) -> Option<String> {
+        choose(files, order).map(|f| f.path.clone())
+    }
+
+    #[test]
+    fn the_default_order_prefers_epub_then_comic_then_kindle_formats() {
+        let files = [
+            file("/b/x.pdf", "pdf"),
+            file("/b/x.mobi", "mobi"),
+            file("/b/x.azw3", "mobi"),
+            file("/b/x.kfx", "kfx"),
+            file("/b/x.epub", "epub"),
+        ];
+        assert_eq!(picked(&files, &DEFAULT_ORDER).unwrap(), "/b/x.epub");
+        assert_eq!(picked(&files[..4], &DEFAULT_ORDER).unwrap(), "/b/x.kfx");
+        assert_eq!(picked(&files[..3], &DEFAULT_ORDER).unwrap(), "/b/x.azw3");
+        assert_eq!(picked(&files[..2], &DEFAULT_ORDER).unwrap(), "/b/x.mobi");
+        assert_eq!(picked(&files[..1], &DEFAULT_ORDER).unwrap(), "/b/x.pdf");
+    }
+
+    #[test]
+    fn kepub_and_ibooks_rank_as_epub() {
+        let files = [file("/b/x.pdf", "pdf"), file("/b/x.kepub", "epub")];
+        assert_eq!(picked(&files, &DEFAULT_ORDER).unwrap(), "/b/x.kepub");
+    }
+
+    #[test]
+    fn the_same_kind_is_chosen_by_path_whatever_the_input_order() {
+        let a = file("/b/a.epub", "epub");
+        let b = file("/b/b.epub", "epub");
+        assert_eq!(
+            picked(&[a.clone(), b.clone()], &DEFAULT_ORDER).unwrap(),
+            "/b/a.epub"
+        );
+        assert_eq!(picked(&[b, a], &DEFAULT_ORDER).unwrap(), "/b/a.epub");
+    }
+
+    #[test]
+    fn a_custom_order_changes_the_choice_and_missing_kinds_come_last() {
+        let files = [file("/b/x.epub", "epub"), file("/b/x.pdf", "pdf")];
+        assert_eq!(
+            picked(&files, &[Kind::Pdf, Kind::Epub]).unwrap(),
+            "/b/x.pdf"
+        );
+        assert_eq!(picked(&files, &[Kind::Pdf]).unwrap(), "/b/x.pdf");
+        assert_eq!(picked(&files, &[Kind::Mobi]).unwrap(), "/b/x.epub");
+    }
+
+    #[test]
+    fn files_of_an_unknown_format_are_never_chosen() {
+        let files = [file("/b/x.zzz", "zzz")];
+        assert_eq!(picked(&files, &DEFAULT_ORDER), None);
+    }
+
+    fn book(conn: &Connection, path: &str, epub_path: &str, format: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO books (path, epub_path, format, file_size, epub_mtime, title)
+             VALUES (?1, ?2, ?3, 10, 5, 't')",
+            rusqlite::params![path, epub_path, format],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn add_file(conn: &Connection, book_id: i64, path: &str, format: &str) {
+        conn.execute(
+            "INSERT INTO book_files (path, book_id, format, file_size, mtime)
+             VALUES (?1, ?2, ?3, 20, 7)",
+            rusqlite::params![path, book_id, format],
+        )
+        .unwrap();
+    }
+
+    fn primary(conn: &Connection, id: i64) -> (String, String, i64, i64) {
+        conn.query_row(
+            "SELECT epub_path, format, file_size, epub_mtime FROM books WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    fn files_of(conn: &Connection, id: i64) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT path FROM book_files WHERE book_id = ?1 ORDER BY path")
+            .unwrap();
+        stmt.query_map([id], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn a_book_row_keeps_its_single_file_row_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        assert_eq!(files_of(&conn, id), ["/lib/a/a.epub"]);
+        conn.execute(
+            "UPDATE books SET epub_path = '/lib/a/a.cbz', format = 'cbz', fingerprint = 'v1:x' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(files_of(&conn, id), ["/lib/a/a.cbz"]);
+        let fingerprint: Option<String> = conn
+            .query_row(
+                "SELECT fingerprint FROM book_files WHERE book_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fingerprint.as_deref(), Some("v1:x"));
+        conn.execute("DELETE FROM books WHERE id = ?1", [id])
+            .unwrap();
+        assert!(files_of(&conn, id).is_empty());
+    }
+
+    #[test]
+    fn reselecting_moves_the_primary_and_reports_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        add_file(&conn, id, "/lib/a/a.mobi", "mobi");
+        let single = book(&conn, "/lib/b", "/lib/b/b.pdf", "pdf");
+
+        // 既定の順なら EPUB のまま。何も替わらない
+        assert!(reselect_primaries(&conn, &DEFAULT_ORDER)
+            .unwrap()
+            .is_empty());
+
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('reading_state_mtime', 'x')",
+            [],
+        )
+        .unwrap();
+        let order = [Kind::Mobi, Kind::Epub];
+        let changes = reselect_primaries(&conn, &order).unwrap();
+        assert_eq!(
+            changes,
+            [Change {
+                book_id: id,
+                old_path: "/lib/a/a.epub".into(),
+                new_path: "/lib/a/a.mobi".into()
+            }]
+        );
+        assert_eq!(
+            primary(&conn, id),
+            ("/lib/a/a.mobi".into(), "mobi".into(), 20, 7)
+        );
+        // どのファイルの行も消えない。1 つしかない本は触らない
+        assert_eq!(files_of(&conn, id), ["/lib/a/a.epub", "/lib/a/a.mobi"]);
+        assert_eq!(primary(&conn, single).0, "/lib/b/b.pdf");
+
+        // 代表が替わったので、記録の取り込みをやり直させる印が消えている
+        let stamps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'reading_state_mtime'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamps, 0);
+        // 戻すと元の代表に戻る (優先を切り替えて戻しても、ファイルの行は増えも減りもしない)
+        let back = reselect_primaries(&conn, &DEFAULT_ORDER).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(primary(&conn, id).0, "/lib/a/a.epub");
+        assert_eq!(files_of(&conn, id).len(), 2);
+    }
+
+    /// 読書の進みと読了は、代表のファイルの位置だけを出す。代表が替わると、新しい代表の位置になる
+    #[test]
+    fn the_reading_progress_is_the_primary_files_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        add_file(&conn, id, "/lib/a/a.mobi", "mobi");
+        conn.execute(
+            "INSERT INTO reading_state (epub_path, progress, finished, last_read_at)
+             VALUES ('/lib/a/a.mobi', 1.0, 1, '2026-01-02T00:00:00.000Z'),
+                    ('/lib/a/a.epub', 0.25, 0, '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let reading = |conn: &Connection| {
+            crate::library::get_book(conn, id)
+                .unwrap()
+                .unwrap()
+                .summary
+                .reading
+        };
+        let shown = reading(&conn).unwrap();
+        assert_eq!((shown.progress, shown.finished), (0.25, false));
+
+        reselect_primaries(&conn, &[Kind::Mobi, Kind::Epub]).unwrap();
+        let shown = reading(&conn).unwrap();
+        assert_eq!((shown.progress, shown.finished), (1.0, true));
+    }
+
+    #[test]
+    fn a_changed_primary_file_updates_only_its_own_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        add_file(&conn, id, "/lib/a/a.mobi", "mobi");
+        conn.execute(
+            "UPDATE books SET fingerprint = 'v1:e', file_size = 99 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let (epub_size, mobi_size): (i64, i64) = (
+            conn.query_row(
+                "SELECT file_size FROM book_files WHERE path = '/lib/a/a.epub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT file_size FROM book_files WHERE path = '/lib/a/a.mobi'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        );
+        assert_eq!((epub_size, mobi_size), (99, 20));
+    }
+}

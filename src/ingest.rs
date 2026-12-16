@@ -104,7 +104,12 @@ pub(crate) fn ingest_reading_state_for(
             reading_history::load(&state.reading_history_file)
         }
     };
-    reading_history::apply(&mut snapshot, &history);
+    // 本のどのファイルの控えも、その本の控えとして、代表のファイルに寄せて重ねる (控えのファイルは
+    // 書き換えない)
+    match moved_books::viewed_by_representative(&shelf, &history) {
+        Some(viewed) => reading_history::apply(&mut snapshot, &viewed),
+        None => reading_history::apply(&mut snapshot, &history),
+    }
     // 手で付けた状態は、Reader を使っていなくても効く
     let marks = match reading_marks::load_for_update(marks_file) {
         Ok(mut marks) => {
@@ -123,7 +128,10 @@ pub(crate) fn ingest_reading_state_for(
             reading_marks::load(marks_file)
         }
     };
-    reading_marks::apply(&mut snapshot, &marks);
+    match moved_books::viewed_by_representative(&shelf, &marks) {
+        Some(viewed) => reading_marks::apply(&mut snapshot, &viewed),
+        None => reading_marks::apply(&mut snapshot, &marks),
+    }
 
     let cache_current =
         organization::cache_matches(&conn, organization_stamp.as_deref()).map_err(internal)?;

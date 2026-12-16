@@ -153,6 +153,17 @@ pub(crate) fn relink(
     })
 }
 
+/// 本棚に、代表でないファイルがあるか (同じ本が複数のファイルを持っているか)
+fn has_other_files(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM book_files
+                        JOIN books ON books.id = book_files.book_id
+                        WHERE book_files.path <> books.epub_path)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// キャッシュが元の正本と一致しているときは、変更した行だけを同じトランザクションで更新する。
 /// スキャンや別のライブラリの変更などで一致しない場合は、正本から作り直す。
 fn update_cache(
@@ -161,6 +172,11 @@ fn update_cache(
     stamp: Option<&str>,
     changed: Option<Changed>,
 ) -> rusqlite::Result<()> {
+    // 本が複数のファイルを持つときは、どのファイルの記録もその本の記録として読み、代表の
+    // ファイルに寄せて入れる。1 冊ぶんの行を作るには同じ本のほかの記録も要るので、差分ではなく
+    // 作り直す (記録のファイルは書き換えない)
+    let with_other_files = has_other_files(conn)?;
+    let changed = if with_other_files { None } else { changed };
     let tx = conn.unchecked_transaction()?;
     if changed.is_none() {
         tx.execute_batch(
@@ -216,29 +232,52 @@ fn update_cache(
         )?;
         let mut membership =
             tx.prepare("INSERT INTO collection_books (collection_id, epub_path) VALUES (?1, ?2)")?;
-        for path in books {
+        // 本ごとの記録の鍵。代表のファイルの鍵が先、残りはパスの昇順 (記録の並びに依らない)
+        let mut keys_by_book: Vec<(String, Vec<&String>)> = Vec::new();
+        if with_other_files {
+            let mut grouped: std::collections::BTreeMap<String, Vec<&String>> =
+                std::collections::BTreeMap::new();
+            for path in books {
+                let target =
+                    moved_books::representative_of(&tx, path).unwrap_or_else(|| path.clone());
+                grouped.entry(target).or_default().push(path);
+            }
+            for (target, mut keys) in grouped {
+                keys.sort_by(|a, b| ((*a != &target), a).cmp(&((*b != &target), b)));
+                keys_by_book.push((target, keys));
+            }
+        } else {
+            keys_by_book.extend(books.map(|path| (path.clone(), vec![path])));
+        }
+        for (path, keys) in &keys_by_book {
             if changed.is_some() {
                 clear_book.execute([path])?;
                 clear_memberships.execute([path])?;
             }
-            let changes = &records.books[path].changes;
-            let favorite = changes
-                .favorite
-                .as_ref()
-                .and_then(|change| change.value)
-                .unwrap_or(false);
-            let rating = changes.rating.as_ref().and_then(|change| change.value);
-            let joined = changes.memberships.iter().filter(|(id, change)| {
-                change.value == Some(true)
-                    && records
-                        .collections
-                        .get(*id)
-                        .is_some_and(|collection| collection.value.is_some())
-            });
-            if (favorite || rating.is_some() || joined.clone().next().is_some())
+            let mut favorite = false;
+            let mut rating = None;
+            let mut joined_ids: BTreeSet<&String> = BTreeSet::new();
+            for key in keys {
+                let changes = &records.books[*key].changes;
+                favorite |= changes
+                    .favorite
+                    .as_ref()
+                    .and_then(|change| change.value)
+                    .unwrap_or(false);
+                rating = rating.or(changes.rating.as_ref().and_then(|change| change.value));
+                joined_ids.extend(changes.memberships.iter().filter_map(|(id, change)| {
+                    (change.value == Some(true)
+                        && records
+                            .collections
+                            .get(id)
+                            .is_some_and(|collection| collection.value.is_some()))
+                    .then_some(id)
+                }));
+            }
+            if (favorite || rating.is_some() || !joined_ids.is_empty())
                 && book.execute(params![path, favorite, rating])? > 0
             {
-                for (id, _) in joined {
+                for id in joined_ids {
                     membership.execute(params![id, path])?;
                 }
             }
@@ -595,6 +634,46 @@ mod tests {
         let conn = lib.reader().unwrap();
         assert_eq!(for_book(&conn, alpha).unwrap().rating, Some(5));
         assert_eq!(for_book(&conn, beta).unwrap().rating, Some(4));
+    }
+
+    /// 優先を変えて代表が替わっても、前の代表のファイルに付けた記録は、その本の記録として効く。
+    /// 記録のファイル (共有される正本) は書き換えない
+    #[test]
+    fn a_record_of_a_file_that_is_no_longer_the_primary_still_belongs_to_the_book() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let lib = env.state.library();
+        edit(&env.state, &lib, Edit::ToggleFavorite(id)).unwrap();
+        edit(&env.state, &lib, Edit::Rating(id, Some(4))).unwrap();
+        let epub = env.epub("Alpha");
+        let mobi = epub.replace(".epub", ".mobi");
+        {
+            let conn = lib.ingest_db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_files (path, book_id, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', 5, 1)",
+                params![mobi, id],
+            )
+            .unwrap();
+            let changes = crate::book_files::reselect_primaries(
+                &conn,
+                &[crate::book_files::Kind::Mobi, crate::book_files::Kind::Epub],
+            )
+            .unwrap();
+            assert_eq!(changes.len(), 1);
+        }
+        crate::ingest_reading_state(&env.state).unwrap();
+
+        let detail = for_book(&lib.reader().unwrap(), id).unwrap();
+        assert!(detail.favorite);
+        assert_eq!(detail.rating, Some(4));
+        let file = env.state.data_dir().join(storage::FILE_NAME);
+        let records = storage::load_for_update(&file).unwrap();
+        assert!(records.books.contains_key(&epub));
+        assert!(!records.books.contains_key(&mobi));
     }
 
     #[test]

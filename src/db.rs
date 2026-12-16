@@ -1,7 +1,8 @@
 //! キャッシュ用の SQLite データベース。
 //!
 //! このデータベースはライブラリを走査して作り直せる純粋なキャッシュなので、
-//! スキーマが変わったときは移行せず作り直す。
+//! スキーマが変わったときは移行せず作り直す。ただし、本のファイルを `book_files` に分けた
+//! 版 (19) へは、全冊の読み直しを避けるため、18 から作り直さずに移す (`MIGRATED_FROM`)。
 
 use std::path::Path;
 
@@ -10,8 +11,59 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::series;
 
-/// スキーマのバージョン。変えたら既存のキャッシュは作り直される
-const SCHEMA_VERSION: i64 = 18;
+/// スキーマのバージョン。変えたら既存のキャッシュは作り直される (`MIGRATED_FROM` を除く)
+const SCHEMA_VERSION: i64 = 19;
+
+/// この版のキャッシュは、作り直さずに今の版へ移す。`books` の行は残し、`book_files` を足す。
+/// 0.3.0 の公開までに足す列や表は、この移行に足して 19 のままにする
+const MIGRATED_FROM: i64 = 18;
+
+/// 本のファイル。1 冊 (`books` の 1 行) が複数のファイルを持てる。`books.epub_path` とその形式・
+/// 大きさ・更新時刻・指紋は、代表のファイルの値で、ここの同じファイルの行と同じ値を持つ。
+/// 代表を選び直しても、一覧の問い合わせは `books` だけを読めばよい。
+///
+/// 1 つだけのファイルを持つ本の行は、`books` の挿入・更新・削除に合わせてトリガーが保つ。
+/// 複数のファイルを持つ本の行は、`book_files` を直接書く側 (走査・代表の選び直し) が保つ
+const BOOK_FILES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS book_files (
+      path TEXT PRIMARY KEY,
+      book_id INTEGER NOT NULL,
+      -- 'epub'・'cbz'・'txt'・'mobi'・'kfx'・'pdf'・'cbt' (scanner::Format::as_str)
+      format TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      -- books.epub_mtime と同じ (ミリ秒)
+      mtime INTEGER NOT NULL DEFAULT 0,
+      fingerprint TEXT
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_book_files_book ON book_files(book_id);
+
+    CREATE TRIGGER IF NOT EXISTS book_files_ai AFTER INSERT ON books BEGIN
+      INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
+      VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
+    END;
+    CREATE TRIGGER IF NOT EXISTS book_files_ad AFTER DELETE ON books BEGIN
+      DELETE FROM book_files WHERE book_id = OLD.id;
+    END;
+    -- ファイルが 1 つの本は、代表のファイルが替わっても行を入れ替えるだけでよい
+    CREATE TRIGGER IF NOT EXISTS book_files_au_single
+    AFTER UPDATE OF epub_path, format, file_size, epub_mtime, fingerprint ON books
+    WHEN (SELECT COUNT(*) FROM book_files WHERE book_id = NEW.id) <= 1 BEGIN
+      DELETE FROM book_files WHERE book_id = NEW.id;
+      INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
+      VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
+    END;
+    -- ファイルが複数ある本は、代表を選び直すときにも books が書き換わる。そのときは行に
+    -- 触らず、同じ代表のファイルの値が変わったときだけ、その行を合わせる
+    CREATE TRIGGER IF NOT EXISTS book_files_au_multi
+    AFTER UPDATE OF format, file_size, epub_mtime, fingerprint ON books
+    WHEN OLD.epub_path = NEW.epub_path
+         AND (SELECT COUNT(*) FROM book_files WHERE book_id = NEW.id) > 1 BEGIN
+      UPDATE book_files
+      SET format = NEW.format, file_size = NEW.file_size, mtime = NEW.epub_mtime,
+          fingerprint = NEW.fingerprint
+      WHERE path = NEW.epub_path;
+    END;
+";
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS books (
@@ -430,8 +482,20 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
+    if current == MIGRATED_FROM {
+        // 作り直さずに移す。books の行はそのまま残し、1 冊 1 ファイルとして book_files を作る。
+        // 全冊を読み直さずに済む (2 万冊で数秒。NAS のライブラリでは読み直しは数十分以上)
+        tx.execute_batch(BOOK_FILES_SCHEMA)?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
+             SELECT epub_path, id, format, file_size, epub_mtime, fingerprint FROM books;",
+        )?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        return tx.commit();
+    }
     tx.execute_batch(
-        "DROP TABLE IF EXISTS annotations_fts;
+        "DROP TABLE IF EXISTS book_files;
+         DROP TABLE IF EXISTS annotations_fts;
          DROP TABLE IF EXISTS annotations;
          DROP TABLE IF EXISTS annotation_books;
          DROP TABLE IF EXISTS annotation_links;
@@ -449,6 +513,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          DROP TABLE IF EXISTS meta;",
     )?;
     tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(BOOK_FILES_SCHEMA)?;
     tx.execute_batch(DESCRIPTION_TRIGGER)?;
     tx.execute_batch(FTS_TRIGGERS)?;
     tx.execute_batch(ANNOTATION_TRIGGERS)?;
@@ -1158,7 +1223,7 @@ mod tests {
     fn a_cache_of_another_schema_version_is_rebuilt() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.db");
-        for other in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        for other in [SCHEMA_VERSION - 2, SCHEMA_VERSION + 1] {
             let conn = open(&file).unwrap();
             insert(&conn, "/lib/a", "吾輩は猫である");
             conn.execute_batch(&format!("PRAGMA user_version = {other}"))
@@ -1174,6 +1239,172 @@ mod tests {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
+        }
+    }
+
+    /// 18 の形 (book_files が無い) のキャッシュを作る
+    fn make_v18(file: &std::path::Path) -> Connection {
+        let conn = open(file).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER book_files_ai; DROP TRIGGER book_files_ad;
+             DROP TRIGGER book_files_au_single; DROP TRIGGER book_files_au_multi;
+             DROP TABLE book_files;
+             PRAGMA user_version = 18;",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// 18 のキャッシュは作り直さずに移す。本の行はそのまま残り、book_files ができる。
+    /// 全冊を読み直さずに済ませるため
+    #[test]
+    fn a_version_18_cache_is_migrated_without_losing_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let conn = make_v18(&file);
+        conn.execute(
+            "INSERT INTO books (path, epub_path, format, file_size, epub_mtime, fingerprint, title)
+             VALUES ('/lib/a', '/lib/a/a.epub', 'epub', 11, 22, 'v1:fp', '吾輩は猫である'),
+                    ('/lib/b.cbz', '/lib/b.cbz', 'cbz', 33, 44, NULL, 'B')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = open(&file).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let titles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM books WHERE title <> ''", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(titles, 2);
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, format, file_size, mtime, fingerprint FROM book_files ORDER BY path",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, i64, i64, Option<String>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "/lib/a/a.epub".into(),
+                    "epub".into(),
+                    11,
+                    22,
+                    Some("v1:fp".into())
+                ),
+                ("/lib/b.cbz".into(), "cbz".into(), 33, 44, None),
+            ]
+        );
+        // 移したあとの books の挿入・削除にも、トリガーが効く
+        conn.execute("DELETE FROM books WHERE path = '/lib/b.cbz'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    /// 測定用 (`scripts/measure/` ではなく、`cargo test --release -- --ignored measure_` で使う)。
+    /// `HAYATE_MEASURE_DB` の場所に、18 の形で 2 万冊ぶんの合成のキャッシュを作る。本のデータは
+    /// リポジトリに入れず、題名・著者・パスは連番から作る
+    #[test]
+    #[ignore]
+    fn measure_make_v18_cache() {
+        let file = std::path::PathBuf::from(std::env::var("HAYATE_MEASURE_DB").unwrap());
+        let _ = std::fs::remove_file(&file);
+        let conn = make_v18(&file);
+        let books: i64 = std::env::var("HAYATE_MEASURE_BOOKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO books (path, epub_path, format, title, authors, publisher,
+                                        file_size, epub_mtime, fingerprint, tags)
+                     VALUES (?1, ?2, ?3, ?4, ?5, '出版社', ?6, ?7, ?8, 'タグ')",
+                )
+                .unwrap();
+            for n in 0..books {
+                let (dir, format, ext) = match n % 4 {
+                    0 => (true, "epub", "epub"),
+                    1 => (false, "cbz", "cbz"),
+                    2 => (true, "epub", "epub"),
+                    _ => (false, "txt", "txt"),
+                };
+                let folder = format!("/lib/{:03}/book-{n}", n % 500);
+                let file_path = format!("{folder}/book-{n}.{ext}");
+                let path = if dir { folder } else { file_path.clone() };
+                stmt.execute(rusqlite::params![
+                    path,
+                    file_path,
+                    format,
+                    format!("題名 {n}"),
+                    format!("著者 {}", n % 700),
+                    1_000_000 + n,
+                    1_700_000_000_000i64 + n,
+                    if n % 3 == 0 {
+                        Some(format!("v1:{n:016x}"))
+                    } else {
+                        None
+                    },
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// 測定用。作ってある 18 の形のキャッシュを開いて、19 への移行にかかる時間と、プロセスの
+    /// 最大の RSS (VmHWM) を出す
+    #[test]
+    #[ignore]
+    fn measure_migrate_v18_cache() {
+        let file = std::path::PathBuf::from(std::env::var("HAYATE_MEASURE_DB").unwrap());
+        let started = std::time::Instant::now();
+        let conn = open(&file).unwrap();
+        let elapsed = started.elapsed();
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+            .unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let hwm = status
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap_or("");
+        println!(
+            "MEASURE migrate_ms={} files={files} {hwm}",
+            elapsed.as_millis()
+        );
+    }
+
+    /// 移したあとに開き直しても、もう一度は移さない (行が増えない)
+    #[test]
+    fn the_migration_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let conn = make_v18(&file);
+        insert(&conn, "/lib/a", "A");
+        drop(conn);
+        for _ in 0..2 {
+            let conn = open(&file).unwrap();
+            let files: i64 = conn
+                .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(files, 1);
         }
     }
 
