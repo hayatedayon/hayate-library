@@ -18,7 +18,7 @@ import { after, afterEach, before, beforeEach, describe, test } from "node:test"
 
 import { DATA_HOME, EXPORT_DIR, FAKE_FILE_MANAGER_LOG, FIXTURE_LIBRARY, RUN_DIR, connectApp, startApp, stopApp } from "../scripts/agent/app.js";
 import { countColor, decodePng } from "../scripts/agent/png.js";
-import { FIXTURE_AUTHOR_COUNT, FIXTURE_BOOKS, SHARED_DIR, createCreatorsLibrary, createZipLibrary, fingerprint, nameHash } from "../scripts/agent/fixtures.js";
+import { FIXTURE_AUTHOR_COUNT, FIXTURE_BOOKS, SHARED_DIR, createCreatorsLibrary, createFormatsLibrary, createZipLibrary, fingerprint, nameHash } from "../scripts/agent/fixtures.js";
 
 /** @type {import("../scripts/agent/mcp.js").Session} */
 let app;
@@ -1642,12 +1642,15 @@ describe("more than one library", () => {
     await app.click({ type: "AppButton", label: "設定" });
     await selectSettingsTab("ライブラリ");
     await app.waitFor(async () => (await app.findAll({ label: "ライブラリの名前", role: "TextInput" })).length > 0);
+    await app.scroll({ type: "SettingsDialog" }, 2000);
     await app.waitFor(async () => {
-      await app.scroll({ type: "SettingsDialog" }, 2000);
-      return (
+      // 場所の欄より下に「先に出す形式」の項があるので、いちばん下では場所の欄が見えない。
+      // 見えるまで少しずつ戻す
+      const found =
         (await app.findAll({ label: "ライブラリの場所", role: "TextInput" })).length === 1 &&
-        (await app.texts("SettingsDialog")).includes("表示中")
-      );
+        (await app.texts("SettingsDialog")).includes("表示中");
+      if (!found) await app.scroll({ type: "SettingsDialog" }, -120);
+      return found;
     });
   }
 
@@ -1746,6 +1749,128 @@ describe("more than one library", () => {
     assert.ok(texts.includes("形式: コミック (CBZ)"));
     await closeDetails();
     assert.ok(!(await cardTitles()).includes("凡例のない作品"));
+
+    // 次のテストのために、登録から外して元のライブラリに戻る
+    await openSettings();
+    await app.click({ type: "AppButton", label: "登録から外す" }, 1);
+    await app.waitFor(async () => (await app.findAll({ type: "AppButton", label: "登録から外す" })).length === 1);
+    await closeSettings();
+    await waitForCards(FIXTURE_BOOKS.length);
+  });
+
+  test("lists a book in the format that comes first in the settings, and the other formats in the details", async () => {
+    const formats = path.join(RUN_DIR, "fixtures", "formats-library");
+    rmSync(formats, { recursive: true, force: true });
+    createFormatsLibrary(formats);
+    const settingsFile = path.join(APP_DIR, "settings.json");
+
+    await openSettings();
+    await app.fill({ label: "ライブラリの場所", role: "TextInput" }, formats);
+    await app.click({ type: "AppButton", label: "ライブラリを追加" });
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0, { timeoutMs: 15_000 });
+    await waitForValue(async () => await cardTitles(), ["二つの形式"], 30_000);
+
+    // 既定の順は EPUB が先。EPUB が一覧に出て、詳細には、ほかの形式が優先の順に並ぶ
+    // (MOBI 系は .mobi → .azw → .prc の順、そのあとに PDF)
+    const others = (value) => value.filter((text) => /^(EPUB|MOBI|PDF)\s+book\./.test(text)).map((text) => text.replace(/\s+/g, " "));
+    // 詳細も、見えている部分しか要素に出ない。ほかの形式が見えるところまで、上から少しずつ下げる
+    async function detailTexts() {
+      let found = [];
+      await app.scroll({ type: "BookDialog" }, -10_000);
+      try {
+        await app.waitFor(async () => {
+          found = await app.texts("BookDialog");
+          if (found.includes("ほかの形式") && others(found).length === 3) return true;
+          await app.scroll({ type: "BookDialog" }, 100);
+          return false;
+        });
+      } catch (error) {
+        throw new Error(`ほかの形式が見えません: ${JSON.stringify(found)}`, { cause: error });
+      }
+      return found;
+    }
+    await openDetails("二つの形式");
+    assert.ok((await app.texts("BookDialog")).includes("形式: EPUB"));
+    let texts = await detailTexts();
+    assert.ok(texts.includes("ほかの形式"));
+    assert.deepEqual(others(texts), ["MOBI book.mobi", "MOBI book.azw", "PDF book.pdf"]);
+    await closeDetails();
+
+    // 設定の一覧は、見えている部分しか要素に出ない。ボタンが一覧の枠に全部入るところまでスクロールして
+    // 押す。要素は枠から少しはみ出しただけでも出るが、その真ん中を押すと、枠の外 (窓の後ろの暗い覆い)
+    // を押して設定が閉じる。ライブラリの場所が長いと、行が折り返して下がり、はみ出して出る
+    async function pressInSettings(label) {
+      await app.scroll({ type: "SettingsDialog" }, -10_000);
+      await app.waitFor(async () => {
+        const view = (await app.elements("SettingsDialog")).find((e) => e.types.includes("ScrollView"));
+        const [button] = await app.findAll({ type: "AppButton", label });
+        if (view && button && button.y >= view.y && button.y + button.height <= view.y + view.height) return true;
+        await app.scroll({ type: "SettingsDialog" }, 150);
+        return false;
+      });
+      await app.click({ type: "AppButton", label });
+    }
+    async function openFormatSettings() {
+      await app.click({ type: "AppButton", label: "設定" });
+      await selectSettingsTab("ライブラリ");
+      await app.waitFor(async () => (await app.texts("SettingsDialog")).includes("表示中"));
+    }
+    async function savedSettings() {
+      return JSON.parse(readFileSync(settingsFile, "utf8"));
+    }
+
+    // MOBI を、EPUB より先にする (4 つ上へ)。設定を閉じたときに、一覧の代表が替わる。ほかの形式は、
+    // 項目の順 (MOBI 系が先) のままに並ぶ
+    await openFormatSettings();
+    // 1 つ動かしたあとは、焦点が動かした項目のボタンにある。続きはキーボードの Enter だけで動かせる
+    await pressInSettings("MOBI を上へ");
+    await app.waitFor(async () => (await savedSettings()).formatOrder?.indexOf("mobi") === 3);
+    for (let i = 2; i >= 0; i -= 1) {
+      await app.press("Enter");
+      await app.waitFor(async () => (await savedSettings()).formatOrder?.indexOf("mobi") === i);
+    }
+    assert.equal((await savedSettings()).version, 1);
+    await app.press("Escape");
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+    await openDetails("二つの形式");
+    await app.waitFor(async () => (await app.texts("BookDialog")).includes("形式: MOBI"));
+    texts = await detailTexts();
+    assert.deepEqual(others(texts), ["MOBI book.azw", "EPUB book.epub", "PDF book.pdf"]);
+    await closeDetails();
+
+    // MOBI の中の拡張子の順も変えられる。.azw を .mobi より先にする
+    await openFormatSettings();
+    await pressInSettings("MOBI の拡張子の順");
+    await pressInSettings(".azw を上へ");
+    await app.waitFor(async () => (await savedSettings()).extensionOrder?.mobi?.[0] === "azw");
+    // 拡張子の行も、焦点は動かした行にある (先頭に着いたので、使えるのは下へのボタン)。Enter で戻る
+    await app.press("Enter");
+    await app.waitFor(async () => (await savedSettings()).extensionOrder === undefined);
+    await app.click({ type: "AppButton", label: ".azw を上へ" });
+    await app.waitFor(async () => (await savedSettings()).extensionOrder?.mobi?.[0] === "azw");
+    await app.press("Escape");
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+    await openDetails("二つの形式");
+    await app.waitFor(async () => (await app.texts("BookDialog")).some((text) => /^MOBI\s+book\.mobi$/.test(text)));
+    texts = await detailTexts();
+    assert.deepEqual(others(texts), ["MOBI book.mobi", "EPUB book.epub", "PDF book.pdf"]);
+    await closeDetails();
+
+    // 元に戻す。既定の順に戻せば、設定ファイルから優先の欄も消える。ほかの設定 (ライブラリ) は残る
+    await openFormatSettings();
+    await pressInSettings("MOBI の拡張子の順");
+    await pressInSettings(".mobi を上へ");
+    for (let i = 0; i < 4; i += 1) await pressInSettings("MOBI を下へ");
+    await app.waitFor(async () => {
+      const saved = await savedSettings();
+      return saved.formatOrder === undefined && saved.extensionOrder === undefined;
+    });
+    assert.ok((await savedSettings()).libraries.length >= 2);
+    await app.press("Escape");
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
+    await openDetails("二つの形式");
+    await app.waitFor(async () => (await app.texts("BookDialog")).includes("形式: EPUB"));
+    await closeDetails();
 
     // 次のテストのために、登録から外して元のライブラリに戻る
     await openSettings();

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::book_files::{self, Priority};
 use crate::error::UserError;
 use crate::settings::{Library, LibrarySource};
 use crate::{
@@ -39,6 +40,37 @@ pub(crate) fn set_cache_thumbnails(state: &AppState, enabled: bool) -> CommandRe
     // 後で設定を当て直すので (use_library)、どちらかが新しいライブラリに今の設定を当てる
     state.library().thumbnails.set_enabled(enabled);
     Ok(())
+}
+
+/// 同じ本の複数のファイルから代表を選ぶ優先 (設定ファイルに保存したもの)
+pub(crate) fn get_format_priority(state: &AppState) -> Priority {
+    state.settings.format_priority()
+}
+
+/// 優先を保存する。代表の選び直しは、画面を閉じるときに 1 回だけ ([`apply_format_priority`])
+pub(crate) fn set_format_priority(state: &AppState, priority: &Priority) -> CommandResult<()> {
+    state
+        .settings
+        .save_format_priority(priority)
+        .map_err(internal)
+}
+
+/// 保存した優先で、今のライブラリの本の代表を選び直す。DB の中だけで済み (フォルダは読まない)、
+/// 前に選び直したときと同じ優先なら何もしない。代表が替わった本の数を返す
+pub(crate) fn apply_format_priority(state: &AppState) -> CommandResult<usize> {
+    let library = state.library();
+    apply_priority_to(state, &library)
+}
+
+pub(crate) fn apply_priority_to(
+    state: &AppState,
+    library: &crate::OpenLibrary,
+) -> CommandResult<usize> {
+    let priority = state.settings.format_priority();
+    let conn = library.ingest_db.lock().map_err(internal)?;
+    book_files::apply_priority(&conn, &priority)
+        .map(|changes| changes.len())
+        .map_err(internal)
 }
 
 pub(crate) struct SaveResult {
@@ -219,7 +251,113 @@ mod tests {
     use crate::library::QueryParams;
     use crate::reading_marks::Status as Mark;
     use crate::test_support::{add_book, Env};
-    use crate::{get_stats, list_books, scan_library, set_reading_mark};
+    use crate::{get_book, get_book_view, get_stats, list_books, scan_library, set_reading_mark};
+    use rusqlite::OptionalExtension;
+
+    /// 優先を保存して選び直すと、フォルダを読み直さずに代表が替わる。詳細の「ほかの形式」は、
+    /// 代表でないファイルを優先の順に出し、読書状態のキャッシュは無効になる。同じ優先で選び直しても、
+    /// 走査し直しても、何も替わらない
+    #[test]
+    fn changing_the_priority_changes_the_primary_and_the_other_formats() {
+        use crate::book_files::{Kind, Priority};
+        let env = Env::new();
+        let root = env.library("Books");
+        let epub = add_book(&root, "Alpha", None);
+        fs::write(epub.with_extension("mobi"), b"mobi").unwrap();
+        fs::write(epub.with_extension("pdf"), b"%PDF-1.4").unwrap();
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        // 画面が読むのは get_book_view。get_book (コマンド) も同じ並びを返す
+        let other = |env: &Env| -> Vec<(String, String)> {
+            let names = |files: Vec<crate::book_files::OtherFile>| -> Vec<(String, String)> {
+                files
+                    .into_iter()
+                    .map(|file| (file.format.to_string(), file.name))
+                    .collect()
+            };
+            let from_view = names(get_book_view(&env.state, id).unwrap().book.other_files);
+            assert_eq!(
+                from_view,
+                names(get_book(&env.state, id).unwrap().other_files)
+            );
+            from_view
+        };
+        let format = |env: &Env| get_book(&env.state, id).unwrap().summary.format;
+        assert_eq!(format(&env).as_str(), "epub");
+        assert_eq!(
+            other(&env),
+            [
+                ("MOBI".to_string(), "book.mobi".to_string()),
+                ("PDF".to_string(), "book.pdf".to_string())
+            ]
+        );
+        // 何も変えなければ、選び直しは何もしない
+        assert_eq!(apply_format_priority(&env.state).unwrap(), 0);
+
+        // 読書状態を取り込んだ印があるとき、代表が替わると無効になる
+        env.state
+            .library()
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('reading_state_mtime', 'x')",
+                [],
+            )
+            .unwrap();
+        set_format_priority(
+            &env.state,
+            &Priority::with_kinds(&[Kind::Pdf, Kind::Epub, Kind::Mobi]),
+        )
+        .unwrap();
+        assert_eq!(get_format_priority(&env.state).kinds[0], Kind::Pdf);
+        assert_eq!(apply_format_priority(&env.state).unwrap(), 1);
+        assert_eq!(format(&env).as_str(), "pdf");
+        assert_eq!(
+            other(&env),
+            [
+                ("EPUB".to_string(), "book.epub".to_string()),
+                ("MOBI".to_string(), "book.mobi".to_string())
+            ]
+        );
+        let stamp: Option<String> = env
+            .state
+            .library()
+            .ingest_db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'reading_state_mtime'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(stamp, None);
+        assert_eq!(apply_format_priority(&env.state).unwrap(), 0);
+        // 走査し直しても、フォルダは読み直さず、代表も元に戻らない
+        let again = env.rescan();
+        assert_eq!((again.updated, again.skipped), (0, 1));
+        assert_eq!(format(&env).as_str(), "pdf");
+
+        // 既定に戻せば、EPUB に戻る
+        set_format_priority(&env.state, &Priority::default()).unwrap();
+        assert_eq!(apply_format_priority(&env.state).unwrap(), 1);
+        assert_eq!(format(&env).as_str(), "epub");
+    }
+
+    /// 設定を保存できなければ、優先は変わらない (設定ファイルが読めなかったとき)
+    #[test]
+    fn a_priority_that_could_not_be_saved_is_not_applied() {
+        use crate::book_files::{Kind, Priority};
+        let env = Env::new();
+        let file = env.state.data_dir().join("settings.json");
+        fs::create_dir_all(&file).unwrap();
+        // settings.json の場所がフォルダ: 書けない
+        let result = set_format_priority(&env.state, &Priority::with_kinds(&[Kind::Pdf]));
+        assert!(result.is_err());
+        assert_eq!(get_format_priority(&env.state), Priority::default());
+    }
 
     #[test]
     fn a_library_is_listed_once_it_is_added_and_scanned() {

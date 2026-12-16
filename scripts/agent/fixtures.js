@@ -431,6 +431,46 @@ export function createCreatorsLibrary(root) {
   writeFileSync(path.join(dir, "cover.png"), cover);
 }
 
+/**
+ * 同じ本の複数の形式を置いたライブラリを root に作る (FIXTURE_BOOKS には入れない。冊数を当てにする
+ * テストが変わるため)。metadata.opf のある本のフォルダに EPUB・MOBI・PDF が 1 つずつ。
+ * 優先の設定で、一覧に出る形式が替わる。MOBI と PDF は中身を読まないので、先頭の数バイトだけの見本
+ * @param {string} root
+ */
+export function createFormatsLibrary(root) {
+  const dir = path.join(root, "夏目漱石", "二つの形式 (1)");
+  mkdirSync(dir, { recursive: true });
+  const cover = png(120, 180, [60, 90, 120]);
+  writeFileSync(
+    path.join(dir, "book.epub"),
+    epub({
+      identifier: "urn:uuid:hayate-fixture-formats-1",
+      title: "二つの形式",
+      author: "夏目漱石",
+      language: "ja",
+      chapters: [{ title: "序", body: "<p>二つの形式</p>" }],
+      cover,
+    }),
+  );
+  // 先頭の印だけを持つ見本 (MOBI は 60 バイト目から BOOKMOBI)
+  writeFileSync(path.join(dir, "book.mobi"), Buffer.concat([Buffer.alloc(60), Buffer.from("BOOKMOBI")]));
+  writeFileSync(path.join(dir, "book.azw"), Buffer.concat([Buffer.alloc(60), Buffer.from("BOOKMOBI"), Buffer.from("x")]));
+  writeFileSync(path.join(dir, "book.pdf"), "%PDF-1.4\n%%EOF\n");
+  writeFileSync(
+    path.join(dir, "metadata.opf"),
+    `<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier opf:scheme="uuid" id="uuid_id">hayate-fixture-formats-1</dc:identifier>
+    <dc:title>二つの形式</dc:title>
+    <dc:creator opf:role="aut">夏目漱石</dc:creator>
+    <dc:language>jpn</dc:language>
+  </metadata>
+</package>`,
+  );
+  writeFileSync(path.join(dir, "cover.png"), cover);
+}
+
 /** Reader は記録の見出しに fs::canonicalize したパスを使う。Windows ではそれが \\?\C:\… の形になる */
 function readerKey(file) {
   return process.platform === "win32" && !file.startsWith("\\\\") ? `\\\\?\\${file}` : file;

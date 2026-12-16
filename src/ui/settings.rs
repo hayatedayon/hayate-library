@@ -16,9 +16,10 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::version_report;
 use super::{
-    background, error_status, no_status, status, Controller, LibraryEntry, LicenseChunk, Messages,
-    Prefs, StatusKind, Theme,
+    background, error_status, no_status, status, Controller, FormatItem, LibraryEntry,
+    LicenseChunk, Messages, Prefs, StatusKind, Theme,
 };
+use crate::book_files::Priority;
 use crate::settings::LibrarySource;
 use crate::SettingsView;
 
@@ -33,6 +34,10 @@ pub struct SettingsState {
     /// 読み込んだライセンスの条文 (はじめて開いたときに 1 回だけ読む)
     licenses: Option<Vec<LicenseChunk>>,
     generation: i32,
+    /// 優先の設定の、いま画面に出している順 (保存したもの)
+    priority: Priority,
+    /// 開いてから優先を変えた。閉じるときに、代表を 1 回だけ選び直す
+    priority_changed: bool,
 }
 
 impl Controller {
@@ -121,6 +126,18 @@ impl Controller {
             }
         });
         let c = this.clone();
+        prefs.on_format_moved(move |index, delta| {
+            if let Some(controller) = c() {
+                controller.move_format(index, delta);
+            }
+        });
+        let c = this.clone();
+        prefs.on_extension_moved(move |item, index, delta| {
+            if let Some(controller) = c() {
+                controller.move_extension(item, index, delta);
+            }
+        });
+        let c = this.clone();
         prefs.on_open_licenses(move || {
             if let Some(controller) = c() {
                 controller.open_licenses();
@@ -200,6 +217,8 @@ impl Controller {
         prefs.set_first_run(first_run);
         self.show_language_choices();
         prefs.set_theme_index(self.preferences.borrow().theme as i32);
+        self.show_format_priority(crate::get_format_priority(&self.state));
+        prefs.set_format_status(no_status());
         prefs.set_generation(generation);
         prefs.set_open(true);
         prefs.set_organization_status(no_status());
@@ -251,7 +270,7 @@ impl Controller {
     }
 
     /// 閉じられる状態なら閉じる。初回の設定が済むまでは何もしない
-    fn close_settings(&self) {
+    fn close_settings(self: &Rc<Self>) {
         if self.settings.borrow().first_run {
             return;
         }
@@ -259,6 +278,133 @@ impl Controller {
         prefs.set_open(false);
         prefs.set_status(no_status());
         prefs.set_cache_status(no_status());
+        prefs.set_format_status(no_status());
+        self.apply_format_priority();
+    }
+
+    // --------------------------------------------------
+    // 同じ本の複数の形式の優先
+    // --------------------------------------------------
+
+    /// 優先を画面に出す。項目の順と、拡張子が複数ある項目の中の順
+    fn show_format_priority(&self, priority: Priority) {
+        let items: Vec<FormatItem> = priority
+            .kinds
+            .iter()
+            .map(|kind| FormatItem {
+                key: kind.key().into(),
+                extensions: if crate::book_files::default_extensions(*kind).len() > 1 {
+                    ModelRc::new(VecModel::from(
+                        priority
+                            .extensions_of(*kind)
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    ModelRc::default()
+                },
+            })
+            .collect();
+        let prefs = self.window.global::<Prefs>();
+        // 項目の数が同じなら、行を作り直さず中身だけ入れ替える。押したボタンが消えると、
+        // キーボードの焦点が失われ、Esc で設定を閉じられなくなる
+        let current = prefs.get_format_items();
+        match current.as_any().downcast_ref::<VecModel<FormatItem>>() {
+            Some(model) if model.row_count() == items.len() => {
+                for (row, mut item) in items.into_iter().enumerate() {
+                    // 項目の中の拡張子の行も同じ。数が同じなら、今の行の中身だけ入れ替える
+                    if let Some(old) = model.row_data(row) {
+                        let same = old
+                            .extensions
+                            .as_any()
+                            .downcast_ref::<VecModel<SharedString>>();
+                        if let Some(inner) = same {
+                            if inner.row_count() == item.extensions.row_count() {
+                                for (at, name) in item.extensions.iter().enumerate() {
+                                    inner.set_row_data(at, name);
+                                }
+                                item.extensions = old.extensions.clone();
+                            }
+                        }
+                    }
+                    model.set_row_data(row, item);
+                }
+            }
+            _ => prefs.set_format_items(ModelRc::new(VecModel::from(items))),
+        }
+        self.settings.borrow_mut().priority = priority;
+    }
+
+    /// 項目を動かす
+    fn move_format(self: &Rc<Self>, index: i32, delta: i32) {
+        let mut priority = self.settings.borrow().priority.clone();
+        let (Ok(index), Ok(delta)) = (usize::try_from(index), isize::try_from(delta)) else {
+            return;
+        };
+        if priority.move_kind(index, delta) {
+            self.save_format_priority(priority);
+        }
+    }
+
+    /// 項目の中の拡張子を動かす
+    fn move_extension(self: &Rc<Self>, item: i32, index: i32, delta: i32) {
+        let mut priority = self.settings.borrow().priority.clone();
+        let (Ok(item), Ok(index), Ok(delta)) = (
+            usize::try_from(item),
+            usize::try_from(index),
+            isize::try_from(delta),
+        ) else {
+            return;
+        };
+        let Some(kind) = priority.kinds.get(item).copied() else {
+            return;
+        };
+        if priority.move_extension(kind, index, delta) {
+            self.save_format_priority(priority);
+        }
+    }
+
+    /// 動かした順を、すぐ画面に出して保存する。保存できなければ、前の順に戻して知らせる。
+    /// 代表の選び直しは、画面を閉じるときに 1 回だけ ([`Controller::apply_format_priority`])
+    fn save_format_priority(self: &Rc<Self>, priority: Priority) {
+        let before = self.settings.borrow().priority.clone();
+        self.show_format_priority(priority.clone());
+        self.window.global::<Prefs>().set_format_status(no_status());
+        self.settings.borrow_mut().priority_changed = true;
+        background(
+            &self.state,
+            move |state| crate::set_format_priority(state, &priority),
+            move |c, result| {
+                if let Err(err) = result {
+                    c.show_format_priority(before);
+                    c.window
+                        .global::<Prefs>()
+                        .set_format_status(error_status(&err));
+                }
+            },
+        );
+    }
+
+    /// 閉じるときに、保存した優先で本の代表を選び直す (DB の中だけ。フォルダは読まない)。
+    /// 替わった本があれば、一覧と開いている詳細を出し直し、本ごとの記録を代表に寄せ直す
+    fn apply_format_priority(self: &Rc<Self>) {
+        if !std::mem::take(&mut self.settings.borrow_mut().priority_changed) {
+            return;
+        }
+        background(
+            &self.state,
+            |state| crate::apply_format_priority(state),
+            |c, result| match result {
+                Ok(0) => {}
+                Ok(_) => {
+                    c.reload();
+                    c.refresh_detail();
+                    c.ingest();
+                }
+                Err(err) => eprintln!("hayate-library: 代表を選び直せません: {err}"),
+            },
+        );
     }
 
     /// テーマを選んだ。すぐに効かせて残す

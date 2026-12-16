@@ -150,6 +150,22 @@ export struct BookInfo {
     next-title: string,
 }
 
+/// 同じ本の、代表でないファイル (詳細の「ほかの形式」)
+export struct OtherFile {
+    /// 形式の名前 (EPUB・AZW3・MOBI など)
+    format: string,
+    /// ファイルの名前
+    name: string,
+}
+
+/// 優先の設定の 1 項目 (EPUB・KFX・MOBI など)
+export struct FormatItem {
+    /// 設定ファイルに書く名前 (`epub`・`cbz`・`kfx`・`azw3`・`mobi`・`pdf`・`cbt`・`text`)
+    key: string,
+    /// 項目の中の拡張子 (ドット無し) を、今の順で。1 つの項目は空
+    extensions: [string],
+}
+
 /// スキャンの進み具合の 1 行
 export struct ScanLine {
     shown: bool,
@@ -400,6 +416,8 @@ export global Detail {
     /// 一覧に並べた本の情報だけで出している
     in property <bool> loaded;
     in property <BookInfo> book;
+    /// 同じ本の、代表でないファイル (優先の順)。無ければ空
+    in property <[OtherFile]> other-files;
     /// Hayate Reader が見つかったか
     in property <bool> reader-available;
     in property <[Mark]> marks;
@@ -570,6 +588,20 @@ export global Prefs {
     callback browse();
     callback save();
     callback open-licenses();
+
+    /// 同じ本の複数の形式から、一覧に出すものを選ぶ優先 (項目の順と、項目の中の拡張子の順)
+    in property <[FormatItem]> format-items;
+    in property <Status> format-status;
+    /// 項目を上 (-1) か下 (1) に動かす
+    /// 項目を動かしたあと、キーボードの焦点を動かした項目のボタンへ送る願い。行は「どの項目 (拡張子の
+    /// 行なら、その中の位置も)」と「上と下のどちらを押したか」を持ち、token を増やすと各行が見る
+    in-out property <int> focus-token;
+    in-out property <int> focus-row: -1;
+    in-out property <int> focus-extension: -1;
+    in-out property <int> focus-direction;
+    callback format-moved(int, int);
+    /// 項目の中の拡張子を上 (-1) か下 (1) に動かす (項目の位置, 拡張子の位置, 動かす向き)
+    callback extension-moved(int, int, int);
 
     in property <string> version-label;
     in property <string> version-report;

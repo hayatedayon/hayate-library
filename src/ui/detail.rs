@@ -12,7 +12,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::list::{format_index, reading_of};
 use super::{
-    background, error_status, no_status, status, BookInfo, Controller, Detail, Mark, StatusKind,
+    background, error_status, no_status, status, BookInfo, Controller, Detail, Mark, OtherFile,
+    StatusKind,
 };
 use crate::annotations::MarkKind;
 use crate::cover_store;
@@ -190,6 +191,15 @@ impl Controller {
             }
         }
         detail.set_book(info);
+        detail.set_other_files(ModelRc::new(VecModel::from(
+            book.other_files
+                .iter()
+                .map(|file| OtherFile {
+                    format: file.format.into(),
+                    name: file.name.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        )));
         self.show_book_organization(&book.organization);
         detail.set_loaded(true);
         self.show_book_reading(&loaded.reading);
@@ -231,6 +241,7 @@ impl Controller {
         }
         detail.set_reader_available(reader_available);
         detail.set_book(info);
+        detail.set_other_files(ModelRc::default());
         detail.set_loaded(false);
         self.clear_book_reading();
         self.show_book_organization(&Default::default());

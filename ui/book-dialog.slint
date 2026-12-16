@@ -286,6 +286,18 @@ export component BookDialog inherits Rectangle {
                                 text: @tr("Format: {0}", Detail.book.format == "txt" ? @tr("Aozora Bunko text") : Detail.book.format == "cbz" ? @tr("Comic (CBZ)") : Detail.book.format == "mobi" ? "MOBI" : Detail.book.format == "kfx" ? "KFX" : Detail.book.format == "pdf" ? "PDF" : Detail.book.format == "cbt" ? "CBT" : @tr("EPUB"));
                             }
 
+                            if Detail.other-files.length > 0: VerticalLayout {
+                                spacing: 2px;
+                                Meta {
+                                    text: @tr("Other formats");
+                                    font-weight: 600;
+                                }
+
+                                for file in Detail.other-files: Meta {
+                                    text: file.format + "  " + file.name;
+                                }
+                            }
+
                             if Detail.book.tags.length > 0: FlexboxLayout {
                                 spacing: 6px;
                                 for tag in Detail.book.tags: Tag {

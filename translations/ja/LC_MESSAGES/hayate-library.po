@@ -932,3 +932,39 @@ msgstr "自動"
 
 msgid "Set status"
 msgstr "状態を変更"
+
+msgid "Other formats"
+msgstr "ほかの形式"
+
+msgid "Priority {0}: {1}"
+msgstr "優先 {0} 番目: {1}"
+
+msgid "File types"
+msgstr "拡張子"
+
+msgid "File types of {0}"
+msgstr "{0} の拡張子の順"
+
+msgid "Move up"
+msgstr "上へ"
+
+msgid "Move down"
+msgstr "下へ"
+
+msgid "Move {0} up"
+msgstr "{0} を上へ"
+
+msgid "Move {0} down"
+msgstr "{0} を下へ"
+
+msgid "Move .{0} up"
+msgstr ".{0} を上へ"
+
+msgid "Move .{0} down"
+msgstr ".{0} を下へ"
+
+msgid "Formats to show first"
+msgstr "先に出す形式"
+
+msgid "When one book is in several formats in the same folder, the book is listed once, in the format that comes first here. The others appear in the book's details. Favorites, ratings, finished books and collections stay with the book, but the reading position, bookmarks and highlights belong to each file, so after you change the order a book may open at a different place. The change is applied when you close the settings."
+msgstr "同じ本が同じフォルダに複数の形式で入っているときは、下の一覧で上にある形式のファイルが 1 冊として一覧に出ます。ほかの形式のファイルは、本の詳細の「ほかの形式」で確かめられます。お気に入り・評価・読了・本棚は本に付いているので、順を変えても消えません。一方、読書位置・しおり・マーカーはファイルごとに別なので、順を変えて一覧に出るファイルが替わった本は、続きの位置が変わることがあります。変えた順は、設定を閉じたときに一覧へ反映されます。"

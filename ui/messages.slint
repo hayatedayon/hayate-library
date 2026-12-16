@@ -7,6 +7,18 @@
 import { Status, StatusKind } from "state.slint";
 
 export global Messages {
+    /// 優先の設定の項目の名前 (`FormatItem.key`)。EPUB・KFX などの形式の名前は訳さない
+    public pure function format-item-name(key: string) -> string {
+        if key == "epub" { return "EPUB"; }
+        if key == "cbz" { return "CBZ"; }
+        if key == "kfx" { return "KFX"; }
+        if key == "azw3" { return "AZW3"; }
+        if key == "mobi" { return "MOBI"; }
+        if key == "pdf" { return "PDF"; }
+        if key == "cbt" { return "CBT"; }
+        return @tr("Aozora Bunko text");
+    }
+
     /// errors.* のコードの文言
     public pure function error(code: string, detail: string) -> string {
         if code == "internal" { return @tr("An internal error occurred"); }
