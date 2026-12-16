@@ -861,7 +861,13 @@ mod tests {
             let paths = stmt.query_map([], |row| row.get(0)).unwrap();
             paths.map(Result::unwrap).collect()
         };
-        let expected = moved.join("book.epub").to_string_lossy().into_owned();
+        // DB には走査が実体のパスにしたもの (`fs::canonicalize`) が入るので、期待も同じに揃える
+        // (Windows の `\\?\` や、macOS の `/private` は、一時フォルダの書き方と違う)
+        let expected = std::fs::canonicalize(&moved)
+            .unwrap()
+            .join("book.epub")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(stored, [expected]);
         assert_eq!(rows(orphans), 0);
     }
