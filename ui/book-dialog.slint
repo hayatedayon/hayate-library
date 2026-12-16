@@ -286,6 +286,10 @@ export component BookDialog inherits Rectangle {
                                 text: @tr("Format: {0}", Detail.book.format == "txt" ? @tr("Aozora Bunko text") : Detail.book.format == "cbz" ? @tr("Comic (CBZ)") : Detail.book.format == "mobi" ? "MOBI" : Detail.book.format == "kfx" ? "KFX" : Detail.book.format == "pdf" ? "PDF" : Detail.book.format == "cbt" ? "CBT" : @tr("EPUB"));
                             }
 
+                            if Detail.book.drm: Meta {
+                                text: @tr("Protected by DRM: cannot be opened");
+                            }
+
                             if Detail.other-files.length > 0: VerticalLayout {
                                 spacing: 2px;
                                 Meta {

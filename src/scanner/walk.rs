@@ -4,9 +4,10 @@
 //!
 //! - OPF の本のフォルダ: metadata.opf と本のファイル (と cover.jpg) を入れたフォルダ。
 //!   ふつうは「著者/書名 (ID)/」に置かれるが、深さは問わない。見つけたら、その中は覗かない
-//! - フォルダに置いただけの本: metadata.opf の無いフォルダにある EPUB・CBZ・青空文庫形式の
-//!   テキスト。1 ファイルが 1 冊。.txt は本とは限らないので、ここでは候補として拾い、
-//!   青空文庫形式かは走査で中を読んで決める ([`super::aozora`])
+//! - フォルダに置いただけの本: metadata.opf の無いフォルダにある EPUB (.kepub・.ibooks を含む)・
+//!   CBZ・青空文庫形式のテキスト・MOBI 系・KFX 系・PDF・CBT。1 ファイルが 1 冊。.txt は
+//!   本とは限らないので、ここでは候補として拾い、青空文庫形式かは走査で中を読んで決める
+//!   ([`super::aozora`])。MOBI 系・KFX 系・PDF・CBT は、先頭の印だけを確かめて並べる
 //!
 //! フォルダは深さ [`MAX_DEPTH`] まで辿る。シンボリックリンクはライブラリの外を指せるので、
 //! フォルダもファイルも辿らない。中を読めなかったフォルダは覚えておき、その下の本を
@@ -56,18 +57,37 @@ pub fn list_books(root: &Path) -> Option<Listing> {
 }
 
 /// フォルダに置いただけの本の候補として扱うファイルの形式。拡張子で決める。
-/// .txt は青空文庫形式のものだけが本になる ([`is_loose_book`])
+/// .txt は青空文庫形式のものだけが本になる ([`is_loose_book`])。MOBI 系・KFX 系・PDF・CBT は、
+/// 本の中身を読まずに、先頭の印だけを確かめて並べる ([`is_unread_format`])。`.kepub`・`.ibooks`
+/// は中身が EPUB なので、`.epub` と同じ形式になる
 pub fn loose_format(path: &Path) -> Option<Format> {
-    let extension = path.extension()?.to_str()?;
-    if extension.eq_ignore_ascii_case("epub") {
-        Some(Format::Epub)
-    } else if extension.eq_ignore_ascii_case("cbz") {
-        Some(Format::Comic)
-    } else if extension.eq_ignore_ascii_case("txt") {
-        Some(Format::Text)
-    } else {
-        None
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "epub" | "kepub" | "ibooks" => Some(Format::Epub),
+        "cbz" => Some(Format::Comic),
+        "txt" => Some(Format::Text),
+        "mobi" | "azw" | "azw3" | "prc" => Some(Format::Mobi),
+        "kfx" | "azw8" | "kfx-zip" => Some(Format::Kfx),
+        "pdf" => Some(Format::Pdf),
+        "cbt" => Some(Format::ComicTar),
+        _ => None,
     }
+}
+
+/// 拡張子が `.kepub`・`.ibooks` か。中身は EPUB で、読めなければ読まずに並べる
+pub fn is_epub_variant(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("kepub") || e.eq_ignore_ascii_case("ibooks"))
+}
+
+/// 中身を読まずに並べる形式か (書誌と表紙を読む方法が、この版には無い形式)。題名はファイルの名前、
+/// 表紙は代わりの表紙になる
+pub fn is_unread_format(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar
+    )
 }
 
 /// 拡張子が .zip か。.zip は本とは限らないので、候補として拾い、中を読んで決める
@@ -78,7 +98,7 @@ pub fn is_zip(path: &Path) -> bool {
 }
 
 /// フォルダに置いただけの本か。.txt と .zip は中を読んで、青空文庫形式のテキストか、
-/// 本として読める zip だけを本とする
+/// 本として読める zip だけを本とする。MOBI 系・KFX 系・PDF・CBT は、先頭の印を確かめる
 pub fn is_loose_book(path: &Path) -> bool {
     if is_zip(path) {
         return matches!(
@@ -88,6 +108,8 @@ pub fn is_loose_book(path: &Path) -> bool {
     }
     match loose_format(path) {
         Some(Format::Text) => matches!(super::aozora::read(path), Ok(Some(_))),
+        Some(format) if is_unread_format(format) => crate::opener::read_head(path)
+            .is_ok_and(|head| crate::opener::has_signature(&head, format)),
         Some(_) => true,
         None => false,
     }
@@ -233,5 +255,46 @@ mod tests {
         assert_eq!(loose_format(Path::new("/a/b.zip")), None);
         assert!(is_zip(Path::new("/a/b.ZIP")));
         assert!(!is_zip(Path::new("/a/zip")));
+    }
+
+    #[test]
+    fn knows_the_new_loose_formats_by_extension() {
+        for (name, format) in [
+            ("b.mobi", Format::Mobi),
+            ("b.AZW", Format::Mobi),
+            ("b.azw3", Format::Mobi),
+            ("b.prc", Format::Mobi),
+            ("b.kfx", Format::Kfx),
+            ("b.azw8", Format::Kfx),
+            ("b.kfx-zip", Format::Kfx),
+            ("b.pdf", Format::Pdf),
+            ("b.CBT", Format::ComicTar),
+            // 中身が EPUB のものは EPUB の値のまま
+            ("b.kepub", Format::Epub),
+            ("b.ibooks", Format::Epub),
+        ] {
+            assert_eq!(loose_format(Path::new(name)), Some(format), "{name}");
+        }
+        // 今回は拾わない
+        for name in ["b.tar", "b.pdb", "b.cb7", "b.djvu", "b.kepub.zip"] {
+            assert_eq!(loose_format(Path::new(name)), None, "{name}");
+        }
+        assert!(is_epub_variant(Path::new("b.KEPUB")));
+        assert!(is_epub_variant(Path::new("b.ibooks")));
+        assert!(!is_epub_variant(Path::new("b.epub")));
+        assert!(is_unread_format(Format::Pdf));
+        assert!(!is_unread_format(Format::Epub));
+    }
+
+    #[test]
+    fn a_loose_pdf_is_a_book_only_with_its_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("a.pdf");
+        fs::write(&good, b"%PDF-1.7\n").unwrap();
+        let script = dir.path().join("b.pdf");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert!(is_loose_book(&good));
+        assert!(!is_loose_book(&script));
+        assert!(!is_loose_book(&dir.path().join("missing.pdf")));
     }
 }

@@ -436,6 +436,17 @@ pub fn any_book_has_other_files(conn: &Connection) -> bool {
     .unwrap_or(true)
 }
 
+/// 本のファイルの DRM の印。詳細に「DRM 付きで開けない」と出すための値で、一覧のカードには出さない。
+/// 見分け方はまだ決まっていないので、今はどの本にも `NotMarked` (印は付かない) が入る。
+/// `Protected` を入れるのは、見分け方が決まってから
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Drm {
+    #[default]
+    NotMarked,
+    /// DRM 付きで、Reader でも開けない本
+    Protected,
+}
+
 /// 本の、代表でないファイル (詳細の「ほかの形式」)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtherFile {

@@ -21,9 +21,9 @@ const TEXT_MIME: &str = "text/plain";
 const COMIC_MIME: &str = "application/vnd.comicbook+zip";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const COMIC_MIME_ALIASES: [&str; 3] = [COMIC_MIME, "application/x-cbz", "application/zip"];
-const ZIP_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+pub(crate) const ZIP_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 /// tar のヘッダの長さ
-const TAR_BLOCK: usize = 512;
+pub(crate) const TAR_BLOCK: usize = 512;
 /// テキストか確かめるために読む先頭の長さ
 const TEXT_SNIFF_BYTES: u64 = 8 * 1024;
 
@@ -216,10 +216,7 @@ fn check_signature(path: &Path, format: Format) -> Result<(), UserError> {
     if !path.is_absolute() {
         return Err(UserError::new("invalidPath"));
     }
-    let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(TAR_BLOCK as u64).read_to_end(&mut head))
-        .map_err(|_| UserError::new("bookFileNotFound"))?;
+    let head = read_head(path).map_err(|_| UserError::new("bookFileNotFound"))?;
     if has_signature(&head, format) {
         Ok(())
     } else {
@@ -227,11 +224,20 @@ fn check_signature(path: &Path, format: Format) -> Result<(), UserError> {
     }
 }
 
+/// ファイルの先頭の 512 バイトまで。印の確かめに使う (本の中身は読まない)
+pub(crate) fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    File::open(path)?
+        .take(TAR_BLOCK as u64)
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
 /// `head` (ファイルの先頭の 512 バイトまで) が、その形式の印を持つか。
 /// MOBI 系は Palm データベースの種類と作成者の `BOOKMOBI` (60〜67 バイト目)、KFX 系は
 /// コンテナの `CONT` か、それを入れた ZIP (.kfx-zip)、PDF は `%PDF-`、CBT は tar の
 /// ヘッダ (チェックサムが合う)
-fn has_signature(head: &[u8], format: Format) -> bool {
+pub(crate) fn has_signature(head: &[u8], format: Format) -> bool {
     match format {
         Format::Mobi => head.get(60..68) == Some(b"BOOKMOBI".as_slice()),
         Format::Kfx => head.starts_with(b"CONT") || head.starts_with(&ZIP_SIGNATURE),
@@ -473,7 +479,7 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -591,7 +597,7 @@ mod tests {
         );
     }
     /// 形式ごとの、印だけを持つファイルの中身
-    fn signed(format: Format) -> Vec<u8> {
+    pub(crate) fn signed(format: Format) -> Vec<u8> {
         match format {
             Format::Mobi => {
                 let mut bytes = vec![0u8; 80];

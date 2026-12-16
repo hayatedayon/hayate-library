@@ -148,6 +148,8 @@ export struct BookInfo {
     description: string,
     has-next: bool,
     next-title: string,
+    /// DRM 付きで開けない本か (詳細だけに出す)
+    drm: bool,
 }
 
 /// 同じ本の、代表でないファイル (詳細の「ほかの形式」)

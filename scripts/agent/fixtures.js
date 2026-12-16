@@ -471,6 +471,28 @@ export function createFormatsLibrary(root) {
   writeFileSync(path.join(dir, "cover.png"), cover);
 }
 
+/**
+ * フォルダに置いただけの MOBI・KFX・PDF・CBT・.kepub を置いたライブラリを root に作る (FIXTURE_BOOKS には
+ * 入れない。冊数を当てにするテストが変わるため)。中身は読まず、先頭の印だけを確かめて並べるので、
+ * どれも先頭の印だけの見本。題名はファイルの名前になり、表紙は代わりの表示になる。
+ * 読めない .kepub は ZIP でありさえすれば並ぶ。印の無い script.pdf は並ばず、読めなかった本としてエラーに数える
+ * @param {string} root
+ */
+export function createUnreadLibrary(root) {
+  mkdirSync(root, { recursive: true });
+  writeFileSync(path.join(root, "置いただけの MOBI.azw3"), Buffer.concat([Buffer.alloc(60), Buffer.from("BOOKMOBI"), Buffer.alloc(20)]));
+  writeFileSync(path.join(root, "置いただけの KFX.kfx"), Buffer.concat([Buffer.from("CONT"), Buffer.alloc(8)]));
+  writeFileSync(path.join(root, "置いただけの PDF.pdf"), "%PDF-1.4\n%%EOF\n");
+  const header = Buffer.alloc(512);
+  header.write("page1.png");
+  header.write("        ", 148);
+  const sum = header.reduce((total, byte) => total + byte, 0);
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  writeFileSync(path.join(root, "置いただけの CBT.cbt"), header);
+  writeFileSync(path.join(root, "置いただけの kepub.kepub"), zip([{ name: "note.xml", data: "<x/>" }]));
+  writeFileSync(path.join(root, "script.pdf"), "#!/bin/sh\necho pwned\n");
+}
+
 /** Reader は記録の見出しに fs::canonicalize したパスを使う。Windows ではそれが \\?\C:\… の形になる */
 function readerKey(file) {
   return process.platform === "win32" && !file.startsWith("\\\\") ? `\\\\?\\${file}` : file;
