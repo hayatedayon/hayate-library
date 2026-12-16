@@ -1818,8 +1818,13 @@ describe("more than one library", () => {
     // MOBI を、EPUB より先にする (4 つ上へ)。設定を閉じたときに、一覧の代表が替わる。ほかの形式は、
     // 項目の順 (MOBI 系が先) のままに並ぶ
     await openFormatSettings();
-    for (let i = 0; i < 4; i += 1) await pressInSettings("MOBI を上へ");
-    await app.waitFor(async () => (await savedSettings()).formatOrder?.[0] === "mobi");
+    // 1 つ動かしたあとは、焦点が動かした項目のボタンにある。続きはキーボードの Enter だけで動かせる
+    await pressInSettings("MOBI を上へ");
+    await app.waitFor(async () => (await savedSettings()).formatOrder?.indexOf("mobi") === 3);
+    for (let i = 2; i >= 0; i -= 1) {
+      await app.press("Enter");
+      await app.waitFor(async () => (await savedSettings()).formatOrder?.indexOf("mobi") === i);
+    }
     assert.equal((await savedSettings()).version, 1);
     await app.press("Escape");
     await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);
@@ -1833,6 +1838,11 @@ describe("more than one library", () => {
     await openFormatSettings();
     await pressInSettings("MOBI の拡張子の順");
     await pressInSettings(".azw を上へ");
+    await app.waitFor(async () => (await savedSettings()).extensionOrder?.mobi?.[0] === "azw");
+    // 拡張子の行も、焦点は動かした行にある (先頭に着いたので、使えるのは下へのボタン)。Enter で戻る
+    await app.press("Enter");
+    await app.waitFor(async () => (await savedSettings()).extensionOrder === undefined);
+    await app.click({ type: "AppButton", label: ".azw を上へ" });
     await app.waitFor(async () => (await savedSettings()).extensionOrder?.mobi?.[0] === "azw");
     await app.press("Escape");
     await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0);

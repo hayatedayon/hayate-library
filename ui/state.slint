@@ -593,6 +593,12 @@ export global Prefs {
     in property <[FormatItem]> format-items;
     in property <Status> format-status;
     /// 項目を上 (-1) か下 (1) に動かす
+    /// 項目を動かしたあと、キーボードの焦点を動かした項目のボタンへ送る願い。行は「どの項目 (拡張子の
+    /// 行なら、その中の位置も)」と「上と下のどちらを押したか」を持ち、token を増やすと各行が見る
+    in-out property <int> focus-token;
+    in-out property <int> focus-row: -1;
+    in-out property <int> focus-extension: -1;
+    in-out property <int> focus-direction;
     callback format-moved(int, int);
     /// 項目の中の拡張子を上 (-1) か下 (1) に動かす (項目の位置, 拡張子の位置, 動かす向き)
     callback extension-moved(int, int, int);

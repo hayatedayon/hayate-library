@@ -967,4 +967,4 @@ msgid "Formats to show first"
 msgstr "先に出す形式"
 
 msgid "When one book is in several formats in the same folder, the book is listed once, in the format that comes first here. The others appear in the book's details. Favorites, ratings, finished books and collections stay with the book, but the reading position, bookmarks and highlights belong to each file, so after you change the order a book may open at a different place. The change is applied when you close the settings."
-msgstr "同じ本が同じフォルダに複数の形式で置いてあるときは、ここで先にある形式のファイルを一覧に出し、ほかの形式は本の詳細に出します。お気に入り・評価・読了・本棚は本に付くので、順を変えても外れません。読書位置・しおり・マーカーはファイルごとなので、順を変えると続きの位置が変わることがあります。変えた順は、設定を閉じたときに反映します。"
+msgstr "同じ本が同じフォルダに複数の形式で入っているときは、下の一覧で上にある形式のファイルが 1 冊として一覧に出ます。ほかの形式のファイルは、本の詳細の「ほかの形式」で確かめられます。お気に入り・評価・読了・本棚は本に付いているので、順を変えても消えません。一方、読書位置・しおり・マーカーはファイルごとに別なので、順を変えて一覧に出るファイルが替わった本は、続きの位置が変わることがあります。変えた順は、設定を閉じたときに一覧へ反映されます。"
