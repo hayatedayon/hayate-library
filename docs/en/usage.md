@@ -52,7 +52,7 @@ Library/
 ├── Author Name/
 │   └── Book Title (123)/      an OPF book folder
 │       ├── metadata.opf       required
-│       ├── Book Title.epub    required (the first *.epub in the folder), or else Book Title.cbz, or else Book Title.txt
+│       ├── Book Title.epub    required (at least one book file; .cbz, .mobi, .kfx, .pdf and other formats work too)
 │       └── cover.jpg          optional (jpg, jpeg, png, webp, or gif; the first of these in that order wins if several exist); otherwise the cover inside the book file
 ├── Comics/
 │   └── Hayate Saga 01.cbz     a book just put in a folder; its details and cover are read from inside it
@@ -60,7 +60,7 @@ Library/
     └── kokoro.txt             an Aozora Bunko text; its title and author are read from its header
 ```
 
-- **OPF book folders**: a folder with both `metadata.opf` and a book file (an `.epub`, or else a comic `.cbz`, or else an Aozora Bunko text `.txt`). A folder without a book file is ignored. A text book says "Format: Aozora Bunko text" in its details, and "Text" in the list view ("Comic" for a comic).
+- **OPF book folders**: a folder with both `metadata.opf` and a book file (an `.epub`, `.cbz`, `.cbt`, `.mobi`, `.azw`, `.azw3`, `.prc`, `.kfx`, `.azw8`, `.kfx-zip`, `.pdf`, or an Aozora Bunko text `.txt`). A folder without a book file is ignored. Several formats in one folder still make one book, and the list shows the file of the format that comes first in the order EPUB, CBZ, KFX, AZW3, MOBI, PDF, CBT. If a format has two or more files (for example `.mobi`, `.azw` and `.prc` are all MOBI), the first by extension in that order wins, and for the same extension, the first by file name. The title, author and other details come from `metadata.opf`, and the cover from `cover.jpg`. Without `cover.jpg`, an `.epub` or `.cbz` uses the cover inside it, and the other formats are not read and get a cover made from the title and author. A `.txt` counts as a book only when the folder has no other book file. A text book says "Format: Aozora Bunko text" in its details, and "Text" in the list view ("Comic" for a comic).
 - **Plain folders**: the scan follows folders eight levels deep looking for `.epub`, `.cbz`, `.txt`, and `.zip` files. In a folder without a `metadata.opf`, each `.epub` and `.cbz` is a book of its own. An EPUB's details come from its own package document (EPUB 3 series included) along with its cover; a comic's come from its `ComicInfo.xml`, and its first page by name is the cover. A book without a title is called by its file name.
 ### Aozora Bunko texts and ZIP files
 

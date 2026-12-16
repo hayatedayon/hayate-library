@@ -47,6 +47,8 @@ export global Messages {
         if code == "notEpub" { return @tr("Files not recognized as EPUB cannot be opened ({0})", detail); }
         if code == "noComicReader" { return @tr("No app is registered to open comics (CBZ). Install Hayate Reader to read them"); }
         if code == "notComic" { return @tr("Files not recognized as comics (CBZ) cannot be opened ({0})", detail); }
+        if code == "notBookFile" { return @tr("Files not recognized as this kind of book cannot be opened ({0})", detail); }
+        if code == "noBookApp" { return @tr("No app is registered to open this kind of book. Install Hayate Reader to read it"); }
         if code == "noZipReader" { return @tr("A zip book can only be opened in Hayate Reader. Install Hayate Reader to read it"); }
         if code == "unknownFileType" { return @tr("The file type could not be determined, so the file was not opened"); }
         if code == "unknownLibrary" { return @tr("That library is not registered"); }
