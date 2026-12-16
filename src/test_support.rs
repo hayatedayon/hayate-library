@@ -57,6 +57,11 @@ impl Env {
         scan_library(&self.state).unwrap()
     }
 
+    /// 登録済みのライブラリを、もう一度走査する
+    pub(crate) fn rescan(&self) -> ScanProgress {
+        scan_library(&self.state).unwrap()
+    }
+
     pub(crate) fn titles(&self) -> Vec<String> {
         let mut titles: Vec<String> = list_books(&self.state, QueryParams::default())
             .unwrap()
@@ -123,7 +128,7 @@ impl Env {
 /// 更新時刻を少し進める (ファイルシステムの時刻の細かさに左右されないように)。
 /// 取り込みは更新時刻 (ms) の変化だけを見る。書く間隔が 1ms より短いと `now + 2s` が同じ値になり、
 /// 変わっていないと見なされるので、前に付けた時刻より必ず後にする
-fn bump_mtime(file: &Path) {
+pub(crate) fn bump_mtime(file: &Path) {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     static LAST_MS: Mutex<u64> = Mutex::new(0);
@@ -171,4 +176,31 @@ pub(crate) fn add_book(root: &Path, title: &str, series: Option<(&str, f64)>) ->
     let epub = dir.join("book.epub");
     fs::write(&epub, [ZIP, title.as_bytes()].concat()).unwrap();
     epub
+}
+
+/// テストが `books` に直接足した行を、走査と同じ道 (`book_files::sync_files`) で `book_files` にも入れる
+pub(crate) fn register_files(conn: &rusqlite::Connection) {
+    let books: Vec<(i64, String, String, i64, i64)> = conn
+        .prepare("SELECT id, epub_path, format, file_size, epub_mtime FROM books")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (id, path, format, file_size, mtime) in books {
+        crate::book_files::sync_files(
+            conn,
+            id,
+            &[crate::book_files::Found {
+                path,
+                format,
+                file_size,
+                mtime,
+            }],
+            &crate::book_files::Priority::default(),
+        )
+        .unwrap();
+    }
 }

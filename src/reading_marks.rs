@@ -58,6 +58,30 @@ pub struct Mark {
     pub fingerprint: String,
 }
 
+impl Status {
+    /// 日時が同じ印のどちらを採るかの順位。読了、読書中、未読の順に大きい (進んでいる方を採る)。
+    /// 印の順 ([`Mark::order_key`]) と、1 つの記録に当たる印の選び方 (`prefer_mark`) が同じ順位を使う
+    fn rank(self) -> u8 {
+        match self {
+            Status::Finished => 2,
+            Status::Reading => 1,
+            Status::Unread => 0,
+        }
+    }
+}
+
+impl Mark {
+    /// 同じ本の印が複数のファイルにあるときの、新しさの順。日時、同じなら外した印、
+    /// それでも同じなら進んでいる状態 ([`Status::rank`])。大きいほうが採られる (端末の優先には依らない)
+    pub fn order_key(&self) -> (String, bool, u8) {
+        (
+            self.set_at.clone(),
+            self.status.is_none(),
+            self.status.map_or(0, Status::rank),
+        )
+    }
+}
+
 impl Fingerprinted for Mark {
     fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -101,6 +125,7 @@ pub fn load_for_update(file: &Path) -> std::io::Result<Marks> {
 pub fn set(
     file: &Path,
     epub_path: &str,
+    siblings: &[String],
     status: Option<Status>,
     fingerprint: String,
     now: &str,
@@ -109,35 +134,52 @@ pub fn set(
         return Err(std::io::Error::other("unacceptable epub path"));
     }
     let mut books = load_for_update(file)?;
+    if write_mark(&mut books, epub_path, siblings, status, fingerprint, now) {
+        save(file, &books)?;
+    }
+    Ok(())
+}
+
+/// `epub_path` (本の代表のファイル) の鍵に印を書く。同じ本のほかのファイルの鍵 (`siblings`) にも
+/// 印があるときは、その中でいちばん新しい日時より後にする (取り消しが、ほかのファイルの古い印に
+/// 負けない)。外す (`status` が None) のは、どの鍵にも付けた状態が無ければ何もしない。
+/// 書いたら true
+fn write_mark(
+    books: &mut BTreeMap<String, Mark>,
+    epub_path: &str,
+    siblings: &[String],
+    status: Option<Status>,
+    fingerprint: String,
+    now: &str,
+) -> bool {
+    // 見えている印 = どのファイルの鍵の印でも、いちばん新しいもの (日時が同じなら外した印)
+    let visible = std::iter::once(epub_path)
+        .chain(siblings.iter().map(String::as_str))
+        .filter_map(|key| books.get(key))
+        .max_by_key(|mark| mark.order_key());
     // 前に付けた日時より後にする (ほかの端末の時計が進んでいても、付け直しが負けないように)
-    let now = stamp_after(
-        now,
-        books.get(epub_path).map_or("", |mark| mark.set_at.as_str()),
-    );
-    let now = now.as_str();
-    // 付けていない本の状態を外すのは、何もしないのと同じ
-    if status.is_none()
-        && books
-            .get(epub_path)
-            .is_none_or(|mark| mark.status.is_none())
-    {
-        return Ok(());
+    let now = stamp_after(now, visible.map_or("", |mark| mark.set_at.as_str()));
+    // 見えている印が無い本の状態を外すのは、何もしないのと同じ
+    if status.is_none() && visible.is_none_or(|mark| mark.status.is_none()) {
+        return false;
     }
     books.insert(
         epub_path.to_string(),
         Mark {
             status,
-            set_at: now.to_string(),
+            set_at: now,
             fingerprint,
         },
     );
-    save(file, &books)
+    true
 }
 
-/// 複数冊の状態をまとめて 1 回の書き込みで保存する
+/// 複数の本に印を付ける。`siblings` は、代表のファイルのパスから、同じ本のほかのファイルのパスへ
+/// (無ければ空)
 pub fn set_many(
     file: &Path,
     updates: &[(String, Option<Status>, String, String)],
+    siblings: &HashMap<String, Vec<String>>,
 ) -> std::io::Result<()> {
     for (epub_path, _, _, _) in updates {
         if epub_path.is_empty() || epub_path.len() > MAX_PATH_BYTES {
@@ -147,28 +189,15 @@ pub fn set_many(
     let mut books = load_for_update(file)?;
     let mut changed = false;
     for (epub_path, status, fingerprint, now) in updates {
-        let now = stamp_after(
+        let others = siblings.get(epub_path).map_or(&[][..], Vec::as_slice);
+        changed |= write_mark(
+            &mut books,
+            epub_path,
+            others,
+            *status,
+            fingerprint.clone(),
             now,
-            books
-                .get(epub_path.as_str())
-                .map_or("", |mark| mark.set_at.as_str()),
         );
-        if status.is_none()
-            && books
-                .get(epub_path.as_str())
-                .is_none_or(|mark| mark.status.is_none())
-        {
-            continue;
-        }
-        books.insert(
-            epub_path.clone(),
-            Mark {
-                status: *status,
-                set_at: now,
-                fingerprint: fingerprint.clone(),
-            },
-        );
-        changed = true;
     }
     if changed {
         save(file, &books)?;
@@ -215,14 +244,9 @@ fn prefer_entry(a: &Entry, b: &Entry) -> std::cmp::Ordering {
 /// どちらを採るか。後から付けた方、日時が同じなら進んでいる方 (読了、読書中、未読の順)、
 /// それも同じならパスの小さい方。`Greater` が採る方
 fn prefer_mark(a: (&String, &Mark, Status), b: (&String, &Mark, Status)) -> std::cmp::Ordering {
-    let rank = |status: Status| match status {
-        Status::Finished => 2,
-        Status::Reading => 1,
-        Status::Unread => 0,
-    };
     a.1.set_at
         .cmp(&b.1.set_at)
-        .then(rank(a.2).cmp(&rank(b.2)))
+        .then(a.2.rank().cmp(&b.2.rank()))
         .then(b.0.cmp(a.0))
 }
 
@@ -575,6 +599,8 @@ mod tests {
     const EARLY: &str = "2026-01-01T00:00:00.000Z";
     const LATE: &str = "2026-02-01T00:00:00.000Z";
     const LATER: &str = "2026-03-01T00:00:00.000Z";
+    /// LATE の少し後 (ほかのファイルの印のすぐ後に操作した今)
+    const AFTER: &str = "2026-02-01T00:00:05.000Z";
 
     #[test]
     fn a_book_never_opened_in_the_reader_can_be_marked_finished() {
@@ -763,6 +789,7 @@ mod tests {
         set(
             &file,
             "/b/a.epub",
+            &[],
             Some(Status::Finished),
             String::new(),
             LATE,
@@ -771,6 +798,7 @@ mod tests {
         set(
             &file,
             "/b/c.epub",
+            &[],
             Some(Status::Reading),
             String::new(),
             LATE,
@@ -793,14 +821,14 @@ mod tests {
         }
 
         // 外した状態は、外したことと日時が残る
-        set(&file, "/b/a.epub", None, String::new(), LATER).unwrap();
+        set(&file, "/b/a.epub", &[], None, String::new(), LATER).unwrap();
         let loaded = load(&file);
         assert_eq!(loaded["/b/a.epub"].status, None);
         assert_eq!(loaded["/b/a.epub"].set_at, LATER);
         assert_eq!(loaded["/b/c.epub"].status, Some(Status::Reading));
 
         // 付けていない本の状態を外しても、何も残さない
-        set(&file, "/b/never.epub", None, String::new(), LATER).unwrap();
+        set(&file, "/b/never.epub", &[], None, String::new(), LATER).unwrap();
         assert!(!load(&file).contains_key("/b/never.epub"));
     }
 
@@ -831,6 +859,7 @@ mod tests {
         set(
             &file,
             "/b/a.epub",
+            &[],
             Some(Status::Reading),
             String::new(),
             LATER,
@@ -839,6 +868,7 @@ mod tests {
         set(
             &file,
             "/b/a.epub",
+            &[],
             Some(Status::Finished),
             String::new(),
             "2026-02-28T12:00:00.000Z",
@@ -849,6 +879,7 @@ mod tests {
         set(
             &file,
             "/b/a.epub",
+            &[],
             Some(Status::Unread),
             String::new(),
             "2026-02-01T00:00:00.000Z",
@@ -935,6 +966,74 @@ mod tests {
             assert_eq!(is_canonical_stamp(case), expected, "{case}");
         }
     }
+
+    /// 同じ本のほかのファイルに印があるとき、外す (取り消す) 印は、その印より後の日時で代表の鍵に
+    /// 書く。どの鍵にも印が無ければ、何もしない。ほかのファイルの鍵は書き換えない
+    #[test]
+    fn clearing_a_mark_beats_the_mark_on_another_file_of_the_same_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_path(dir.path());
+        let epub = "/b/a.epub";
+        let mobi = "/b/a.mobi".to_string();
+        // 代表は EPUB。MOBI の鍵に、先に付けた印がある
+        set(
+            &file,
+            &mobi,
+            &[],
+            Some(Status::Finished),
+            String::new(),
+            LATE,
+        )
+        .unwrap();
+        set(
+            &file,
+            epub,
+            std::slice::from_ref(&mobi),
+            None,
+            String::new(),
+            AFTER,
+        )
+        .unwrap();
+        let marks = load(&file);
+        let cancel = &marks[epub];
+        assert_eq!(cancel.status, None);
+        assert!(cancel.set_at.as_str() > LATE, "{}", cancel.set_at);
+        assert_eq!(marks[&mobi].status, Some(Status::Finished));
+        assert_eq!(marks[&mobi].set_at, LATE);
+
+        // 表示は、新しい取り消しが勝つ。もう外してあるので、もう一度外しても何も書かない
+        let before = std::fs::read(&file).unwrap();
+        set(
+            &file,
+            epub,
+            std::slice::from_ref(&mobi),
+            None,
+            String::new(),
+            AFTER,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // 付け直した印は、取り消しより後になる
+        set(
+            &file,
+            epub,
+            std::slice::from_ref(&mobi),
+            Some(Status::Reading),
+            String::new(),
+            AFTER,
+        )
+        .unwrap();
+        let marks = load(&file);
+        assert!(marks[epub].set_at > cancel.set_at);
+        assert_eq!(marks[epub].status, Some(Status::Reading));
+
+        // まとめて外すときも同じ
+        let updates = [(epub.to_string(), None, String::new(), AFTER.to_string())];
+        let siblings = HashMap::from([(epub.to_string(), vec![mobi.clone()])]);
+        set_many(&file, &updates, &siblings).unwrap();
+        assert_eq!(load(&file)[epub].status, None);
+    }
 }
 
 /// 計算の見本 (shared-format/vectors/) に従う。Hayate Reader の stampAfter (src/reader/timestamps.ts) も同じ見本を読む
@@ -975,6 +1074,7 @@ mod newer_version_tests {
         let err = set(
             &file,
             "/a.epub",
+            &[],
             Some(Status::Finished),
             String::new(),
             "2026-01-01T00:00:00.000Z",

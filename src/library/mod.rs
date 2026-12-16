@@ -548,6 +548,7 @@ mod tests {
             )
             .unwrap();
         }
+        crate::test_support::register_files(&conn);
         (dir, conn)
     }
 
@@ -604,6 +605,7 @@ mod tests {
             ],
         )
         .unwrap();
+        crate::test_support::register_files(conn);
     }
 
     fn titles(list: &BookList) -> Vec<&str> {

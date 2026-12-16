@@ -123,7 +123,7 @@ impl BookChanges {
         changed
     }
 
-    fn merge(&mut self, other: &Self, limit: &Limit) -> bool {
+    pub(crate) fn merge(&mut self, other: &Self, limit: &Limit) -> bool {
         merge_slot(&mut self.favorite, &other.favorite, limit)
             | merge_slot(&mut self.rating, &other.rating, limit)
             | merge_map(&mut self.memberships, &other.memberships, limit)

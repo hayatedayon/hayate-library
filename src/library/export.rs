@@ -157,6 +157,7 @@ mod tests {
                 .unwrap();
             }
         }
+        crate::test_support::register_files(&conn);
         for sort in [
             "title",
             "authors",

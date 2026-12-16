@@ -104,7 +104,16 @@ pub(crate) fn ingest_reading_state_for(
             reading_history::load(&state.reading_history_file)
         }
     };
-    reading_history::apply(&mut snapshot, &history);
+    // 本のどのファイルの控えも、その本の控えとして、代表のファイルに寄せて重ねる (控えのファイルは
+    // 書き換えない)
+    match moved_books::viewed_by_representative(
+        &shelf,
+        &history,
+        reading_history::Finished::order_key,
+    ) {
+        Some(viewed) => reading_history::apply(&mut snapshot, &viewed),
+        None => reading_history::apply(&mut snapshot, &history),
+    }
     // 手で付けた状態は、Reader を使っていなくても効く
     let marks = match reading_marks::load_for_update(marks_file) {
         Ok(mut marks) => {
@@ -123,7 +132,10 @@ pub(crate) fn ingest_reading_state_for(
             reading_marks::load(marks_file)
         }
     };
-    reading_marks::apply(&mut snapshot, &marks);
+    reading_marks::apply(
+        &mut snapshot,
+        &moved_books::marks_by_representative(&shelf, &marks),
+    );
 
     let cache_current =
         organization::cache_matches(&conn, organization_stamp.as_deref()).map_err(internal)?;
@@ -207,14 +219,17 @@ fn set_reading_mark_with(
 ) -> CommandResult<library::BookDetail> {
     {
         let library = state.library();
-        let (epub, stored, last_read_at) = {
+        let (epub, stored, last_read_at, siblings) = {
             let conn = library.reader()?;
             let epub = library::epub_path(&conn, id)
                 .map_err(internal)?
                 .ok_or(UserError::new("bookNotFound"))?;
             let stored = moved_books::stored_fingerprint(&conn, &epub);
             let last_read_at = db::last_read_at(&conn, &epub).map_err(internal)?;
-            (epub, stored, last_read_at)
+            // 同じ本のほかのファイルの印も、外すときと日時を決めるときに見る
+            let multi = crate::book_files::any_book_has_other_files(&conn);
+            let siblings = crate::organization::record_keys(&conn, multi, &epub).split_off(1);
+            (epub, stored, last_read_at, siblings)
         };
         // 本が移動しても付けた状態が付いていくよう、指紋を添える。指紋の無い本のファイルは、
         // 画面の読み取り用の接続の鍵を放してから読む
@@ -228,12 +243,18 @@ fn set_reading_mark_with(
             last_read_at.as_deref().unwrap_or_default(),
         );
         let _records = state.records();
-        reading_marks::set(&state.reading_marks_file, &epub, status, fingerprint, &now).map_err(
-            |err| {
-                eprintln!("hayate-library: 読書状態を保存できません: {err}");
-                UserError::new("readingMarkNotSaved")
-            },
-        )?;
+        reading_marks::set(
+            &state.reading_marks_file,
+            &epub,
+            &siblings,
+            status,
+            fingerprint,
+            &now,
+        )
+        .map_err(|err| {
+            eprintln!("hayate-library: 読書状態を保存できません: {err}");
+            UserError::new("readingMarkNotSaved")
+        })?;
     }
     // 付けた状態を本棚の読書状態に映してから返す。取り込んだ印は捨てて、必ず取り込み直す
     // (続けて付け直すと、ファイルの更新時刻が前と同じになることがある。同じミリ秒の内、
@@ -278,13 +299,21 @@ fn set_reading_marks_with(
 ) -> CommandResult<usize> {
     let count = {
         // (1) 鍵の中。ファイルは読まない。指紋の無い本は、あとで作るので、印をつけておく
-        let (mut updates, mut missing) = {
+        let (mut updates, mut missing, siblings) = {
             let conn = library.reader()?;
             let paths = crate::organization::resolve_target_paths(&conn, selection)?;
             let now = reading_marks::now_iso();
             let mut list = Vec::with_capacity(paths.len());
             let mut missing = Vec::new();
+            let multi = crate::book_files::any_book_has_other_files(&conn);
+            let mut siblings = std::collections::HashMap::new();
             for epub in paths {
+                if multi {
+                    let others = crate::organization::record_keys(&conn, true, &epub).split_off(1);
+                    if !others.is_empty() {
+                        siblings.insert(epub.clone(), others);
+                    }
+                }
                 let mut fingerprint = String::new();
                 if let Some(stored) = moved_books::stored_fingerprint(&conn, &epub) {
                     match stored.fingerprint {
@@ -297,7 +326,7 @@ fn set_reading_marks_with(
                     reading_marks::stamp_after(&now, last_read_at.as_deref().unwrap_or_default());
                 list.push((epub, status, fingerprint, stamp));
             }
-            (list, missing)
+            (list, missing, siblings)
         };
         // (2) 鍵を放してから、指紋を作る。読めない本の指紋は空のまま (前と同じ)
         for (index, _) in &missing {
@@ -320,7 +349,7 @@ fn set_reading_marks_with(
         }
         let count = updates.len();
         let _records = state.records();
-        reading_marks::set_many(&state.reading_marks_file, &updates).map_err(|err| {
+        reading_marks::set_many(&state.reading_marks_file, &updates, &siblings).map_err(|err| {
             eprintln!("hayate-library: 読書状態を保存できません: {err}");
             UserError::new("readingMarkNotSaved")
         })?;
@@ -343,6 +372,168 @@ mod tests {
     use crate::reading_marks::Status as Mark;
     use crate::test_support::{add_book, Env};
     use crate::{fingerprint, scan_library};
+
+    /// 優先を変えて代表が替わっても、手で付けた状態を外したことは、前の代表のファイルに残った
+    /// 古い印に負けない。優先を戻しても、外したままに見える
+    #[test]
+    fn clearing_a_mark_after_the_primary_changed_is_not_defeated_by_the_old_one() {
+        use crate::book_files::{reselect_primaries, Kind, DEFAULT_ORDER};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let library = env.state.library();
+        let prefer = |order: &[Kind]| {
+            reselect_primaries(
+                &library.ingest_db.lock().unwrap(),
+                &crate::book_files::Priority::with_kinds(order),
+            )
+            .unwrap();
+            ingest_reading_state(&env.state).unwrap();
+        };
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', 5, 1)",
+                rusqlite::params![id, epub.replace(".epub", ".mobi")],
+            )
+            .unwrap();
+        set_reading_mark(&env.state, id, Some(Mark::Finished)).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+
+        prefer(&[Kind::Mobi, Kind::Epub]);
+        // 印は、前の代表 (EPUB) の鍵にあっても、この本の印として見える
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+        set_reading_mark(&env.state, id, None).unwrap();
+        assert!(env.reading("Alpha").is_none());
+
+        prefer(&DEFAULT_ORDER);
+        assert!(env.reading("Alpha").is_none());
+        // 付け直せば、また見える
+        set_reading_mark(&env.state, id, Some(Mark::Finished)).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+    }
+
+    /// まとめて印を付け外すとき (`set_reading_marks`) も、別のファイルに残った古い印に負けない
+    #[test]
+    fn a_batch_clear_beats_the_old_mark_on_another_file_of_the_book() {
+        use crate::book_files::{reselect_primaries, Kind, Priority};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let library = env.state.library();
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', 5, 1)",
+                rusqlite::params![id, epub.replace(".epub", ".mobi")],
+            )
+            .unwrap();
+        let prefer = |kinds: &[Kind]| {
+            reselect_primaries(
+                &library.ingest_db.lock().unwrap(),
+                &Priority::with_kinds(kinds),
+            )
+            .unwrap();
+            ingest_reading_state(&env.state).unwrap();
+        };
+        let both = all_books(&env, &["Alpha", "Beta"]);
+        set_reading_marks(&env.state, &library, &both, Some(Mark::Finished)).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+
+        prefer(&[Kind::Mobi, Kind::Epub]);
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+        set_reading_marks(&env.state, &library, &both, None).unwrap();
+        assert!(env.reading("Alpha").is_none());
+        assert!(env.reading("Beta").is_none());
+
+        prefer(&[Kind::Epub, Kind::Mobi]);
+        assert!(env.reading("Alpha").is_none());
+    }
+
+    /// Reader が代表でないファイル (MOBI) の指紋で書いた読了は、指紋で本棚の本に結びつき、
+    /// その本の読了として見える。控えは代表の鍵に寄る
+    #[test]
+    fn a_finish_written_with_the_fingerprint_of_a_file_that_is_not_the_primary_reaches_the_book() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let mobi = epub.replace(".epub", ".mobi");
+        fs::write(&mobi, b"a mobi file of Alpha, which is not the primary").unwrap();
+        let mobi_fingerprint = fingerprint::of_file(Path::new(&mobi)).unwrap();
+        assert_ne!(
+            Some(mobi_fingerprint.clone()),
+            fingerprint::of_file(Path::new(&epub))
+        );
+        let library = env.state.library();
+        {
+            let conn = library.ingest_db.lock().unwrap();
+            let size = i64::try_from(fs::metadata(&mobi).unwrap().len()).unwrap();
+            conn.execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', ?3, 1)",
+                rusqlite::params![id, mobi, size],
+            )
+            .unwrap();
+        }
+        // Reader は、いまは無い場所のパスと、MOBI の指紋で読了を書いた
+        let file = reading_state::file_path(&env.local);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = "/moved/away/Alpha.mobi";
+        let json = serde_json::json!({ "version": 1, "books": { old: {
+            "path": old,
+            "fingerprint": mobi_fingerprint,
+            "progress": 1.0,
+            "finished": true,
+            "lastReadAt": "2026-09-01T00:00:00.000Z",
+        } } });
+        fs::write(&file, json.to_string()).unwrap();
+        crate::test_support::bump_mtime(&file);
+
+        ingest_reading_state(&env.state).unwrap();
+        let reading = env.reading("Alpha").expect("the finish reaches the book");
+        assert!(reading.finished);
+        assert!(env.reading("Beta").is_none());
+        // 読了の控えは、この本のどのファイルの鍵にあっても、代表の鍵に寄せて見える
+        let history = reading_history::load(&env.state.reading_history_file);
+        let conn = library.ingest_db.lock().unwrap();
+        let shelf = Shelf::new(&conn, library.path());
+        let viewed = moved_books::viewed_by_representative(
+            &shelf,
+            &history,
+            reading_history::Finished::order_key,
+        )
+        .unwrap();
+        assert_eq!(viewed[&epub].fingerprint, mobi_fingerprint);
+        drop(conn);
+        // 代表を MOBI に替えても、同じ本の読了のまま
+        crate::book_files::reselect_primaries(
+            &library.ingest_db.lock().unwrap(),
+            &crate::book_files::Priority::with_kinds(&[
+                crate::book_files::Kind::Mobi,
+                crate::book_files::Kind::Epub,
+            ]),
+        )
+        .unwrap();
+        ingest_reading_state(&env.state).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+    }
 
     #[test]
     fn ingests_reader_positions_once_until_the_file_changes() {
@@ -583,6 +774,7 @@ mod tests {
         reading_marks::set(
             &env.state.reading_marks_file,
             &epub,
+            &[],
             Some(Mark::Finished),
             fingerprint.clone(),
             far,
@@ -781,6 +973,7 @@ mod tests {
                 rusqlite::params![kept, ids[1]],
             )
             .unwrap();
+        db::rebuild_book_files(&library.ingest_db.lock().unwrap()).unwrap();
         // Gamma は Reader で最後に読んだ日時が 1 時間先にある (時計の進んだ端末)。
         // 付ける日時はそれより後にする
         env.write_reader_state(&[("Gamma", 0.3, false)]);

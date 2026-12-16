@@ -1,7 +1,9 @@
 //! キャッシュ用の SQLite データベース。
 //!
 //! このデータベースはライブラリを走査して作り直せる純粋なキャッシュなので、
-//! スキーマが変わったときは移行せず作り直す。
+//! スキーマが変わったときは移行せず作り直す。ただし、本のファイルを `book_files` に分けた
+//! 版 (19) へは、全冊の読み直しを避けるため、18 から作り直さずに移す (`MIGRATED_FROM`)。
+//! 0.3.0 の公開までに版 19 へ足す変更は、版を上げず、`SCHEMA_REVISION` の番号で 1 回ずつ当てる。
 
 use std::path::Path;
 
@@ -10,8 +12,99 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::series;
 
-/// スキーマのバージョン。変えたら既存のキャッシュは作り直される
-const SCHEMA_VERSION: i64 = 18;
+/// スキーマのバージョン。変えたら既存のキャッシュは作り直される (`MIGRATED_FROM` を除く)
+const SCHEMA_VERSION: i64 = 19;
+
+/// この版のキャッシュは、作り直さずに今の版へ移す。`books` の行は残し、`book_files` を足す
+/// (`apply_revisions` を最初から当てる)。0.3.0 の公開までに足す列や表は、`SCHEMA_REVISION` を
+/// 上げて足し、版は 19 のままにする
+const MIGRATED_FROM: i64 = 18;
+
+/// 改訂 1 の `book_files` の DDL。**書き換えない**。改訂 2 以降で列や索引を足すときは、新しい
+/// 番号の `ALTER TABLE` などを `apply_revisions` に足す (この定数を最新の形に直すと、18 から
+/// 移したキャッシュで、改訂 1 のあとの改訂が同じ列を二重に足して開けなくなる)。
+///
+/// 本のファイル。1 冊 (`books` の 1 行) が複数のファイルを持てる。`books.epub_path` とその形式・
+/// 大きさ・更新時刻・指紋は、代表のファイルの値で、ここの同じファイルの行と同じ値を持つ
+/// (`books.epub_path` は、同じ本の `book_files` に必ずある)。代表を選び直しても、一覧の問い合わせ
+/// は `books` だけを読めばよい。
+///
+/// 行を書くのは `book_files.rs` の関数 (走査が呼ぶ `sync_files`、代表の選び直し、指紋を残す
+/// `write_fingerprint`) だけで、SQL のトリガーは使わない。本を消すと、行も一緒に消える。
+/// 同じファイルが 2 冊の本にあってもよい (どちらの本も行を持ち、片方が奪われない)
+const REVISION_1_BOOK_FILES: &str = "
+    CREATE TABLE IF NOT EXISTS book_files (
+      book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      path TEXT NOT NULL,
+      -- 'epub'・'cbz'・'txt'・'mobi'・'kfx'・'pdf'・'cbt' (scanner::Format::as_str)
+      format TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      -- books.epub_mtime と同じ (ミリ秒)
+      mtime INTEGER NOT NULL DEFAULT 0,
+      fingerprint TEXT,
+      PRIMARY KEY (book_id, path)
+    ) WITHOUT ROWID;
+";
+
+/// 改訂 1 の `book_files` の索引。行を入れたあとに作る (入れる前に作ると、1 行ごとに索引も更新する)。
+/// 書き換えない
+const REVISION_1_BOOK_FILES_INDEXES: &str = "
+    -- 記録のパスから本を引く (crate::moved_books)
+    CREATE INDEX IF NOT EXISTS idx_book_files_path ON book_files(path);
+    -- 同じ大きさのファイルだけを、指紋の候補にする
+    CREATE INDEX IF NOT EXISTS idx_book_files_size ON book_files(file_size);
+";
+
+/// 版 19 の中の追加の番号。0.3.0 の公開までに版 19 へ足す変更は、この番号を 1 つ上げ、
+/// `apply_revisions` にその番号の分を足す。すでに版 19 で開いた開発中のキャッシュには、
+/// `meta` の `schema_revision` が前の番号であれば、足した分が 1 回ずつ当たる
+const SCHEMA_REVISION: i64 = 1;
+
+/// 番号 `from` より後の追加を、1 つずつ当てる
+fn apply_revisions(tx: &Connection, from: i64) -> rusqlite::Result<()> {
+    if from < 1 {
+        // 1: book_files を、外部キーを持つ今の形で作り直し、books から 1 冊 1 ファイルで入れる。
+        // 開発中に使っていたトリガーと古い表を捨てる。0.2.2 に戻したあとの上げ直しでも、0.2.2 は
+        // book_files を知らず消さないので、前に作った古い行が残っている (別の本の番号の行が
+        // 残る) ため、必ず作り直す
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS book_files_ai;
+             DROP TRIGGER IF EXISTS book_files_ad;
+             DROP TRIGGER IF EXISTS book_files_au_single;
+             DROP TRIGGER IF EXISTS book_files_au_multi;
+             DROP TABLE IF EXISTS book_files;",
+        )?;
+        tx.execute_batch(REVISION_1_BOOK_FILES)?;
+        rebuild_book_files(tx)?;
+        tx.execute_batch(REVISION_1_BOOK_FILES_INDEXES)?;
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_revision', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_REVISION.to_string()],
+    )?;
+    Ok(())
+}
+
+/// `book_files` を、`books` の代表のファイルだけ (1 冊 1 ファイル) から作り直す
+pub fn rebuild_book_files(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM book_files;
+         INSERT INTO book_files (book_id, path, format, file_size, mtime, fingerprint)
+         SELECT id, epub_path, format, file_size, epub_mtime, fingerprint FROM books;",
+    )
+}
+
+fn schema_revision(conn: &Connection) -> rusqlite::Result<i64> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS books (
@@ -425,13 +518,27 @@ fn restrict_permissions(path: &Path) {
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // スキーマの構築と user_version の更新を 1 つのトランザクションにまとめてあるので、
-    // 版が合っていれば表とトリガーがすべて揃っている
+    // 版が合っていれば表がすべて揃っている。版 19 の中の追加は、番号で 1 回ずつ当てる
     if current == SCHEMA_VERSION {
-        return Ok(());
+        let revision = schema_revision(conn)?;
+        if revision >= SCHEMA_REVISION {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        apply_revisions(&tx, revision)?;
+        return tx.commit();
     }
     let tx = conn.unchecked_transaction()?;
+    if current == MIGRATED_FROM {
+        // 作り直さずに移す。books の行はそのまま残し、1 冊 1 ファイルとして book_files を作る。
+        // 全冊を読み直さずに済む
+        apply_revisions(&tx, 0)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        return tx.commit();
+    }
     tx.execute_batch(
-        "DROP TABLE IF EXISTS annotations_fts;
+        "DROP TABLE IF EXISTS book_files;
+         DROP TABLE IF EXISTS annotations_fts;
          DROP TABLE IF EXISTS annotations;
          DROP TABLE IF EXISTS annotation_books;
          DROP TABLE IF EXISTS annotation_links;
@@ -452,6 +559,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     tx.execute_batch(DESCRIPTION_TRIGGER)?;
     tx.execute_batch(FTS_TRIGGERS)?;
     tx.execute_batch(ANNOTATION_TRIGGERS)?;
+    // 作り直したキャッシュも、18 から移したキャッシュと同じ改訂を、同じ順に当てる
+    apply_revisions(&tx, 0)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
 }
@@ -499,6 +608,7 @@ fn clear_books(conn: &Connection) -> rusqlite::Result<()> {
         "DROP TRIGGER IF EXISTS books_ad;
          DROP TRIGGER IF EXISTS books_descriptions_ad;
          DELETE FROM book_descriptions;
+         DELETE FROM book_files;
          DELETE FROM books;
          DELETE FROM book_tags;
          DELETE FROM book_groups;
@@ -1158,7 +1268,7 @@ mod tests {
     fn a_cache_of_another_schema_version_is_rebuilt() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.db");
-        for other in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        for other in [SCHEMA_VERSION - 2, SCHEMA_VERSION + 1] {
             let conn = open(&file).unwrap();
             insert(&conn, "/lib/a", "吾輩は猫である");
             conn.execute_batch(&format!("PRAGMA user_version = {other}"))
@@ -1175,6 +1285,361 @@ mod tests {
                 .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
         }
+    }
+
+    /// 18 の形 (book_files が無い) のキャッシュを作る
+    fn make_v18(file: &std::path::Path) -> Connection {
+        let conn = open(file).unwrap();
+        conn.execute_batch(
+            "DROP TABLE book_files;
+             DELETE FROM meta WHERE key = 'schema_revision';
+             PRAGMA user_version = 18;",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// 18 のキャッシュは作り直さずに移す。本の行はそのまま残り、book_files ができる。
+    /// 全冊を読み直さずに済ませるため
+    #[test]
+    fn a_version_18_cache_is_migrated_without_losing_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let conn = make_v18(&file);
+        conn.execute(
+            "INSERT INTO books (path, epub_path, format, file_size, epub_mtime, fingerprint, title)
+             VALUES ('/lib/a', '/lib/a/a.epub', 'epub', 11, 22, 'v1:fp', '吾輩は猫である'),
+                    ('/lib/b.cbz', '/lib/b.cbz', 'cbz', 33, 44, NULL, 'B')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = open(&file).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let titles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM books WHERE title <> ''", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(titles, 2);
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, format, file_size, mtime, fingerprint FROM book_files ORDER BY path",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, i64, i64, Option<String>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "/lib/a/a.epub".into(),
+                    "epub".into(),
+                    11,
+                    22,
+                    Some("v1:fp".into())
+                ),
+                ("/lib/b.cbz".into(), "cbz".into(), 33, 44, None),
+            ]
+        );
+        // 移したあとに本を消せば、ファイルの行も (外部キーの連鎖で) 消える
+        conn.execute("DELETE FROM books WHERE path = '/lib/b.cbz'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    /// 測定用 (`scripts/measure/` ではなく、`cargo test --release -- --ignored measure_` で使う)。
+    /// `HAYATE_MEASURE_DB` の場所に、18 の形で 2 万冊ぶんの合成のキャッシュを作る。本のデータは
+    /// リポジトリに入れず、題名・著者・パスは連番から作る
+    #[test]
+    #[ignore]
+    fn measure_make_v18_cache() {
+        let file = std::path::PathBuf::from(std::env::var("HAYATE_MEASURE_DB").unwrap());
+        let _ = std::fs::remove_file(&file);
+        let conn = make_v18(&file);
+        let books: i64 = std::env::var("HAYATE_MEASURE_BOOKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO books (path, epub_path, format, title, authors, publisher,
+                                        file_size, epub_mtime, fingerprint, tags)
+                     VALUES (?1, ?2, ?3, ?4, ?5, '出版社', ?6, ?7, ?8, 'タグ')",
+                )
+                .unwrap();
+            for n in 0..books {
+                let (dir, format, ext) = match n % 4 {
+                    0 => (true, "epub", "epub"),
+                    1 => (false, "cbz", "cbz"),
+                    2 => (true, "epub", "epub"),
+                    _ => (false, "txt", "txt"),
+                };
+                let folder = format!("/lib/{:03}/book-{n}", n % 500);
+                let file_path = format!("{folder}/book-{n}.{ext}");
+                let path = if dir { folder } else { file_path.clone() };
+                stmt.execute(rusqlite::params![
+                    path,
+                    file_path,
+                    format,
+                    format!("題名 {n}"),
+                    format!("著者 {}", n % 700),
+                    1_000_000 + n,
+                    1_700_000_000_000i64 + n,
+                    if n % 3 == 0 {
+                        Some(format!("v1:{n:016x}"))
+                    } else {
+                        None
+                    },
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// 測定用。作ってある 18 の形のキャッシュを開いて、19 への移行にかかる時間と、プロセスの
+    /// 最大の RSS (VmHWM) を出す
+    #[test]
+    #[ignore]
+    fn measure_migrate_v18_cache() {
+        let file = std::path::PathBuf::from(std::env::var("HAYATE_MEASURE_DB").unwrap());
+        let started = std::time::Instant::now();
+        let conn = open(&file).unwrap();
+        let elapsed = started.elapsed();
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+            .unwrap();
+        let size = |suffix: &str| {
+            std::fs::metadata(format!("{}{suffix}", file.display())).map_or(0, |m| m.len())
+        };
+        println!("MEASURE db_bytes={} wal_bytes={}", size(""), size("-wal"));
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let hwm = status
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap_or("");
+        println!(
+            "MEASURE migrate_ms={} files={files} {hwm}",
+            elapsed.as_millis()
+        );
+    }
+
+    /// 移したあとに開き直しても、もう一度は移さない (行が増えない)
+    #[test]
+    fn the_migration_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let conn = make_v18(&file);
+        insert(&conn, "/lib/a", "A");
+        drop(conn);
+        for _ in 0..2 {
+            let conn = open(&file).unwrap();
+            let files: i64 = conn
+                .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(files, 1);
+        }
+    }
+
+    fn files_of_cache(conn: &Connection) -> Vec<(i64, String)> {
+        let mut stmt = conn
+            .prepare("SELECT book_id, path FROM book_files ORDER BY book_id, path")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// 0.2.2 に戻して、また 0.3.0 に上げる。0.2.2 は `book_files` を知らないので、版 18 として作り
+    /// 直すときに消さず、外部キーも効かせない。残った古い行を、上げるときに捨てて作り直す
+    #[test]
+    fn going_back_to_the_old_app_and_up_again_rebuilds_the_file_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = open(&file).unwrap();
+            insert(&conn, "/lib/a", "A");
+            rebuild_book_files(&conn).unwrap();
+            assert_eq!(files_of_cache(&conn).len(), 1);
+        }
+        {
+            // 0.2.2: 外部キーは効かず、books の行は作り直され、book_files は残る。meta は新しくなる
+            let conn = open(&file).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM books;")
+                .unwrap();
+            insert(&conn, "/lib/b", "B");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key = 'schema_revision'; PRAGMA user_version = 18;",
+            )
+            .unwrap();
+            let stale: i64 = conn
+                .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stale, 1, "古い行が残っている");
+        }
+        let conn = open(&file).unwrap();
+        let rows = files_of_cache(&conn);
+        let expected: Vec<(i64, String)> = conn
+            .prepare("SELECT id, epub_path FROM books")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// 作り直したキャッシュと、18 から移したキャッシュは、表・索引・トリガーの定義まで同じ
+    #[test]
+    fn a_fresh_cache_and_a_migrated_one_have_the_same_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = |conn: &Connection| -> Vec<(String, String, String, Option<String>)> {
+            conn.prepare(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let fresh = open(&dir.path().join("fresh.db")).unwrap();
+        let migrated_file = dir.path().join("migrated.db");
+        drop(make_v18(&migrated_file));
+        let migrated = open(&migrated_file).unwrap();
+        assert_eq!(schema(&fresh), schema(&migrated));
+        assert_eq!(
+            schema_revision(&fresh).unwrap(),
+            schema_revision(&migrated).unwrap()
+        );
+    }
+
+    /// 3ed24db の形 (主キーが path、トリガーあり、番号なし) の版 19 のキャッシュも、上げ直すと
+    /// 今の形になる。トリガーは消え、行は books から作り直される
+    #[test]
+    fn a_cache_in_the_first_development_form_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = make_v18(&file);
+            conn.execute_batch(
+                "CREATE TABLE book_files (
+                   path TEXT PRIMARY KEY, book_id INTEGER NOT NULL, format TEXT NOT NULL,
+                   file_size INTEGER NOT NULL DEFAULT 0, mtime INTEGER NOT NULL DEFAULT 0,
+                   fingerprint TEXT) WITHOUT ROWID;
+                 CREATE INDEX idx_book_files_book ON book_files(book_id);
+                 CREATE TRIGGER book_files_ai AFTER INSERT ON books BEGIN
+                   INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
+                   VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
+                 END;
+                 CREATE TRIGGER book_files_ad AFTER DELETE ON books BEGIN
+                   DELETE FROM book_files WHERE book_id = OLD.id;
+                 END;
+                 PRAGMA user_version = 19;",
+            )
+            .unwrap();
+            insert(&conn, "/lib/a", "A");
+            conn.execute(
+                "INSERT INTO book_files (path, book_id, format) VALUES ('/stale', 99, 'epub')",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&file).unwrap();
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'book_files_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 0);
+        let rows = files_of_cache(&conn);
+        let expected: Vec<(i64, String)> = conn
+            .prepare("SELECT id, epub_path FROM books")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(schema_revision(&conn).unwrap(), SCHEMA_REVISION);
+    }
+
+    /// 移行が途中で失敗したら、全部巻き戻る (版は 18 のまま、books は無傷、book_files は無い)
+    #[test]
+    fn a_failed_migration_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = make_v18(&file);
+            insert(&conn, "/lib/a", "A");
+            // 改訂 1 の途中 (索引の作成) で失敗させる
+            conn.execute_batch("CREATE TABLE idx_book_files_size (x)")
+                .unwrap();
+        }
+        assert!(open(&file).is_err());
+        let conn = Connection::open(&file).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 18);
+        let books: i64 = conn
+            .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(books, 1);
+        let has_files: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'book_files'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_files, 0);
+    }
+
+    /// 0.3.0 を出す前に版 19 へ足した分は、すでに 19 になっている開発中のキャッシュにも 1 回だけ当たる
+    #[test]
+    fn an_addition_to_version_19_is_applied_once_to_a_cache_already_at_19() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = open(&file).unwrap();
+            insert(&conn, "/lib/a", "A");
+            rebuild_book_files(&conn).unwrap();
+            // 版 19 だが、足す前の番号 (0) で作られたキャッシュ。ファイルの行は食い違っている
+            conn.execute_batch(
+                "DELETE FROM book_files; DELETE FROM meta WHERE key = 'schema_revision';",
+            )
+            .unwrap();
+        }
+        let conn = open(&file).unwrap();
+        assert_eq!(files_of_cache(&conn).len(), 1);
+        assert_eq!(schema_revision(&conn).unwrap(), SCHEMA_REVISION);
+        // 番号が合っていれば、もう当てない (消した行は戻らない)
+        conn.execute("DELETE FROM book_files", []).unwrap();
+        drop(conn);
+        let conn = open(&file).unwrap();
+        assert!(files_of_cache(&conn).is_empty());
     }
 
     #[test]

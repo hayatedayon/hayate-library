@@ -10,6 +10,7 @@
 mod annotation_index;
 mod annotations;
 mod app_settings;
+mod book_files;
 mod book_organization;
 mod cover_store;
 mod covers;

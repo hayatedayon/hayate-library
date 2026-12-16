@@ -337,7 +337,8 @@ fn fill_fingerprints_with(
                 .reader()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let mut select = conn.prepare_cached(
-                "SELECT epub_path, epub_mtime, file_size FROM books WHERE id = ?1",
+                "SELECT path, mtime, file_size FROM book_files
+                 WHERE book_id = ?1 AND path = (SELECT epub_path FROM books WHERE id = ?1)",
             )?;
             chunk
                 .iter()
@@ -347,6 +348,7 @@ fn fill_fingerprints_with(
                             Ok((
                                 StoredFingerprint {
                                     id,
+                                    path: row.get(0)?,
                                     fingerprint: None,
                                     epub_mtime: row.get(1)?,
                                     file_size: row.get(2)?,

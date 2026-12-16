@@ -125,6 +125,7 @@ mod tests {
             [],
         )
         .unwrap();
+        crate::test_support::register_files(&conn);
         (dir, conn)
     }
 
