@@ -332,15 +332,18 @@ The `CI success` check aggregates every job. Pull requests that only touch docum
 
 ## 紹介のページ / Project page
 
-`site/` は Hayate Library の紹介のページ（日本語が `site/index.html`、英語が `site/en/index.html`）で、静的な HTML・CSS・画像・フォントだけです。`scripts/landing/build.py`（アプリごとの文言は `content.py`）が作り、生成した `site/` をコミットします。手で書き換えません。
-`site/` is the project page for Hayate Library (Japanese at `site/index.html`, English at `site/en/index.html`), made only of static HTML, CSS, images and fonts. `scripts/landing/build.py` (the wording is in `content.py`) generates it, and the generated `site/` is committed. Do not edit it by hand.
+`site/` は Hayate Library の紹介のページ（日本語が `site/index.html`、英語が `site/en/index.html`）で、静的な HTML・CSS・画像だけです。`scripts/landing/build.py`（アプリごとの文言は `content.py`）が作り、生成した `site/` をコミットします。手で書き換えません。
+`site/` is the project page for Hayate Library (Japanese at `site/index.html`, English at `site/en/index.html`), made only of static HTML, CSS and images. `scripts/landing/build.py` (the wording is in `content.py`) generates it, and the generated `site/` is committed. Do not edit it by hand.
 
 ```sh
-# fontTools と brotli のある Python で (リポジトリの依存ではない。ImageMagick の magick も要る)
-python3 scripts/landing/build.py [--fonts DokushoUD の woff2 のあるフォルダ]
+# ImageMagick の magick が要る (リポジトリの依存ではない)
+python3 scripts/landing/build.py
 ```
 
-- 文字は読書 UD（`DokushoUD*.woff2`）をページに出る字だけのサブセットにして `site/assets/fonts/` に置きます。外部の読み込み（CDN・Web フォント・解析）は無く、リンクはすべて相対です（`/hayate-…/` のサブパスで動きます）。 / The page text is Dokusho UD, subset to the characters the page uses. There are no external loads, and every link is relative, so it works under the `/hayate-…/` subpath.
+- 文字は読書 UD で、字体のファイルは `site/` に置かず、dokusho-ud-fonts の GitHub Pages が配る、字ごとに分けた字体のファイル（以下、塊）を指す CSS を読み込みます。 / The page text is Dokusho UD; the font files are not kept in `site/`, and the page loads the CSS, served by the GitHub Pages of dokusho-ud-fonts, that points to font files split by character (hereafter "chunks").
+- ページに出る字が増えたときは、dokusho-ud-fonts で塊を作るワークフロー `pages.yml` を動かして作り直すまで、増えた字のために余分な塊が読まれます。 / When the characters on the page increase, extra chunks are loaded for the new characters until `pages.yml`, the workflow in dokusho-ud-fonts that builds the chunks, is run to rebuild them.
+- 字体の CSS が読めないときの表示は、代わりの字体です。 / When the font CSS cannot be loaded, the page is shown in a fallback font.
+- リンクはすべて相対で、字体の CSS のほかに外から読むものは無いので、`/hayate-…/` のサブパスの下でも動きます。 / Every link is relative and nothing is loaded from outside except the font CSS, so the page works under the `/hayate-…/` subpath.
 - スクリーンショットは `docs/` の PNG を WebP にして置きます。画面を変えて `npm run screenshots` で撮り直したら、`build.py` も動かします。 / Screenshots are the PNGs in `docs/`, converted to WebP. After retaking them with `npm run screenshots`, run `build.py` again.
 - 確かめるには、`python3 -m http.server --bind 127.0.0.1` を `/hayate-library/` のサブパスに見立てて置き、明・暗と 360px の幅で見ます。 / To check it, serve the folder under a `/hayate-library/` subpath with `python3 -m http.server --bind 127.0.0.1` and look at it in light, dark and at 360px.
 - [Pages ワークフロー](.github/workflows/pages.yml) は、`site/` をそのまま包んで GitHub Pages に出します。リポジトリが非公開の間は、どのジョブも飛ばされて何もしません。 / The [Pages workflow](.github/workflows/pages.yml) packages `site/` as is and deploys it. While the repository is private, every job is skipped.

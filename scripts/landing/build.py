@@ -2,14 +2,14 @@
 """GitHub Pages に置く紹介のページ (site/) を作る。Hayate Reader と Hayate Library で同じファイルを使う。
 
 アプリごとの違いは同じ場所の content.py に書く (名前・文言・スクリーンショット・節)。このファイルは
-ページの骨組み、CSS、フォントのサブセットと画像の書き出しをする。
+ページの骨組み、CSS と画像の書き出しをする。
 
-    python3 scripts/landing/build.py [--fonts フォルダ]
+    python3 scripts/landing/build.py
 
-- 日本語が site/index.html、英語が site/en/index.html。外部の読み込みは無く、リンクはすべて相対 (サブパスで動く)
-- 文字は読書 UD (DokushoUD*.woff2)。ページに出る字だけのサブセットにして site/assets/fonts/ に置く
-- スクリーンショットは docs/ の PNG を WebP にして site/assets/img/ に置く (ImageMagick の `magick` が要る)
-- fontTools と brotli が要る (リポジトリの依存ではない。dokusho-ud-fonts の .venv などで動かす)。
+- 日本語が site/index.html、英語が site/en/index.html。リンクはすべて相対 (サブパスで動く)。
+  外から読むのは、読書 UD の字体の CSS (dokusho-ud-fonts の GitHub Pages) だけ
+- 文字は読書 UD。字体は site/ に置かず、上の CSS が字ごとに分けた塊を読み込む
+- スクリーンショットは docs/ の PNG を WebP にして site/assets/img/ に置く (ImageMagick の `magick` が要る)。
   生成物 (site/) はコミットするので、CI や配信のときには動かさない
 """
 
@@ -19,7 +19,6 @@ import re
 import shutil
 import subprocess
 import sys
-from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 ROOT = Path(__file__).resolve().parent.parent.parent
 SITE = ROOT / "site"
 ASSETS = SITE / "assets"
+# 読書 UD の字体の CSS。紹介ページ用に字ごとに分けた塊を、dokusho-ud-fonts の GitHub Pages が配る (塊の名前は内容で変わるが、この URL は変わらない)
+FONT_CSS = "https://hayatedayon.github.io/dokusho-ud-fonts/web/dokusho-ud-web.css"
 
 # ----------------------------------------------------------------------------------------------
 # 部品。content.py が使う
@@ -530,7 +531,7 @@ def head_html(app: dict, lang: str, t: dict, og_image: str, og_extra: str = "") 
             f'<meta property="og:url" content="{ja_url if lang == "ja" else en_url}">\n'
             f'<meta property="og:locale" content="{"ja_JP" if lang == "ja" else "en_US"}">\n'
             f'<meta property="og:image" content="{og_image}">\n{og_extra}<meta name="twitter:card" content="summary_large_image">\n'
-            f'<link rel="preload" href="{base}assets/fonts/gothic-bold.woff2" as="font" type="font/woff2" crossorigin>\n'
+            f'<link rel="stylesheet" href="{FONT_CSS}">\n'
             f'<link rel="stylesheet" href="{base}assets/style.css">\n'
             f'<script>{SCRIPT_HEAD}</script>\n</head>\n')
 
@@ -605,112 +606,6 @@ def page_showcase(app: dict, lang: str, main: str, imgs: dict) -> str:
 
 
 # ----------------------------------------------------------------------------------------------
-# フォントのサブセット
-
-class TextCollector(HTMLParser):
-    """body の中の字を、太字のゴシック・標準のゴシック・明朝に分けて集める"""
-    VOID = {"meta", "link", "br", "img", "input", "hr"}
-    BOLD = {"h1", "h2", "h3", "th", "strong", "b"}
-    SKIP = {"script", "style", "title", "kbd", "code"}
-
-    def __init__(self):
-        super().__init__()
-        self.stack: list[tuple[bool, bool, bool]] = []
-        self.text = {"bold": set(), "gothic": set(), "mincho": set()}
-        self.in_body = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "body":
-            self.in_body = True
-        if tag in self.VOID:
-            return
-        a = dict(attrs)
-        classes = (a.get("class") or "").split()
-        p = self.stack[-1] if self.stack else (False, False, False)
-        bold = p[0] or tag in self.BOLD or "btn" in classes or "mark" in classes or "lead" in classes or "eyebrow" in classes
-        gothic = p[1] or tag == "summary" or "sglyph" in classes or "ui" in classes or "bar" in classes or "links" in classes or "series" in classes
-        skip = p[2] or tag in self.SKIP
-        self.stack.append((bold, gothic, skip))
-        # 画像の代替文は読み上げ専用で、画面には出ない
-
-    def handle_endtag(self, tag):
-        if tag in self.VOID or not self.stack:
-            return
-        self.stack.pop()
-
-    def handle_data(self, data):
-        if not self.in_body or not self.stack:
-            return
-        bold, gothic, skip = self.stack[-1]
-        if skip:
-            return
-        chars = {c for c in data if not c.isspace()}
-        self.text["bold" if bold else "gothic" if gothic else "mincho"].update(chars)
-
-
-def make_subset(source: Path, chars: set[str], out: Path) -> int:
-    from fontTools import subset
-    from fontTools.ttLib import TTFont
-
-    options = subset.Options()
-    options.layout_features = ["*"]  # vert・vrt2・halt・chws などの組版の機能を残す
-    options.name_IDs = ["*"]
-    options.name_languages = ["*"]
-    options.name_legacy = True
-    options.notdef_outline = True
-    options.glyph_names = False
-    options.hinting = True
-    options.flavor = "woff2"
-    options.drop_tables += ["meta"]
-    font = TTFont(source, recalcTimestamp=False)
-    missing = sorted(c for c in chars if ord(c) not in font.getBestCmap())
-    if missing:
-        raise SystemExit(f"{source.name} に無い字があります: {''.join(missing)}")
-    subsetter = subset.Subsetter(options)
-    subsetter.populate(text="".join(sorted(chars)))
-    subsetter.subset(font)
-    features = {r.FeatureTag for r in font["GSUB"].table.FeatureList.FeatureRecord}
-    if "vert" not in features:
-        raise SystemExit(f"{out.name}: サブセットに vert が残っていません")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    font.flavor = "woff2"
-    font.save(out)
-    return out.stat().st_size
-
-
-FACES = [
-    # (ファイル名, 家族名, 太さ, 元のフォント, 字の集合)
-    ("mincho", "Dokusho UD Mincho", 400, "DokushoUDMincho-Regular.woff2"),
-    ("gothic", "Dokusho UD Gothic", 400, "DokushoUDGothic-Regular.woff2"),
-    ("gothic-bold", "Dokusho UD Gothic", 700, "DokushoUDGothic-Bold.woff2"),
-]
-
-
-def build_fonts(pages: list[str], fonts_dir: Path) -> list[Path]:
-    collected = {"bold": set(), "gothic": set(), "mincho": set()}
-    for page_html in pages:
-        c = TextCollector()
-        c.feed(page_html)
-        for k in collected:
-            collected[k] |= c.text[k]
-    ascii_chars = {chr(x) for x in range(0x21, 0x7F)}
-    sets = {"mincho": collected["mincho"] | ascii_chars,
-            "gothic": collected["gothic"] | collected["bold"] | ascii_chars,
-            "gothic-bold": collected["bold"] | ascii_chars}
-    css = []
-    outputs = []
-    for stem, family, weight, source in FACES:
-        out = ASSETS / "fonts" / f"{stem}.woff2"
-        size = make_subset(fonts_dir / source, sets[stem], out)
-        print(f"{out.relative_to(ROOT)}: {len(sets[stem])} 字, {size:,} bytes")
-        outputs.append(out)
-        css.append(f'@font-face{{font-family:"{family}";font-weight:{weight};font-style:normal;font-display:swap;'
-                   f'src:url("fonts/{stem}.woff2") format("woff2")}}')
-    shutil.copyfile(fonts_dir / "OFL.txt", ASSETS / "fonts" / "OFL.txt")
-    return css
-
-
-# ----------------------------------------------------------------------------------------------
 # 画像
 
 def prepare_images(sources: dict[str, str], suffix: str = "") -> dict[str, dict]:
@@ -769,12 +664,8 @@ def main() -> int:
     import content
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--fonts", type=Path, default=None, help="DokushoUD*.woff2 と OFL.txt のあるフォルダ")
     parser.add_argument("--update-icons", action="store_true", help="icons/*.svg を docs/logo.svg から取り出し直す")
     args = parser.parse_args()
-    fonts_dir = args.fonts or next((ROOT / p for p in content.FONT_DIRS if (ROOT / p / "DokushoUDMincho-Regular.woff2").exists()), None)
-    if not fonts_dir:
-        raise SystemExit("読書 UD の woff2 が見つかりません (--fonts で指定してください)")
     app = content.APP
     ASSETS.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / app["icon"], ASSETS / "icon.png")
@@ -812,8 +703,7 @@ def main() -> int:
             pages[lang] = page_showcase(app, lang, content.main_showcase(lang, imgs), imgs)
         else:
             pages[lang] = page(app, lang, content.main_sections(lang, imgs), imgs)
-    face_css = build_fonts(list(pages.values()), fonts_dir)
-    css = "\n".join(face_css) + "\n" + CSS.lstrip("\n")
+    css = CSS.lstrip("\n")
     if showcase:
         css += CSS_SHOWCASE.lstrip("\n") + accent_css(app)
         css += app.get("extra_css", "")  # そのアプリだけの CSS (content.py が持つ)

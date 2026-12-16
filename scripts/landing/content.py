@@ -2,9 +2,6 @@
 
 from build import ph, ph_html, band, series_section, story, figure, link_list, more, table, speed_section
 
-# 読書 UD の woff2 は Hayate Reader が同梱している (このリポジトリのフォントは、画面用のゴシックの TTF だけ)。
-# 隣に Reader のリポジトリが無いときは `--fonts フォルダ` で指定する
-FONT_DIRS = ["../hayate-reader/public/fonts/DokushoUD"]
 REPOSITORY = "https://github.com/hayatedayon/hayate-library"
 READER = "https://hayatedayon.github.io/hayate-reader/"
 FONTS = "https://hayatedayon.github.io/dokusho-ud-fonts/"
@@ -95,7 +92,7 @@ APP = {
                 '「Hayate Library」の名称とロゴ・アイコンは MIT ライセンスの対象ではありません。改変したものを配布するときは、名称とアイコンを変えてください'
                 '（<a href="' + REPOSITORY + '/blob/main/TRADEMARKS.md">TRADEMARKS.md</a>）。</p>'
                 '<p>画面は <a href="' + SLINT + '">Slint</a> で描いています（Made with Slint）。画面の本はパブリックドメインの作品で、表紙と書誌は見本として作ったものです。</p>'
-                '<p>このページの文字は <a href="' + FONTS + '">読書 UD</a> で組んでいます（<a href="assets/fonts/OFL.txt">SIL Open Font License 1.1</a>）。</p>'),
+                '<p>このページの文字は <a href="' + FONTS + '">読書 UD</a> で組んでいます（<a href="' + FONTS + 'OFL.txt">SIL Open Font License 1.1</a>）。</p>'),
         },
         "en": {
             "name": "Hayate Library",
@@ -126,7 +123,7 @@ APP = {
                 'The name "Hayate Library" and its logo and icon are not covered by it. If you distribute a modified version, change the name and the icon '
                 '(<a href="' + REPOSITORY + '/blob/main/TRADEMARKS.md">TRADEMARKS.md</a>).</p>'
                 '<p>The interface is drawn with <a href="' + SLINT + '">Slint</a> (Made with Slint). The books on screen are public domain works; the covers and bibliographic data were made as samples.</p>'
-                '<p>This page is set in <a href="' + FONTS + 'en/">Dokusho UD</a> (<a href="../assets/fonts/OFL.txt">SIL Open Font License 1.1</a>).</p>'),
+                '<p>This page is set in <a href="' + FONTS + 'en/">Dokusho UD</a> (<a href="' + FONTS + 'OFL.txt">SIL Open Font License 1.1</a>).</p>'),
         },
     },
 }
