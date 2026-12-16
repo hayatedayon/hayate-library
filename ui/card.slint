@@ -154,7 +154,7 @@ export component BookCard inherits Rectangle {
         if card.is-series {
             return Messages.books(card.count);
         }
-        let format = card.format == "txt" ? @tr("Text") : card.format == "cbz" ? @tr("Comic") : "";
+        let format = card.format == "txt" ? @tr("Text") : card.format == "cbz" ? @tr("Comic") : card.format == "mobi" ? "MOBI" : card.format == "kfx" ? "KFX" : card.format == "pdf" ? "PDF" : card.format == "cbt" ? "CBT" : "";
         let reading = card.reading == 2 ? @tr("Finished") : card.reading == 1 ? Messages.progress(card.percent) : "";
         let sep = @tr(" · ");
         let first = card.series-label;

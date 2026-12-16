@@ -200,7 +200,11 @@ pub fn cover_entry(path: &Path, format: super::Format) -> Option<String> {
     match format {
         super::Format::Epub => read_epub(path).ok()?.cover_entry,
         super::Format::Comic => first_page(&open(path).ok()?),
-        super::Format::Text => None,
+        super::Format::Text
+        | super::Format::Mobi
+        | super::Format::Kfx
+        | super::Format::Pdf
+        | super::Format::ComicTar => None,
     }
 }
 

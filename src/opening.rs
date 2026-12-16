@@ -26,10 +26,11 @@ pub(crate) fn open_book(
     let (file, format) = library::book_file(&*library.reader()?, id)
         .map_err(internal)?
         .ok_or(UserError::new("bookNotFound"))?;
-    let format = Format::from_db(&format);
+    // 知らない形式の値 (新しい版のキャッシュなど) は、開かない
+    let format = Format::from_db(&format).ok_or(UserError::new("bookNotFound"))?;
     let missing = match format {
         Format::Epub => "epubNotFound",
-        Format::Comic | Format::Text => "bookFileNotFound",
+        _ => "bookFileNotFound",
     };
     let real = files::resolve_library_file(library.path(), Path::new(&file))
         .ok_or(UserError::new(missing))?;
