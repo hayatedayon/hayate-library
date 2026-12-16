@@ -67,6 +67,8 @@ pub struct BookDetail {
     pub(crate) organization: crate::organization::BookOrganization,
     /// 同じ本の、代表でないファイル (詳細の「ほかの形式」)。優先の順。`crate::get_book` が埋める
     pub other_files: Vec<crate::book_files::OtherFile>,
+    /// 代表のファイルの DRM の印 (詳細だけに出す)。見分け方が決まるまでは、どの本も `NotMarked`
+    pub drm: crate::book_files::Drm,
 }
 
 /// シリーズの中の 1 冊を指すもの。詳細の「次の巻」やシリーズの「続きを読む」に使う
@@ -406,6 +408,7 @@ pub fn get_book(conn: &Connection, id: i64) -> rusqlite::Result<Option<BookDetai
                 next_volume: None,
                 organization: Default::default(),
                 other_files: Vec::new(),
+                drm: crate::book_files::Drm::NotMarked,
             })
         },
     )
@@ -1106,6 +1109,18 @@ mod tests {
         );
         let stats = get_stats(&conn).unwrap();
         assert_eq!((stats.total_books, stats.total_authors), (2, 1));
+    }
+
+    #[test]
+    fn no_book_is_marked_as_drm_until_a_way_to_tell_is_decided() {
+        let (_dir, conn) = db_with_books(&[("Book", "A")]);
+        let id: i64 = conn
+            .query_row("SELECT id FROM books", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            get_book(&conn, id).unwrap().unwrap().drm,
+            crate::book_files::Drm::NotMarked
+        );
     }
 
     fn id_of(conn: &Connection, title: &str) -> i64 {

@@ -554,6 +554,7 @@ fn summary_info(summary: &BookSummary) -> BookInfo {
         description: SharedString::new(),
         has_next: false,
         next_title: SharedString::new(),
+        drm: false,
     }
 }
 
@@ -566,6 +567,7 @@ fn book_info(book: &BookDetail) -> BookInfo {
             Some(reading_marks::Status::Finished) => 3,
         },
         description: super::html_text::to_text(&book.description).into(),
+        drm: book.drm == crate::book_files::Drm::Protected,
         has_next: book.next_volume.is_some(),
         next_title: book
             .next_volume
@@ -664,6 +666,25 @@ mod tests {
         assert_eq!(local_date("", &tokyo), None);
         assert_eq!(local_date("yesterday", &tokyo), None);
         assert_eq!(local_date("2026-13-01T00:00:00Z", &tokyo), None);
+    }
+
+    #[test]
+    fn the_drm_mark_shows_in_the_detail_only_when_the_book_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        conn.execute(
+            "INSERT INTO books (path, epub_path, title) VALUES ('/a', '/a/b.azw3', 'Book')",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        let mut book = crate::library::get_book(&conn, id).unwrap().unwrap();
+        assert!(!book_info(&book).drm);
+        // 一覧に並べた本の情報だけで出す詳細にも、カードにも印は付かない
+        assert!(!summary_info(&book.summary).drm);
+        book.drm = crate::book_files::Drm::Protected;
+        assert!(book_info(&book).drm);
+        assert!(!summary_info(&book.summary).drm);
     }
 
     #[test]

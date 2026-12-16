@@ -12,6 +12,12 @@
 //!       はやて図書室 01.cbz      フォルダに置いただけの本。書誌と表紙は中から読む ([`archive`])
 //!     Aozora/
 //!       kokoro.txt              青空文庫形式のテキスト。表題と著者は見出しから読む ([`aozora`])
+//!     Kindle/
+//!       novel.azw3              MOBI 系・KFX 系・PDF・CBT は、先頭の印だけを確かめて並べる。
+//!                               題名はファイルの名前、表紙は代わりの表紙 (本は開かない)
+//!
+//! フォルダに置いただけの `.kepub`・`.ibooks` は、中身が EPUB なので `.epub` と同じに読む。
+//! 読めなくても ZIP であれば、読まずに並べる。
 //!
 //! OPF の本のフォルダには、EPUB・コミック (.cbz・.cbt)・MOBI 系・KFX 系・PDF・青空文庫形式の
 //! テキスト (.txt) を置ける (本を管理するソフトは、ほかの形式の本も同じ形で置く)。同じ形式の
@@ -711,9 +717,17 @@ fn inspect_file(file: &Path, cached: Option<Cached>) -> Result<Option<BookRow>, 
                 // 青空文庫形式でないテキストは本ではない
                 None => return Ok(None),
             },
-            Format::Epub => archive::read_epub(file)?,
-            // 拡張子を拾うまで (この版では) ここには来ない。来ても並べない
-            Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => return Ok(None),
+            Format::Epub => match archive::read_epub(file) {
+                Ok(inside) => inside,
+                // .kepub・.ibooks は、読めなくても ZIP であれば読まずに並べる (.epub は今までどおり
+                // 読めなかった本として数える)
+                Err(_) if walk::is_epub_variant(file) => unread_inside(file, format)?,
+                Err(reason) => return Err(reason),
+            },
+            // 中身は読まない。先頭の印だけを確かめて、題名はファイルの名前、表紙は代わりの表紙にする
+            Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => {
+                unread_inside(file, format)?
+            }
         };
         (format, inside)
     };
@@ -747,6 +761,26 @@ fn inspect_file(file: &Path, cached: Option<Cached>) -> Result<Option<BookRow>, 
     }))
 }
 
+/// 本の中身を読まずに並べるときの書誌 (空。題名は呼び出し側がファイルの名前にする) と、表紙 (無い)。
+/// 先頭の印がその形式のものでなければ、並べずに `Err` (読めなかった本として数え、前回の行は残す。
+/// 利用者が置いたファイルが一覧に出ない理由に気づけるように)。先頭を読めなくても `Err`。
+/// 印の確かめは、開くときの確かめ ([`crate::opener`]) と同じ
+fn unread_inside(file: &Path, format: Format) -> Result<archive::Inside, String> {
+    let head = crate::opener::read_head(file).map_err(|err| format!("先頭を読めません: {err}"))?;
+    let looks_right = match format {
+        // .kepub・.ibooks は EPUB の値のままで、入れ物は ZIP
+        Format::Epub => head.starts_with(&crate::opener::ZIP_SIGNATURE),
+        _ => crate::opener::has_signature(&head, format),
+    };
+    if !looks_right {
+        return Err(format!("先頭の印が {} ではありません", format.as_str()));
+    }
+    Ok(archive::Inside {
+        metadata: OpfMetadata::default(),
+        cover_entry: None,
+    })
+}
+
 /// 本のフォルダに置く表紙ファイルの名前 (小文字)。前にあるほど優先する
 const COVER_FILE_NAMES: [&str; 5] = [
     "cover.jpg",
@@ -766,8 +800,10 @@ struct BookDir {
 
 /// 本のフォルダの本のファイルの形式。拡張子 (小文字の名前の終わり) で決める
 fn folder_book_format(lower_name: &str) -> Option<Format> {
-    const EXTENSIONS: [(&str, Format); 12] = [
+    const EXTENSIONS: [(&str, Format); 14] = [
         (".epub", Format::Epub),
+        (".kepub", Format::Epub),
+        (".ibooks", Format::Epub),
         (".cbz", Format::Comic),
         (".txt", Format::Text),
         (".mobi", Format::Mobi),
@@ -1798,6 +1834,188 @@ mod tests {
         assert_eq!(scan(&conn, lib.path()).removed, 1);
     }
 
+    /// 置いただけの、MOBI 系・KFX 系・PDF・CBT。形式ごとの印だけを持つ
+    fn put_unread_books(dir: &Path) -> Vec<(&'static str, &'static str, Format)> {
+        let books = [
+            ("novel.azw3", "novel", Format::Mobi),
+            ("old.MOBI", "old", Format::Mobi),
+            ("kindle.kfx", "kindle", Format::Kfx),
+            ("paper.pdf", "paper", Format::Pdf),
+            ("pages.cbt", "pages", Format::ComicTar),
+        ];
+        for (name, _, format) in books {
+            fs::write(dir.join(name), crate::opener::tests::signed(format)).unwrap();
+        }
+        books.to_vec()
+    }
+
+    #[test]
+    fn shelves_loose_mobi_kfx_pdf_and_cbt_without_reading_them() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let shelf = lib.path().join("Kindle");
+        fs::create_dir_all(&shelf).unwrap();
+        let books = put_unread_books(&shelf);
+
+        let progress = scan(&conn, lib.path());
+        assert_eq!(
+            (progress.total, progress.updated, progress.errors),
+            (5, 5, 0)
+        );
+        // 記録の道は正規化した道 (Windows の \\?\ や macOS の /private を含む)
+        let shelf_on_record = fs::canonicalize(&shelf).unwrap();
+        for (name, title, format) in books {
+            // 題名はファイルの名前、書誌は空、表紙は無い (代わりの表紙になる)。1 ファイル 1 冊
+            let row: (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+            ) = conn
+                .query_row(
+                    "SELECT title, format, authors, cover_path, cover_entry, epub_path
+                     FROM books WHERE title = ?1",
+                    [title],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(row.1, format.as_str(), "{name}");
+            assert_eq!((row.2.as_str(), row.3, row.4), ("", None, None), "{name}");
+            assert_eq!(row.5, path_string(&shelf_on_record.join(name)), "{name}");
+            assert_eq!(files_of(&conn, title).len(), 1, "{name}");
+        }
+
+        // 変わっていなければ読み直さない (stat だけ)。消せば一覧からも消える
+        assert_eq!(scan(&conn, lib.path()).skipped, 5);
+        fs::remove_file(shelf.join("paper.pdf")).unwrap();
+        assert_eq!(scan(&conn, lib.path()).removed, 1);
+    }
+
+    #[test]
+    fn a_loose_file_without_the_signature_of_its_format_is_not_shelved_and_counts_as_unreadable() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        for name in ["script.pdf", "script.azw3", "script.kfx", "script.cbt"] {
+            fs::write(lib.path().join(name), "#!/bin/sh\necho pwned\n").unwrap();
+        }
+        // 別の形式の印を持つファイル
+        fs::write(lib.path().join("really-a-pdf.mobi"), b"%PDF-1.7\n").unwrap();
+        fs::write(lib.path().join("empty.pdf"), b"").unwrap();
+        fs::write(
+            lib.path().join("good.pdf"),
+            crate::opener::tests::signed(Format::Pdf),
+        )
+        .unwrap();
+
+        let progress = scan(&conn, lib.path());
+        // 印の無い 6 つは、並べず、読めなかった本として数える
+        assert_eq!((progress.updated, progress.errors), (1, 6));
+        assert_eq!(titles(&conn), ["good"]);
+
+        // 並んでいた本が印の無いものに替わっても、前回の行は残る
+        let good = lib.path().join("good.pdf");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&good, "#!/bin/sh\n").unwrap();
+        let progress = scan(&conn, lib.path());
+        assert_eq!(progress.errors, 7);
+        assert_eq!(titles(&conn), ["good"]);
+    }
+
+    #[test]
+    fn loose_kepub_and_ibooks_are_read_like_epub_and_fall_back_to_unread() {
+        use archive::testing::{epub, write_zip};
+
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        epub(&lib.path().join("kobo.kepub"), "吾輩は猫である");
+        epub(&lib.path().join("apple.IBOOKS"), "坊っちゃん");
+        // ZIP だが EPUB として読めない (OPF が無い)。読まずに並べる
+        write_zip(
+            &lib.path().join("author-made.ibooks"),
+            &[("index.xml", b"<x/>".as_slice())],
+        );
+        // ZIP でないものは、並べず、読めなかった本として数える
+        fs::write(lib.path().join("broken.kepub"), b"not a zip").unwrap();
+        // 同じ形の .epub は、読めなければ今までどおり読めなかった本
+        fs::write(lib.path().join("broken.epub"), b"not a zip").unwrap();
+
+        let progress = scan(&conn, lib.path());
+        assert_eq!((progress.updated, progress.errors), (3, 2));
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT title, format, cover_entry FROM books ORDER BY title")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("author-made".into(), "epub".into(), None),
+                (
+                    "吾輩は猫である".into(),
+                    "epub".into(),
+                    Some("images/cover 1.png".into())
+                ),
+                (
+                    "坊っちゃん".into(),
+                    "epub".into(),
+                    Some("images/cover 1.png".into())
+                ),
+            ]
+        );
+        // 読めなかった 2 つは、毎回読み直して数える
+        let again = scan(&conn, lib.path());
+        assert_eq!((again.skipped, again.errors), (3, 2));
+    }
+
+    #[test]
+    fn an_opf_folder_may_hold_kepub_and_ibooks() {
+        let lib = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let conn = db::open(&data.path().join("t.db")).unwrap();
+        let dir = opf_folder(
+            lib.path(),
+            "Book (1)",
+            "Folder Book",
+            &["a.kepub", "a.ibooks"],
+        );
+        let found = read_book_dir(&dir).unwrap();
+        let names: Vec<_> = found
+            .files
+            .iter()
+            .map(|(path, format)| {
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    *format,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a.ibooks".to_string(), Format::Epub),
+                ("a.kepub".to_string(), Format::Epub)
+            ]
+        );
+        assert_eq!(scan(&conn, lib.path()).updated, 1);
+        assert_eq!(files_of(&conn, "Folder Book").len(), 2);
+    }
+
     #[test]
     fn shelves_loose_aozora_texts_but_not_other_texts() {
         let lib = tempfile::tempdir().unwrap();
@@ -2417,7 +2635,7 @@ mod tests {
         assert_eq!(files_of(&conn, "Gone").len(), 1);
     }
     // ---- 2 万冊の走査の測定 (手で測る。環境変数 HAYATE_MEASURE_DIR に作業フォルダ、
-    // HAYATE_MEASURE_KIND に plain か mixed) ----
+    // HAYATE_MEASURE_KIND に plain・mixed・loose・loose-mixed) ----
 
     fn measure_hwm() -> String {
         std::fs::read_to_string("/proc/self/status")
@@ -2435,6 +2653,37 @@ mod tests {
             return lib;
         }
         const N: usize = 20_000;
+        if kind.starts_with("loose") {
+            // フォルダに置いただけの本 (OPF なし)。loose は EPUB と CBZ だけ、loose-mixed は
+            // MOBI 系・KFX 系・PDF・CBT・.kepub を混ぜる
+            use crate::opener::tests::signed;
+            for i in 0..N {
+                let dir = lib.join(format!("Shelf{:03}", i / 50));
+                fs::create_dir_all(&dir).unwrap();
+                let name = |extension: &str| dir.join(format!("Book {i}.{extension}"));
+                let comic = |extension: &str| {
+                    write_zip(&name(extension), &[("p1.png", b"x".as_slice())]);
+                };
+                let stub = |extension: &str, format: Format| {
+                    fs::write(name(extension), signed(format)).unwrap();
+                };
+                let slot = if kind == "loose" { i % 10 } else { 10 + i % 20 };
+                match slot {
+                    0..=6 => epub(&name("epub"), &format!("Book{i}")),
+                    7..=9 => comic("cbz"),
+                    10..=17 => epub(&name("epub"), &format!("Book{i}")),
+                    18..=19 => epub(&name("kepub"), &format!("Book{i}")),
+                    20..=21 => comic("cbz"),
+                    22..=23 => stub("azw3", Format::Mobi),
+                    24 => stub("mobi", Format::Mobi),
+                    25..=26 => stub("kfx", Format::Kfx),
+                    27..=28 => stub("pdf", Format::Pdf),
+                    _ => stub("cbt", Format::ComicTar),
+                }
+            }
+            fs::write(lib.join("DONE"), b"").unwrap();
+            return lib;
+        }
         for i in 0..N {
             let dir = lib
                 .join(format!("Author{:03}", i / 50))

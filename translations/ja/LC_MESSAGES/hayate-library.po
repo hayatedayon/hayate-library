@@ -936,6 +936,9 @@ msgstr "状態を変更"
 msgid "Other formats"
 msgstr "ほかの形式"
 
+msgid "Protected by DRM: cannot be opened"
+msgstr "DRM 付きのため開けません"
+
 msgid "Priority {0}: {1}"
 msgstr "優先 {0} 番目: {1}"
 

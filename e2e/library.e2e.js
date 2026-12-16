@@ -18,7 +18,7 @@ import { after, afterEach, before, beforeEach, describe, test } from "node:test"
 
 import { DATA_HOME, EXPORT_DIR, FAKE_FILE_MANAGER_LOG, FIXTURE_LIBRARY, RUN_DIR, connectApp, startApp, stopApp } from "../scripts/agent/app.js";
 import { countColor, decodePng } from "../scripts/agent/png.js";
-import { FIXTURE_AUTHOR_COUNT, FIXTURE_BOOKS, SHARED_DIR, createCreatorsLibrary, createFormatsLibrary, createZipLibrary, fingerprint, nameHash } from "../scripts/agent/fixtures.js";
+import { FIXTURE_AUTHOR_COUNT, FIXTURE_BOOKS, SHARED_DIR, createCreatorsLibrary, createFormatsLibrary, createUnreadLibrary, createZipLibrary, fingerprint, nameHash } from "../scripts/agent/fixtures.js";
 
 /** @type {import("../scripts/agent/mcp.js").Session} */
 let app;
@@ -1749,6 +1749,47 @@ describe("more than one library", () => {
     assert.ok(texts.includes("形式: コミック (CBZ)"));
     await closeDetails();
     assert.ok(!(await cardTitles()).includes("凡例のない作品"));
+
+    // 次のテストのために、登録から外して元のライブラリに戻る
+    await openSettings();
+    await app.click({ type: "AppButton", label: "登録から外す" }, 1);
+    await app.waitFor(async () => (await app.findAll({ type: "AppButton", label: "登録から外す" })).length === 1);
+    await closeSettings();
+    await waitForCards(FIXTURE_BOOKS.length);
+  });
+
+  test("shelves a MOBI, KFX, PDF, CBT and kepub that were only put in a folder, without reading them", async () => {
+    const unread = path.join(RUN_DIR, "fixtures", "unread-library");
+    rmSync(unread, { recursive: true, force: true });
+    createUnreadLibrary(unread);
+
+    await openSettings();
+    await app.fill({ label: "ライブラリの場所", role: "TextInput" }, unread);
+    await app.click({ type: "AppButton", label: "ライブラリを追加" });
+    await app.waitFor(async () => (await app.findAll({ type: "SettingsDialog" })).length === 0, { timeoutMs: 15_000 });
+    // 6 つのファイルのうち、先頭の印が合う 5 冊が並ぶ。題名はファイルの名前。印の無い script.pdf は並べず、
+    // 読めなかった本としてエラーに数える
+    const titles = ["置いただけの CBT", "置いただけの KFX", "置いただけの MOBI", "置いただけの PDF", "置いただけの kepub"];
+    await waitForValue(async () => (await cardTitles()).sort(), titles.sort(), 30_000);
+    await app.waitFor(async () => (await app.texts()).some((text) => /6 件を確認 \(追加・更新 5 \/ 削除 0 \/ エラー 1\)/.test(text)));
+    // どの本も表紙が無く、代わりの表紙になる
+    const placeholders = (await app.collectInGrid({ id: "Cover::placeholder" })).map((e) => e.label).sort();
+    assert.deepEqual(placeholders, titles);
+
+    for (const [title, format] of [
+      ["置いただけの MOBI", "形式: MOBI"],
+      ["置いただけの KFX", "形式: KFX"],
+      ["置いただけの PDF", "形式: PDF"],
+      ["置いただけの CBT", "形式: CBT"],
+      ["置いただけの kepub", "形式: EPUB"],
+    ]) {
+      await openDetails(title);
+      const texts = await app.texts("BookDialog");
+      assert.ok(texts.includes(format), `${title}: ${JSON.stringify(texts)}`);
+      // DRM の見分け方は決まっていないので、どの本にも印は付かない
+      assert.ok(!texts.some((text) => /DRM/.test(text)), title);
+      await closeDetails();
+    }
 
     // 次のテストのために、登録から外して元のライブラリに戻る
     await openSettings();

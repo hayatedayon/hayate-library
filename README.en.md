@@ -165,6 +165,7 @@ When you choose a sync folder, the app writes its records there and your file sy
 | EPUB (`.epub`) / comic (`.cbz`) | Details and covers are read even in a plain folder |
 | Aozora Bunko text (`.txt`) | A notation legend near the start, or a colophon near the start or end |
 | Aozora Bunko `.zip` | One visible `.txt` in the Aozora Bunko format |
+| MOBI, KFX, PDF and CBT (`.mobi`, `.azw3`, `.kfx`, `.pdf`, `.cbt` and so on) | Put in a folder, they are shelved when their first bytes match; their details and covers are not read |
 | Comic `.zip` | At least one image and no `.txt` files, or at least 10 images with all `.txt` files outside the Aozora Bunko format |
 | Single text outside the Aozora Bunko format in a `.zip` (fewer than 10 pictures) | Not shelved; can be opened in Hayate Reader |
 
