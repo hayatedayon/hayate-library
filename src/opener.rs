@@ -46,6 +46,10 @@ pub fn open_book(path: &Path, format: Format) -> Result<(), UserError> {
             linux::check_text(path)?;
             open_path(path)
         }
+        // 開く前の確かめは、拡張子を拾うときに足す。それまでは開かない
+        Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => {
+            Err(UserError::new("openFailed"))
+        }
     }
 }
 
@@ -169,6 +173,9 @@ pub fn open_with_reader(
         match format {
             Format::Epub | Format::Comic => check_archive(path)?,
             Format::Text => check_text(path)?,
+            Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => {
+                return Err(UserError::new("openFailed"));
+            }
         }
     }
     crate::reader_app::open(reader, path, bookmark).map_err(|err| {

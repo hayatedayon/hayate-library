@@ -102,7 +102,8 @@ impl ScanError {
     }
 }
 
-/// 本のファイルの形式 (books.format)
+/// 本のファイルの形式 (books.format)。MOBI 系・KFX 系・PDF・CBT は系統の値で、
+/// 画面に出す名前 (AZW3 など) は拡張子から決める
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Epub,
@@ -110,6 +111,13 @@ pub enum Format {
     Comic,
     /// 青空文庫形式のテキスト
     Text,
+    /// MOBI 系 (.mobi・.azw・.azw3・.prc)
+    Mobi,
+    /// KFX 系 (.kfx・.azw8・.kfx-zip)
+    Kfx,
+    Pdf,
+    /// 画像を tar にまとめたコミック (.cbt)
+    ComicTar,
 }
 
 impl Format {
@@ -118,15 +126,41 @@ impl Format {
             Format::Epub => "epub",
             Format::Comic => "cbz",
             Format::Text => "txt",
+            Format::Mobi => "mobi",
+            Format::Kfx => "kfx",
+            Format::Pdf => "pdf",
+            Format::ComicTar => "cbt",
         }
     }
 
-    /// books.format の値から。知らない値は EPUB として扱う (古いキャッシュ)
-    pub fn from_db(value: &str) -> Self {
+    /// books.format の値から。知らない値は `None` (並べない形)。EPUB とは見なさない
+    pub fn from_db(value: &str) -> Option<Self> {
         match value {
-            "cbz" => Format::Comic,
-            "txt" => Format::Text,
-            _ => Format::Epub,
+            "epub" => Some(Format::Epub),
+            "cbz" => Some(Format::Comic),
+            "txt" => Some(Format::Text),
+            "mobi" => Some(Format::Mobi),
+            "kfx" => Some(Format::Kfx),
+            "pdf" => Some(Format::Pdf),
+            "cbt" => Some(Format::ComicTar),
+            _ => None,
+        }
+    }
+
+    /// 画面や書き出しに出す形式の名前 (表示言語に依らない)。`extension` は本のファイルの拡張子。
+    /// MOBI 系は拡張子で AZW3 と MOBI を分け、`.kepub`・`.ibooks` は EPUB の値のまま EPUB と出す
+    pub fn display_name(self, extension: Option<&str>) -> &'static str {
+        match self {
+            Format::Epub => "EPUB",
+            Format::Comic => "CBZ",
+            Format::Text => "TXT",
+            Format::Mobi => match extension.map(str::to_ascii_lowercase).as_deref() {
+                Some("azw3") => "AZW3",
+                _ => "MOBI",
+            },
+            Format::Kfx => "KFX",
+            Format::Pdf => "PDF",
+            Format::ComicTar => "CBT",
         }
     }
 }
@@ -589,6 +623,8 @@ fn inspect_file(file: &Path, cached: Option<Cached>) -> Result<Option<BookRow>, 
                 None => return Ok(None),
             },
             Format::Epub => archive::read_epub(file)?,
+            // 拡張子を拾うまで (この版では) ここには来ない。来ても並べない
+            Format::Mobi | Format::Kfx | Format::Pdf | Format::ComicTar => return Ok(None),
         };
         (format, inside)
     };
@@ -728,6 +764,45 @@ mod tests {
     use super::*;
 
     const ZIP: &[u8] = &[0x50, 0x4b, 0x03, 0x04, 0x14, 0, 0, 0];
+
+    const ALL_FORMATS: [Format; 7] = [
+        Format::Epub,
+        Format::Comic,
+        Format::Text,
+        Format::Mobi,
+        Format::Kfx,
+        Format::Pdf,
+        Format::ComicTar,
+    ];
+
+    #[test]
+    fn format_values_round_trip_through_the_database() {
+        for format in ALL_FORMATS {
+            assert_eq!(Format::from_db(format.as_str()), Some(format));
+        }
+        let values: Vec<_> = ALL_FORMATS.iter().map(|f| f.as_str()).collect();
+        assert_eq!(values, ["epub", "cbz", "txt", "mobi", "kfx", "pdf", "cbt"]);
+    }
+
+    #[test]
+    fn unknown_format_values_are_not_treated_as_epub() {
+        for value in ["", "EPUB", "azw3", "tar", "pdb", "zzz"] {
+            assert_eq!(Format::from_db(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn format_display_names_follow_the_extension() {
+        assert_eq!(Format::Mobi.display_name(Some("azw3")), "AZW3");
+        assert_eq!(Format::Mobi.display_name(Some("AZW3")), "AZW3");
+        for ext in ["mobi", "azw", "prc"] {
+            assert_eq!(Format::Mobi.display_name(Some(ext)), "MOBI");
+        }
+        assert_eq!(Format::Mobi.display_name(None), "MOBI");
+        assert_eq!(Format::Kfx.display_name(Some("azw8")), "KFX");
+        assert_eq!(Format::Epub.display_name(Some("kepub")), "EPUB");
+        assert_eq!(Format::Epub.display_name(Some("ibooks")), "EPUB");
+    }
 
     fn opf(title: &str, description: &str) -> String {
         format!(

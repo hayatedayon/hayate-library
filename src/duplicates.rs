@@ -38,7 +38,7 @@ pub struct Member {
     pub id: i64,
     pub title: String,
     pub authors: String,
-    /// "epub" / "cbz" / "txt"
+    /// "epub" / "cbz" / "txt" / "mobi" / "kfx" / "pdf" / "cbt"
     pub format: String,
     /// 本のファイルのパス
     pub path: String,

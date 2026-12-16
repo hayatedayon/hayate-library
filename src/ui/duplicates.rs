@@ -10,6 +10,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{background, error_status, no_status, Controller, DuplicateRow, Duplicates, Prefs};
 use crate::duplicates::{self, Duplicates as Found, Kind};
+use crate::scanner::Format;
 
 /// 開くたびに増やす。古い結果が後から届いても捨てる
 #[derive(Default)]
@@ -134,7 +135,7 @@ fn rows_of(found: &Found, library: &Path) -> Vec<DuplicateRow> {
                 title: member.title.as_str().into(),
                 authors: member.authors.as_str().into(),
                 path: display_path(&member.path, library).into(),
-                format: format_name(&member.format).into(),
+                format: format_name(&member.format, &member.path).into(),
                 size: duplicates::size_text(member.size).into(),
                 id: member.id as i32,
             });
@@ -151,12 +152,13 @@ fn display_path(path: &str, library: &Path) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-/// 形式の名前 (表示言語に依らない)
-fn format_name(format: &str) -> &'static str {
-    match format {
-        "cbz" => "CBZ",
-        "txt" => "TXT",
-        _ => "EPUB",
+/// 形式の名前 (表示言語に依らない)。拡張子は本のファイルのパスから取る。
+/// 知らない形式の値は、EPUB とは見なさず値のまま出す
+fn format_name(format: &str, path: &str) -> String {
+    let extension = Path::new(path).extension().and_then(|e| e.to_str());
+    match Format::from_db(format) {
+        Some(format) => format.display_name(extension).to_string(),
+        None => format.to_uppercase(),
     }
 }
 
@@ -177,8 +179,17 @@ mod tests {
 
     #[test]
     fn names_the_formats() {
-        assert_eq!(format_name("epub"), "EPUB");
-        assert_eq!(format_name("cbz"), "CBZ");
-        assert_eq!(format_name("txt"), "TXT");
+        assert_eq!(format_name("epub", "/a/b.epub"), "EPUB");
+        assert_eq!(format_name("cbz", "/a/b.cbz"), "CBZ");
+        assert_eq!(format_name("txt", "/a/b.txt"), "TXT");
+        assert_eq!(format_name("mobi", "/a/b.mobi"), "MOBI");
+        assert_eq!(format_name("mobi", "/a/b.AZW3"), "AZW3");
+        assert_eq!(format_name("kfx", "/a/b.kfx"), "KFX");
+        assert_eq!(format_name("pdf", "/a/b.pdf"), "PDF");
+        assert_eq!(format_name("cbt", "/a/b.cbt"), "CBT");
+        // .kepub は EPUB の値のまま
+        assert_eq!(format_name("epub", "/a/b.kepub"), "EPUB");
+        // 知らない値は EPUB にしない
+        assert_eq!(format_name("zzz", "/a/b.epub"), "ZZZ");
     }
 }

@@ -40,7 +40,7 @@ pub struct BookSummary {
     pub tags: Vec<String>,
     pub published_date: String,
     pub has_cover: bool,
-    /// 本のファイルの形式。"epub"、"cbz" (コミック)、"txt" (青空文庫形式のテキスト)
+    /// 本のファイルの形式。"epub"、"cbz" (コミック)、"txt" (青空文庫形式のテキスト)、"mobi"・"kfx"・"pdf"・"cbt"
     pub format: String,
     /// Hayate Reader が残した読書位置。読んだことがなければ None
     pub reading: Option<Reading>,
@@ -518,7 +518,7 @@ pub fn epub_path(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>>
     .optional()
 }
 
-/// 本のファイルと、その形式 ("epub" / "cbz" / "txt")
+/// 本のファイルと、その形式 ("epub" / "cbz" / "txt" / "mobi" / "kfx" / "pdf" / "cbt")
 pub fn book_file(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, String)>> {
     conn.query_row(
         "SELECT epub_path, format FROM books WHERE id = ?1",
