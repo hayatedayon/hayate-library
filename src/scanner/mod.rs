@@ -1863,6 +1863,8 @@ mod tests {
             (progress.total, progress.updated, progress.errors),
             (5, 5, 0)
         );
+        // 記録の道は正規化した道 (Windows の \\?\ や macOS の /private を含む)
+        let shelf_on_record = fs::canonicalize(&shelf).unwrap();
         for (name, title, format) in books {
             // 題名はファイルの名前、書誌は空、表紙は無い (代わりの表紙になる)。1 ファイル 1 冊
             let row: (
@@ -1891,7 +1893,7 @@ mod tests {
                 .unwrap();
             assert_eq!(row.1, format.as_str(), "{name}");
             assert_eq!((row.2.as_str(), row.3, row.4), ("", None, None), "{name}");
-            assert_eq!(row.5, path_string(&shelf.join(name)), "{name}");
+            assert_eq!(row.5, path_string(&shelf_on_record.join(name)), "{name}");
             assert_eq!(files_of(&conn, title).len(), 1, "{name}");
         }
 
