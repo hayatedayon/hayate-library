@@ -230,6 +230,7 @@ Every pull request and every push to `main` runs these checks on GitHub Actions.
 | **Secret scan** | betterleaks で全履歴とコミット前の変更を検査（push・Pull Request・週 1 回）。文書だけの変更にも動かす / betterleaks over the whole history and the uncommitted changes (push, pull request and weekly); it also runs for documentation-only changes |
 | **Pages** | `main` の `site/` の変更で、紹介のページを GitHub Pages に出す。リポジトリが非公開の間は、ジョブを飛ばして何もしない / Publishes the project page (`site/`) to GitHub Pages when it changes on `main`. While the repository is private, the jobs are skipped and nothing happens |
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |
+| **Landing page series** | 紹介ページのシリーズの欄が、`scripts/landing/shared/` の写しのとおりかを検査 / checks that the series section of the project page matches the copy in `scripts/landing/shared/` |
 | **Dependabot auto-merge** | Dependabot の PR のうち minor と patch だけ（名前が `-review` で終わる確認用のグループを除く）に自動マージを有効にする。マージは `CI success` が通ってから。チェックアウトしないので、更新したパッケージのコードは動かさない / Enables auto-merge only for the minor and patch updates in Dependabot's pull requests (not for the groups whose name ends with `-review`, which are for review); the merge waits for `CI success`. It does not check out the code, so updated packages' code never runs there |
 | **Release** | `v*` タグで CI を再実行し、5 ターゲットをビルド。インストーラと Portable 版（Windows / Linux）を、`SHA256SUMS.txt`・署名付きの build provenance・SBOM（とその証明）を添えて公開（[リリース / Releases](#リリース--releases)） / On a `v*` tag, reruns CI and builds five targets, then publishes the installers and portable builds (Windows and Linux) with `SHA256SUMS.txt` and signed build provenance |
 
@@ -332,17 +333,21 @@ The `CI success` check aggregates every job. Pull requests that only touch docum
 
 ## 紹介のページ / Project page
 
-`site/` は Hayate Library の紹介のページ（日本語が `site/index.html`、英語が `site/en/index.html`）で、静的な HTML・CSS・画像・フォントだけです。`scripts/landing/build.py`（アプリごとの文言は `content.py`）が作り、生成した `site/` をコミットします。手で書き換えません。
-`site/` is the project page for Hayate Library (Japanese at `site/index.html`, English at `site/en/index.html`), made only of static HTML, CSS, images and fonts. `scripts/landing/build.py` (the wording is in `content.py`) generates it, and the generated `site/` is committed. Do not edit it by hand.
+`site/` は Hayate Library の紹介のページ（日本語が `site/index.html`、英語が `site/en/index.html`）で、静的な HTML・CSS・画像だけです。`scripts/landing/build.py`（アプリごとの文言は `content.py`）が作り、生成した `site/` をコミットします。手で書き換えません。
+`site/` is the project page for Hayate Library (Japanese at `site/index.html`, English at `site/en/index.html`), made only of static HTML, CSS and images. `scripts/landing/build.py` (the wording is in `content.py`) generates it, and the generated `site/` is committed. Do not edit it by hand.
 
 ```sh
-# fontTools と brotli のある Python で (リポジトリの依存ではない。ImageMagick の magick も要る)
-python3 scripts/landing/build.py [--fonts DokushoUD の woff2 のあるフォルダ]
+# ImageMagick の magick が要る (リポジトリの依存ではない)
+python3 scripts/landing/build.py
 ```
 
-- 文字は読書 UD（`DokushoUD*.woff2`）をページに出る字だけのサブセットにして `site/assets/fonts/` に置きます。外部の読み込み（CDN・Web フォント・解析）は無く、リンクはすべて相対です（`/hayate-…/` のサブパスで動きます）。 / The page text is Dokusho UD, subset to the characters the page uses. There are no external loads, and every link is relative, so it works under the `/hayate-…/` subpath.
+- 文字は読書 UD で、字体のファイルは `site/` に置かず、dokusho-ud-fonts の GitHub Pages が配る、字ごとに分けた字体のファイル（以下、塊）を指す CSS を読み込みます。 / The page text is Dokusho UD; the font files are not kept in `site/`, and the page loads the CSS, served by the GitHub Pages of dokusho-ud-fonts, that points to font files split by character (hereafter "chunks").
+- ページに出る字が増えたときは、dokusho-ud-fonts で塊を作るワークフロー `pages.yml` を動かして作り直すまで、増えた字のために余分な塊が読まれます。 / When the characters on the page increase, extra chunks are loaded for the new characters until `pages.yml`, the workflow in dokusho-ud-fonts that builds the chunks, is run to rebuild them.
+- 字体の CSS が読めないときの表示は、代わりの字体です。 / When the font CSS cannot be loaded, the page is shown in a fallback font.
+- リンクはすべて相対で、字体の CSS のほかに外から読むものは無いので、`/hayate-…/` のサブパスの下でも動きます。 / Every link is relative and nothing is loaded from outside except the font CSS, so the page works under the `/hayate-…/` subpath.
 - スクリーンショットは `docs/` の PNG を WebP にして置きます。画面を変えて `npm run screenshots` で撮り直したら、`build.py` も動かします。 / Screenshots are the PNGs in `docs/`, converted to WebP. After retaking them with `npm run screenshots`, run `build.py` again.
 - 確かめるには、`python3 -m http.server --bind 127.0.0.1` を `/hayate-library/` のサブパスに見立てて置き、明・暗と 360px の幅で見ます。 / To check it, serve the folder under a `/hayate-library/` subpath with `python3 -m http.server --bind 127.0.0.1` and look at it in light, dark and at 360px.
+- シリーズの欄（ページの上の行き来と、ページの最後のカード）は、hayate-shared リポジトリの `landing/` の写しが組みます。写しは `scripts/landing/shared/` にあり、写した元のコミットを `SOURCE` に書いてあるので、手では直しません。シリーズの一覧や印を変えるときは、hayate-shared の `main` で変えてから、そこで `python3 landing/sync.py put` に置き先として `scripts/landing/shared` を渡して写しと `SOURCE` を置き直し、`build.py` で `site/` を作り直します。`python3 scripts/landing/check.py` は、写しが `SOURCE` の記録どおりであることと、`site/` のシリーズの欄が写しから組んだものと同じであることを確かめ、CI の **Landing page series** も同じ検査を動かします。 / The series section (the row of links at the top of the page and the cards at the bottom) is built from a copy of `landing/` in the hayate-shared repository. The copy is in `scripts/landing/shared/`, and `SOURCE` records the commit it was copied from, so do not edit it by hand. To change the list of products or a mark, change it on `main` in hayate-shared, run `python3 landing/sync.py put` there with `scripts/landing/shared` as the destination to put the copy and `SOURCE` again, and regenerate `site/` with `build.py`. `python3 scripts/landing/check.py` checks that the copy is as `SOURCE` records and that the series section in `site/` is the same as the one built from the copy, and **Landing page series** in CI runs the same check.
 - [Pages ワークフロー](.github/workflows/pages.yml) は、`site/` をそのまま包んで GitHub Pages に出します。リポジトリが非公開の間は、どのジョブも飛ばされて何もしません。 / The [Pages workflow](.github/workflows/pages.yml) packages `site/` as is and deploys it. While the repository is private, every job is skipped.
 - **公開するとき**: リポジトリを公開した後、Settings → Pages の Source を「GitHub Actions」にし、Actions の Pages を手動で 1 度動かします（以降は `site/` が `main` で変わるたびに動きます）。公開 URL は `https://hayatedayon.github.io/hayate-library/` です。 / **When publishing**: after making the repository public, set Settings → Pages → Source to "GitHub Actions" and run the Pages workflow once by hand (after that it runs whenever `site/` changes on `main`). The public URL is `https://hayatedayon.github.io/hayate-library/`.
 

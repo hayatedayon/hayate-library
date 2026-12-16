@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""GitHub Pages に置く紹介のページ (site/) を作る。Hayate Reader と Hayate Library で同じファイルを使う。
+"""GitHub Pages に置く紹介のページ (site/) を作る。Hayate Reader・Hayate Library・Hayate Kumihan で同じ形のファイルを使う。
 
 アプリごとの違いは同じ場所の content.py に書く (名前・文言・スクリーンショット・節)。このファイルは
-ページの骨組み、CSS、フォントのサブセットと画像の書き出しをする。
+ページの骨組み、CSS と画像の書き出しをする。
 
-    python3 scripts/landing/build.py [--fonts フォルダ]
+    python3 scripts/landing/build.py
 
-- 日本語が site/index.html、英語が site/en/index.html。外部の読み込みは無く、リンクはすべて相対 (サブパスで動く)
-- 文字は読書 UD (DokushoUD*.woff2)。ページに出る字だけのサブセットにして site/assets/fonts/ に置く
-- スクリーンショットは docs/ の PNG を WebP にして site/assets/img/ に置く (ImageMagick の `magick` が要る)
-- fontTools と brotli が要る (リポジトリの依存ではない。dokusho-ud-fonts の .venv などで動かす)。
+- 日本語が site/index.html、英語が site/en/index.html。リンクはすべて相対 (サブパスで動く)。
+  外から読むのは、読書 UD の字体の CSS (dokusho-ud-fonts の GitHub Pages) だけ
+- 文字は読書 UD。字体は site/ に置かず、上の CSS が字ごとに分けた塊を読み込む
+- シリーズの欄 (ページの上の行き来と、ページの最後のカード) は shared/ の写しが組む。shared/ は hayate-shared の
+  landing/ の写しなので、手で直さず、元で直して `sync.py put` で置き直す
+- スクリーンショットは docs/ の PNG を WebP にして site/assets/img/ に置く (ImageMagick の `magick` が要る)。
   生成物 (site/) はコミットするので、CI や配信のときには動かさない
 """
 
@@ -19,14 +21,19 @@ import re
 import shutil
 import subprocess
 import sys
-from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "shared"))
+
+import series  # noqa: E402  シリーズの欄 (行き来とカード) の元の写し。shared/ は手で直さない
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SITE = ROOT / "site"
 ASSETS = SITE / "assets"
+SHARED = Path(__file__).resolve().parent / "shared"
+# 読書 UD の字体の CSS。紹介ページ用に字ごとに分けた塊を、dokusho-ud-fonts の GitHub Pages が配る (塊の名前は内容で変わるが、この URL は変わらない)
+FONT_CSS = "https://hayatedayon.github.io/dokusho-ud-fonts/web/dokusho-ud-web.css"
 
 # ----------------------------------------------------------------------------------------------
 # 部品。content.py が使う
@@ -101,94 +108,9 @@ def link_list(items: list[tuple[str, str, str]]) -> str:
 
 
 # ----------------------------------------------------------------------------------------------
-# アイコン (ベクター)。印だけの SVG は docs/logo.svg (印と文字のロゴ) の最初の <g> から取り出す。
-# icons/<製品>.svg にその結果を置き (読書 UD のリポジトリはこのリポジトリの docs/ を見られないので、そこにも同じものを置く)、
-# build.py は docs/logo.svg から取り出し直して照合する。食い違えばロゴが変わったということなので、止めて
-# `--update-icons` で書き直させる (手でコピーしない)
-
-ICON_DIR = Path(__file__).resolve().parent / "icons"
-# 印の <g> は、前のロゴ (印が上、文字が下) では translate(..) scale(0.125)、今のロゴ (印が左、文字が右) では scale(0.117188)。
-# どちらも中は 1024 四方の座標。文字の <g> は scale が 0.5 や 0.62 なので当たらない
-LOGO_MARK = re.compile(r'<g transform="(?:translate\([-\d. ]+\) )?scale\(0\.1\d*\)">')
-SIBLING = {"reader": "hayate-reader", "library": "hayate-library"}
-
-
-def extract_mark(logo: str) -> str:
-    """ロゴの SVG の最初の印の <g transform="scale(0.117188)"> (前のロゴは translate(..) scale(0.125) も。中は 1024 四方の座標) の中身だけを、
-    viewBox="0 0 1024 1024" の SVG にする。文字のロゴは含めない。<g> の入れ子 (Library の mask) も数える"""
-    m = LOGO_MARK.search(logo)
-    if not m:
-        raise SystemExit("docs/logo.svg に印の <g transform=\"scale(0.117188)\"> (前のロゴは translate(…) scale(0.125)) が見つかりません")
-    depth, pos = 1, m.end()
-    while depth:
-        nxt = re.compile(r"<g[\s>]|</g>").search(logo, pos)
-        if not nxt:
-            raise SystemExit("docs/logo.svg の <g> が閉じていません")
-        depth += 1 if nxt.group().startswith("<g") else -1
-        pos = nxt.end()
-    inner = logo[m.end():nxt.start()]
-    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">{inner}</svg>\n'
-
-
-def sync_marks(own: str, update: bool) -> None:
-    """icons/<製品>.svg を docs/logo.svg から取り出したものと照合する (update なら書き直す)。もう一方の製品の
-    リポジトリが隣にあれば、そちらの docs/logo.svg とも照合する (無ければ飛ばす)"""
-    problems = []
-    for key, repo in SIBLING.items():
-        logo = ROOT / "docs" / "logo.svg" if key == own else ROOT.parent / repo / "docs" / "logo.svg"
-        if not logo.exists():
-            print(f"照合を飛ばす: {logo} が無い")
-            continue
-        want = extract_mark(logo.read_text(encoding="utf-8"))
-        have_path = ICON_DIR / f"{key}.svg"
-        have = have_path.read_text(encoding="utf-8") if have_path.exists() else ""
-        if have != want:
-            if update:
-                have_path.write_text(want, encoding="utf-8")
-                print(f"書き直した: {have_path.relative_to(ROOT)}")
-            else:
-                problems.append(f"{have_path.relative_to(ROOT)} が {logo} の印と食い違う")
-    if problems:
-        raise SystemExit("\n".join(problems) + "\nロゴを変えたなら `python3 scripts/landing/build.py --update-icons` で書き直す")
-
-
-# ----------------------------------------------------------------------------------------------
 # 「製品の画面で語る」骨組み (content.py の APP に "layout": "showcase" を書いたアプリだけが使う。
-# 書かなければ上の骨組みのまま (Hayate Library の今のページ)。部品は両方のアプリで同じファイルに置く)
-
-def series_mark(item: dict, base: str) -> str:
-    """シリーズの並びに添える小さな印: 製品のアイコン (画像)、読書 UD は文字の印"""
-    if item.get("icon"):
-        return f'<img class="sicon" src="{base}assets/{item["icon"]}" width="22" height="22" alt="">'
-    return '<span class="sglyph" aria-hidden="true">読</span>'
-
-
-def series_nav(items: list[dict], current: str, lang: str, label: str, base: str = "") -> str:
-    """シリーズの行き来 (ページの上)。items は {"key", "name", "url": {"ja", "en"}, "icon"}。今のページに aria-current"""
-    li = "".join(
-        f'<li><a href="{i["url"][lang]}"' + (' aria-current="page"' if i["key"] == current else "") + f">{series_mark(i, base)}{i['name'][lang] if isinstance(i['name'], dict) else i['name']}</a></li>"
-        for i in items)
-    return f'<nav class="series" aria-label="{html.escape(label)}"><ul>{li}</ul></nav>'
-
-
-# 3 ページ共通のシリーズの節 (ページの最後)。文言はここで決める
-SERIES_LINES = {
-    "reader": {"ja": "縦書き対応の EPUB・コミック|リーダー。|本を読む", "en": "An EPUB and comic reader for vertical Japanese. For reading"},
-    "library": {"ja": "本棚。|本を探して、|お使いのリーダーで|開く", "en": "A shelf for your books. Find a book and open it in your reader"},
-    "fonts": {"ja": "本を読むための|フォント。|Reader と Library が|同梱しています", "en": "Fonts for reading books, bundled with Reader and Library"},
-}
-
-
-def series_section(items: list[dict], current: str, lang: str, base: str = "") -> str:
-    """シリーズの 3 製品を同じ形の 3 つの枠で。今のページは「このページ」と示す"""
-    here = {"ja": "このページ", "en": "This page"}[lang]
-    cells = "".join(
-        f'<li><a class="sx" href="{i["url"][lang]}"' + (' aria-current="page"' if i["key"] == current else "") + f">{series_mark(i, base)}"
-        f'<span class="sx-t"><strong>{i["name"][lang] if isinstance(i["name"], dict) else i["name"]}</strong>'
-        f'<small>{here if i["key"] == current else ph(SERIES_LINES[i["key"]][lang])}</small></span></a></li>'
-        for i in items)
-    return f'<ul class="sxs">{cells}</ul>'
-
+# 書かなければ上の骨組みのまま (Hayate Library の今のページ)。部品は両方のアプリで同じファイルに置く)。
+# シリーズの欄 (行き来とカード) と印は shared/ の写しが組み、ここには持たない
 
 def more(summary: str, body: str, cls: str = "") -> str:
     """JavaScript 無しで開閉する <details>。summary が読み上げの名前になる"""
@@ -354,19 +276,8 @@ html[lang=ja] .band .wrap>h2[data-sub]::after{content:attr(data-sub);margin-left
 .story-i .shot img{border-radius:3px;box-shadow:var(--shadow);border:1px solid var(--rule)}
 @media (max-width:52rem){.say{grid-template-columns:repeat(2,minmax(0,1fr))}.fmt,.story,.story.rev{grid-template-columns:minmax(0,1fr)}.story.rev .story-t{order:0}}
 @media (max-width:30rem){.say{grid-template-columns:minmax(0,1fr)}}
-.sicon{width:22px;height:22px;margin-right:.5rem;flex:none}
-.sglyph{width:22px;height:22px;margin-right:.5rem;border-radius:5px;flex:none;display:inline-grid;place-items:center;background:var(--ink);color:var(--bg);font-family:var(--head);font-weight:400;font-size:.8rem;line-height:1}
-.sxs{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.25rem}
-.sx{display:flex;align-items:center;gap:1rem;border:1px solid var(--rule);background:var(--card);padding:1.1rem 1.25rem;text-decoration:none;color:var(--ink);min-height:5rem}
-.sx:hover{border-color:var(--accent)}
-.sx[aria-current]{border-color:var(--strong)}
-.sx .sicon,.sx .sglyph{width:40px;height:40px;margin:0;font-size:1.3rem}
-.sx .sglyph{border-radius:9px}
-.sx-t{display:flex;flex-direction:column;min-width:0}
-.sx-t strong{font-family:var(--head);font-size:1.05rem}
-.sx-t small{color:var(--muted);font-size:.82rem;line-height:1.6}
-@media (max-width:52rem){.sxs{grid-template-columns:minmax(0,1fr)}}
 .sc .skip{z-index:5}
+.series a,.sx-t strong{font-family:var(--head)}
 .sc .topbar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.25rem 2rem;padding-top:.75rem;padding-bottom:.25rem}
 .langhint{background:var(--band);border-bottom:1px solid var(--rule);font-family:var(--head);font-size:.92rem;line-height:1.6}
 .langhint[hidden]{display:none}
@@ -375,10 +286,6 @@ html[lang=ja] .band .wrap>h2[data-sub]::after{content:attr(data-sub);margin-left
 .langhint a{font-weight:700;white-space:nowrap}
 .langhint button{font:inherit;font-size:1.25rem;line-height:1;color:var(--muted);background:none;border:0;cursor:pointer;min-width:2.75rem;min-height:2.75rem;flex:none}
 .langhint button:hover{color:var(--ink)}
-.series ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:0 .25rem}
-.series a{display:inline-flex;align-items:center;min-height:2.75rem;padding:.4rem .8rem;color:var(--muted);text-decoration:none;font-family:var(--head);font-size:.92rem;line-height:1.4;border-bottom:3px solid transparent}
-.series a:hover{color:var(--ink)}
-.series a[aria-current]{color:var(--ink);font-weight:700;border-bottom-color:var(--accent)}
 .sc .top{padding:0}
 .band{padding:4.5rem 0}
 .band.alt{background:var(--band)}
@@ -457,7 +364,6 @@ html[lang=ja] .band .wrap>h2[data-sub]::after{content:attr(data-sub);margin-left
 .points{flex-direction:column;gap:.35rem}
 .sc table.keys{display:table}.sc .keys tbody{display:table-row-group}.sc .keys tr{display:table-row;padding:0}.sc .keys td{display:table-cell;padding:.7rem 0}.sc .keys th{display:table-cell;padding:.7rem 1rem .7rem 0}
 .sc .keys tbody tr{border-top:1px solid var(--rule)}
-.series a{padding:.4rem .6rem;font-size:.88rem}
 .sc .btn{width:100%}
 .sc .dl-head a:not(.btn),.sc .actions a:not(.btn){display:inline-flex;align-items:center;min-height:2.75rem}
 }
@@ -530,7 +436,7 @@ def head_html(app: dict, lang: str, t: dict, og_image: str, og_extra: str = "") 
             f'<meta property="og:url" content="{ja_url if lang == "ja" else en_url}">\n'
             f'<meta property="og:locale" content="{"ja_JP" if lang == "ja" else "en_US"}">\n'
             f'<meta property="og:image" content="{og_image}">\n{og_extra}<meta name="twitter:card" content="summary_large_image">\n'
-            f'<link rel="preload" href="{base}assets/fonts/gothic-bold.woff2" as="font" type="font/woff2" crossorigin>\n'
+            f'<link rel="stylesheet" href="{FONT_CSS}">\n'
             f'<link rel="stylesheet" href="{base}assets/style.css">\n'
             f'<script>{SCRIPT_HEAD}</script>\n</head>\n')
 
@@ -595,119 +501,13 @@ def page_showcase(app: dict, lang: str, main: str, imgs: dict) -> str:
     og_image = app["pages"] + "assets/img/" + og["name"]
     og_extra = (f'<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">\n'
                 f'<meta property="og:image:alt" content="{html.escape(og["alt"][lang])}">\n')
-    nav = series_nav(app["series"], app["key"], lang, t["series_label"], base)
+    nav = series.nav(app["key"], lang, base + "assets/")
     body = (f'<a class="skip" href="#main">{t["skip"]}</a>{lang_hint(lang)}'
             f'<div class="wrap topbar">{nav}{bar_html(lang)}</div>'
             f'<main id="main">{main}</main><footer><div class="wrap foot">{t["footer"]}</div></footer>')
     body = body.replace("{base}", base).replace("<code>.", "<wbr><code>.")
     head = head_html(app, lang, t, og_image, og_extra)
     return f'{head}<body class="sc">{body}<script>{SCRIPT_BODY}</script>\n<script>{SCRIPT_OS}</script>\n<script>{SCRIPT_LANG_HINT}</script>\n</body>\n</html>\n'
-
-
-# ----------------------------------------------------------------------------------------------
-# フォントのサブセット
-
-class TextCollector(HTMLParser):
-    """body の中の字を、太字のゴシック・標準のゴシック・明朝に分けて集める"""
-    VOID = {"meta", "link", "br", "img", "input", "hr"}
-    BOLD = {"h1", "h2", "h3", "th", "strong", "b"}
-    SKIP = {"script", "style", "title", "kbd", "code"}
-
-    def __init__(self):
-        super().__init__()
-        self.stack: list[tuple[bool, bool, bool]] = []
-        self.text = {"bold": set(), "gothic": set(), "mincho": set()}
-        self.in_body = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "body":
-            self.in_body = True
-        if tag in self.VOID:
-            return
-        a = dict(attrs)
-        classes = (a.get("class") or "").split()
-        p = self.stack[-1] if self.stack else (False, False, False)
-        bold = p[0] or tag in self.BOLD or "btn" in classes or "mark" in classes or "lead" in classes or "eyebrow" in classes
-        gothic = p[1] or tag == "summary" or "sglyph" in classes or "ui" in classes or "bar" in classes or "links" in classes or "series" in classes
-        skip = p[2] or tag in self.SKIP
-        self.stack.append((bold, gothic, skip))
-        # 画像の代替文は読み上げ専用で、画面には出ない
-
-    def handle_endtag(self, tag):
-        if tag in self.VOID or not self.stack:
-            return
-        self.stack.pop()
-
-    def handle_data(self, data):
-        if not self.in_body or not self.stack:
-            return
-        bold, gothic, skip = self.stack[-1]
-        if skip:
-            return
-        chars = {c for c in data if not c.isspace()}
-        self.text["bold" if bold else "gothic" if gothic else "mincho"].update(chars)
-
-
-def make_subset(source: Path, chars: set[str], out: Path) -> int:
-    from fontTools import subset
-    from fontTools.ttLib import TTFont
-
-    options = subset.Options()
-    options.layout_features = ["*"]  # vert・vrt2・halt・chws などの組版の機能を残す
-    options.name_IDs = ["*"]
-    options.name_languages = ["*"]
-    options.name_legacy = True
-    options.notdef_outline = True
-    options.glyph_names = False
-    options.hinting = True
-    options.flavor = "woff2"
-    options.drop_tables += ["meta"]
-    font = TTFont(source, recalcTimestamp=False)
-    missing = sorted(c for c in chars if ord(c) not in font.getBestCmap())
-    if missing:
-        raise SystemExit(f"{source.name} に無い字があります: {''.join(missing)}")
-    subsetter = subset.Subsetter(options)
-    subsetter.populate(text="".join(sorted(chars)))
-    subsetter.subset(font)
-    features = {r.FeatureTag for r in font["GSUB"].table.FeatureList.FeatureRecord}
-    if "vert" not in features:
-        raise SystemExit(f"{out.name}: サブセットに vert が残っていません")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    font.flavor = "woff2"
-    font.save(out)
-    return out.stat().st_size
-
-
-FACES = [
-    # (ファイル名, 家族名, 太さ, 元のフォント, 字の集合)
-    ("mincho", "Dokusho UD Mincho", 400, "DokushoUDMincho-Regular.woff2"),
-    ("gothic", "Dokusho UD Gothic", 400, "DokushoUDGothic-Regular.woff2"),
-    ("gothic-bold", "Dokusho UD Gothic", 700, "DokushoUDGothic-Bold.woff2"),
-]
-
-
-def build_fonts(pages: list[str], fonts_dir: Path) -> list[Path]:
-    collected = {"bold": set(), "gothic": set(), "mincho": set()}
-    for page_html in pages:
-        c = TextCollector()
-        c.feed(page_html)
-        for k in collected:
-            collected[k] |= c.text[k]
-    ascii_chars = {chr(x) for x in range(0x21, 0x7F)}
-    sets = {"mincho": collected["mincho"] | ascii_chars,
-            "gothic": collected["gothic"] | collected["bold"] | ascii_chars,
-            "gothic-bold": collected["bold"] | ascii_chars}
-    css = []
-    outputs = []
-    for stem, family, weight, source in FACES:
-        out = ASSETS / "fonts" / f"{stem}.woff2"
-        size = make_subset(fonts_dir / source, sets[stem], out)
-        print(f"{out.relative_to(ROOT)}: {len(sets[stem])} 字, {size:,} bytes")
-        outputs.append(out)
-        css.append(f'@font-face{{font-family:"{family}";font-weight:{weight};font-style:normal;font-display:swap;'
-                   f'src:url("fonts/{stem}.woff2") format("woff2")}}')
-    shutil.copyfile(fonts_dir / "OFL.txt", ASSETS / "fonts" / "OFL.txt")
-    return css
 
 
 # ----------------------------------------------------------------------------------------------
@@ -769,18 +569,16 @@ def main() -> int:
     import content
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--fonts", type=Path, default=None, help="DokushoUD*.woff2 と OFL.txt のあるフォルダ")
-    parser.add_argument("--update-icons", action="store_true", help="icons/*.svg を docs/logo.svg から取り出し直す")
     args = parser.parse_args()
-    fonts_dir = args.fonts or next((ROOT / p for p in content.FONT_DIRS if (ROOT / p / "DokushoUDMincho-Regular.woff2").exists()), None)
-    if not fonts_dir:
-        raise SystemExit("読書 UD の woff2 が見つかりません (--fonts で指定してください)")
     app = content.APP
     ASSETS.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / app["icon"], ASSETS / "icon.png")
-    sync_marks(app["key"], args.update_icons)
-    for icon in ICON_DIR.glob("*.svg"):
-        shutil.copyfile(icon, ASSETS / f"series-{icon.name}")
+    if app["icon"].endswith(".svg"):
+        # PNG のアイコンが無いアプリ (Kumihan) は、印の SVG から 32x32 の PNG を作る
+        subprocess.run(["magick", "-background", "none", "-density", "384", str(ROOT / app["icon"]), "-resize", "32x32", str(ASSETS / "icon.png")], check=True)
+    else:
+        shutil.copyfile(ROOT / app["icon"], ASSETS / "icon.png")
+    for item in series.DATA["items"]:
+        shutil.copyfile(SHARED / item["mark"], ASSETS / f"series-{item['key']}.svg")
     prepared = prepare_images(app["image_sources"])
     showcase = app.get("layout") == "showcase"
     if showcase:
@@ -812,10 +610,9 @@ def main() -> int:
             pages[lang] = page_showcase(app, lang, content.main_showcase(lang, imgs), imgs)
         else:
             pages[lang] = page(app, lang, content.main_sections(lang, imgs), imgs)
-    face_css = build_fonts(list(pages.values()), fonts_dir)
-    css = "\n".join(face_css) + "\n" + CSS.lstrip("\n")
+    css = CSS.lstrip("\n")
     if showcase:
-        css += CSS_SHOWCASE.lstrip("\n") + accent_css(app)
+        css += CSS_SHOWCASE.lstrip("\n") + series.CSS.lstrip("\n") + accent_css(app)
         css += app.get("extra_css", "")  # そのアプリだけの CSS (content.py が持つ)
     (ASSETS / "style.css").write_text(css, encoding="utf-8")
     (SITE / "en").mkdir(parents=True, exist_ok=True)
