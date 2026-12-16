@@ -1796,11 +1796,15 @@ describe("more than one library", () => {
     assert.deepEqual(others(texts), ["MOBI book.mobi", "MOBI book.azw", "PDF book.pdf"]);
     await closeDetails();
 
-    // 設定の一覧は、見えている部分しか要素に出ない。ボタンが見えるところまでスクロールして押す
+    // 設定の一覧は、見えている部分しか要素に出ない。ボタンが一覧の枠に全部入るところまでスクロールして
+    // 押す。要素は枠から少しはみ出しただけでも出るが、その真ん中を押すと、枠の外 (窓の後ろの暗い覆い)
+    // を押して設定が閉じる。ライブラリの場所が長いと、行が折り返して下がり、はみ出して出る
     async function pressInSettings(label) {
       await app.scroll({ type: "SettingsDialog" }, -10_000);
       await app.waitFor(async () => {
-        if ((await app.findAll({ type: "AppButton", label })).length > 0) return true;
+        const view = (await app.elements("SettingsDialog")).find((e) => e.types.includes("ScrollView"));
+        const [button] = await app.findAll({ type: "AppButton", label });
+        if (view && button && button.y >= view.y && button.y + button.height <= view.y + view.height) return true;
         await app.scroll({ type: "SettingsDialog" }, 150);
         return false;
       });
