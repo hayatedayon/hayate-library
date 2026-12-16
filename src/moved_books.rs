@@ -134,6 +134,11 @@ impl Group {
 }
 
 impl<'a> Shelf<'a> {
+    /// 複数のファイルを持つ本が 1 冊でもあるか ([`crate::book_files::any_book_has_other_files`])
+    pub fn has_other_files(&self) -> bool {
+        crate::book_files::any_book_has_other_files(self.conn)
+    }
+
     /// `root` はライブラリの場所。本を読むときは、その内側のファイルだけを読む
     pub fn new(conn: &'a Connection, root: &'a Path) -> Self {
         Self {
@@ -280,7 +285,9 @@ impl<'a> Shelf<'a> {
 /// 1 冊の分だけを引く (詳細を開いたときなど)。本棚のパスをすべて読む [`Shelf`] は要らない
 pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<String> {
     let (id, stored): (i64, Option<String>) = conn
-        .prepare_cached("SELECT book_id, fingerprint FROM book_files WHERE path = ?1")
+        .prepare_cached(
+            "SELECT book_id, fingerprint FROM book_files WHERE path = ?1 ORDER BY book_id LIMIT 1",
+        )
         .ok()?
         .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
@@ -288,11 +295,12 @@ pub fn fingerprint_of(conn: &Connection, root: &Path, path: &str) -> Option<Stri
     stored.or_else(|| compute(conn, root, id, path))
 }
 
-/// このパスのファイルがある本の、代表のファイルのパス ([`Shelf::representative_of`])
+/// このパスのファイルがある本の、代表のファイルのパス ([`Shelf::representative_of`])。同じファイルが
+/// 2 冊の本にあれば、番号の小さい本を採る
 pub fn representative_of(conn: &Connection, path: &str) -> Option<String> {
     conn.prepare_cached(
         "SELECT books.epub_path FROM book_files JOIN books ON books.id = book_files.book_id
-         WHERE book_files.path = ?1",
+         WHERE book_files.path = ?1 ORDER BY book_files.book_id LIMIT 1",
     )
     .ok()?
     .query_row([path], |row| row.get(0))
@@ -318,31 +326,20 @@ fn compute_with(
 ) -> Option<String> {
     // 引くのも残すのも、ファイルごと (代表のファイルでなくても、同じ本のほかのファイルの指紋を残す)
     let stamp: Option<(i64, i64)> = conn
-        .prepare_cached("SELECT mtime, file_size FROM book_files WHERE path = ?1")
+        .prepare_cached("SELECT mtime, file_size FROM book_files WHERE book_id = ?1 AND path = ?2")
         .ok()
         .and_then(|mut stmt| {
-            stmt.query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()
-                .ok()
-                .flatten()
+            stmt.query_row(rusqlite::params![id, path], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .ok()
+            .flatten()
         });
     before_read();
     let value = fingerprint_from_file(root, path)?;
-    if let Some((epub_mtime, file_size)) = stamp {
-        // 代表のファイルなら books にも (一覧の問い合わせは books を読む)。books への書き込みは、
-        // トリガーが book_files に写す
-        if let Ok(mut stmt) = conn.prepare_cached(
-            "UPDATE books SET fingerprint = ?1
-             WHERE id = ?2 AND epub_path = ?3 AND epub_mtime = ?4 AND file_size = ?5",
-        ) {
-            let _ = stmt.execute(rusqlite::params![value, id, path, epub_mtime, file_size]);
-        }
-        if let Ok(mut stmt) = conn.prepare_cached(
-            "UPDATE book_files SET fingerprint = ?1
-             WHERE path = ?2 AND mtime = ?3 AND file_size = ?4",
-        ) {
-            let _ = stmt.execute(rusqlite::params![value, path, epub_mtime, file_size]);
-        }
+    if let Some((mtime, file_size)) = stamp {
+        let _ = crate::book_files::write_fingerprint(conn, id, path, mtime, file_size, &value);
     }
     Some(value)
 }
@@ -354,31 +351,36 @@ pub fn fingerprint_from_file(root: &Path, path: &str) -> Option<String> {
     fingerprint::of_file(&real)
 }
 
-/// 本棚にある 1 冊の、指紋の作り置きと、作った指紋を書き戻すときの手がかり
+/// 本棚にある 1 つのファイルの、指紋の作り置きと、作った指紋を書き戻すときの手がかり
 pub struct StoredFingerprint {
+    /// ファイルのある本の番号
     pub id: i64,
+    /// ファイルのパス (代表のファイルとは限らない)
+    pub path: String,
     /// 作ってあれば、その指紋
     pub fingerprint: Option<String>,
     /// 引いた時点の本のファイルの更新時刻と大きさ。スキャンは、この 2 つが変わった本の
-    /// 指紋を捨てる。書き戻すときにこれが同じ本にだけ当てて、読んでいる間に差し替えられた本に、
-    /// 前のファイルの指紋を残さない
+    /// 指紋を捨てる。書き戻すときにこれが同じファイルにだけ当てて、読んでいる間に差し替えられた
+    /// ファイルに、前のファイルの指紋を残さない
     pub epub_mtime: i64,
     pub file_size: i64,
 }
 
-/// このパスの本の指紋の作り置きを、読むだけで引く。本が無ければ None。
-/// ファイルは読まない (読むのは [`fingerprint_from_file`])
+/// このパスのファイルの指紋の作り置きを、読むだけで引く。本棚に無ければ None (同じファイルが
+/// 2 冊の本にあれば、番号の小さい本の行)。ファイルは読まない (読むのは [`fingerprint_from_file`])
 pub fn stored_fingerprint(conn: &Connection, path: &str) -> Option<StoredFingerprint> {
     conn.prepare_cached(
-        "SELECT id, fingerprint, epub_mtime, file_size FROM books WHERE epub_path = ?1",
+        "SELECT book_id, path, fingerprint, mtime, file_size FROM book_files WHERE path = ?1
+         ORDER BY book_id LIMIT 1",
     )
     .ok()?
     .query_row([path], |row| {
         Ok(StoredFingerprint {
             id: row.get(0)?,
-            fingerprint: row.get(1)?,
-            epub_mtime: row.get(2)?,
-            file_size: row.get(3)?,
+            path: row.get(1)?,
+            fingerprint: row.get(2)?,
+            epub_mtime: row.get(3)?,
+            file_size: row.get(4)?,
         })
     })
     .optional()
@@ -386,8 +388,9 @@ pub fn stored_fingerprint(conn: &Connection, path: &str) -> Option<StoredFingerp
 }
 
 /// 作った指紋 (`StoredFingerprint` の手がかりと指紋) を、1 回の書き込みで本棚に残す。
-/// 本は ID で当てる。読んでいる間にスキャンが本を消していた・差し替えていたときは、当たらない
-/// だけで、何もしない。残せなくても指紋は次に要るときに作り直せるので、失敗は返さない
+/// ファイルは (本の番号, パス) で当てる。読んでいる間にスキャンが本を消していた・差し替えていた
+/// ときは、当たらないだけで、何もしない。残せなくても指紋は次に要るときに作り直せるので、
+/// 失敗は返さない
 pub fn store_fingerprints<'a>(
     conn: &Connection,
     built: impl IntoIterator<Item = (&'a StoredFingerprint, &'a str)>,
@@ -395,21 +398,15 @@ pub fn store_fingerprints<'a>(
     let Ok(tx) = conn.unchecked_transaction() else {
         return;
     };
-    {
-        let Ok(mut stmt) = tx.prepare_cached(
-            "UPDATE books SET fingerprint = ?1
-             WHERE id = ?2 AND epub_mtime = ?3 AND file_size = ?4",
-        ) else {
-            return;
-        };
-        for (stored, value) in built {
-            let _ = stmt.execute(rusqlite::params![
-                value,
-                stored.id,
-                stored.epub_mtime,
-                stored.file_size
-            ]);
-        }
+    for (stored, value) in built {
+        let _ = crate::book_files::write_fingerprint(
+            &tx,
+            stored.id,
+            &stored.path,
+            stored.epub_mtime,
+            stored.file_size,
+            value,
+        );
     }
     let _ = tx.commit();
 }
@@ -482,25 +479,27 @@ pub fn find_outside_lock(
     found
 }
 
-/// 大きさが `length` の本のパスと指紋の作り置き (パスの昇順)
+/// 大きさが `length` のファイルのパスと指紋の作り置き (パスの昇順)。代表でないファイルも含む
 fn same_size_books(conn: &Connection, length: i64) -> Option<Vec<(String, StoredFingerprint)>> {
     conn.prepare_cached(
-        "SELECT epub_path, id, fingerprint, epub_mtime, file_size FROM books
-         WHERE file_size = ?1 ORDER BY epub_path",
+        "SELECT book_id, path, fingerprint, mtime, file_size FROM book_files
+         WHERE file_size = ?1 ORDER BY path, book_id",
     )
     .and_then(|mut stmt| {
         stmt.query_map([length], |row| {
+            let path: String = row.get(1)?;
             Ok((
-                row.get(0)?,
+                path.clone(),
                 StoredFingerprint {
-                    id: row.get(1)?,
+                    id: row.get(0)?,
+                    path,
                     fingerprint: row.get(2)?,
                     epub_mtime: row.get(3)?,
                     file_size: row.get(4)?,
                 },
             ))
         })?
-        .collect()
+        .collect::<rusqlite::Result<Vec<_>>>()
     })
     .ok()
 }
@@ -539,13 +538,19 @@ pub fn relink_keys<V: Fingerprinted>(shelf: &Shelf, records: &mut BTreeMap<Strin
 
 /// 記録の鍵を、その本の代表のファイルのパスに寄せた、表示用の写し。記録のファイルは書き換えない。
 /// 本のどのファイルの記録も、その本の記録として読み、各端末は自分の代表に寄せて見せる。
-/// 同じ本の記録が複数のファイルにあれば、代表のファイルの記録を採り、無ければパスの昇順の先頭の
-/// 記録を採る (記録の並びには依らない)。本棚に無いファイルの鍵はそのまま。寄せるものが無ければ
-/// None (写しを作らない)
-pub fn viewed_by_representative<V: Clone>(
+/// 同じ本の記録が複数のファイルにあれば、`order` の値がいちばん大きい (新しい) 記録を採る。
+/// 値が同じなら、代表のファイルの記録、無ければパスの昇順の先頭の記録を採る (記録の並びには
+/// 依らない)。外した記録 (取り消し) も記録なので、新しければ古い記録に勝つ。本棚に無い
+/// ファイルの鍵はそのまま。寄せるものが無ければ None (写しを作らない)
+pub fn viewed_by_representative<V: Clone, K: Ord>(
     shelf: &Shelf,
     records: &BTreeMap<String, V>,
+    order: impl Fn(&V) -> K,
 ) -> Option<BTreeMap<String, V>> {
+    // 複数のファイルを持つ本が無ければ、鍵を寄せるものは無い (引かずに済ませる)
+    if !shelf.has_other_files() {
+        return None;
+    }
     let targets: Vec<(&String, String)> = records
         .keys()
         .map(|path| {
@@ -560,6 +565,7 @@ pub fn viewed_by_representative<V: Clone>(
     if targets.iter().all(|(path, target)| *path == target) {
         return None;
     }
+    // 代表のファイルの記録を先に入れ、あとから来る記録は、厳密に新しいときだけ置き換える
     let mut viewed: BTreeMap<String, V> = BTreeMap::new();
     for (path, target) in &targets {
         if *path == target {
@@ -568,9 +574,13 @@ pub fn viewed_by_representative<V: Clone>(
     }
     for (path, target) in &targets {
         if *path != target {
-            viewed
-                .entry(target.clone())
-                .or_insert_with(|| records[*path].clone());
+            let record = &records[*path];
+            match viewed.get(target) {
+                Some(kept) if order(record) <= order(kept) => {}
+                _ => {
+                    viewed.insert(target.clone(), record.clone());
+                }
+            }
         }
     }
     Some(viewed)
@@ -627,6 +637,7 @@ mod tests {
             rusqlite::params![path, bytes.len() as i64],
         )
         .unwrap();
+        crate::db::rebuild_book_files(&conn).unwrap();
         (conn, path)
     }
 
@@ -656,6 +667,8 @@ mod tests {
                 [],
             )
             .unwrap();
+            // 走査は、本の行を書いたあとにファイルの行も合わせる
+            crate::db::rebuild_book_files(&conn).unwrap();
         });
         assert_eq!(value.as_deref(), Some("v1:6:da01564fe7117561"));
         assert_eq!(stored(&conn), None);
@@ -665,6 +678,7 @@ mod tests {
             let value = compute_with(&conn, &root, 1, &path, || {
                 conn.execute(&format!("UPDATE books SET {change}"), [])
                     .unwrap();
+                crate::db::rebuild_book_files(&conn).unwrap();
             });
             assert!(value.is_some());
             assert_eq!(stored(&conn), None, "{change}");
@@ -741,8 +755,8 @@ mod tests {
         fs::write(&mobi, b"kindles").unwrap();
         let mobi = mobi.to_string_lossy().into_owned();
         conn.execute(
-            "INSERT INTO book_files (path, book_id, format, file_size, mtime)
-             SELECT ?1, id, 'mobi', 7, 0 FROM books",
+            "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+             SELECT id, ?1, 'mobi', 7, 0 FROM books",
             [&mobi],
         )
         .unwrap();
@@ -774,19 +788,60 @@ mod tests {
             .unwrap();
         assert_eq!(primary, None);
 
-        // 表示用には、代表の記録を採る。代表の記録が無ければ、ほかのファイルの記録を代表に寄せる
-        let mut on_epub = mark("");
-        on_epub.status = Some(Status::Reading);
-        let both: BTreeMap<String, Mark> =
-            [(mobi.clone(), mark(&fp)), (epub.clone(), on_epub.clone())].into();
-        let viewed = viewed_by_representative(&shelf, &both).unwrap();
-        assert_eq!(viewed.len(), 1);
-        assert_eq!(viewed[&epub].status, Some(Status::Reading));
+        // 表示用には、どちらのファイルの記録も、いちばん新しい日時のものを採る。日時が同じなら代表の記録
+        let order = |mark: &Mark| (mark.set_at.clone(), mark.status.is_none());
+        let at = |stamp: &str, status: Option<Status>| Mark {
+            status,
+            set_at: stamp.into(),
+            fingerprint: String::new(),
+        };
+        let older = "2026-01-01T00:00:00.000Z";
+        let newer = "2026-01-02T00:00:00.000Z";
+        let pick = |on_mobi: Mark, on_epub: Mark| {
+            let records: BTreeMap<String, Mark> =
+                [(mobi.clone(), on_mobi), (epub.clone(), on_epub)].into();
+            viewed_by_representative(&shelf, &records, order).unwrap()[&epub].clone()
+        };
+        // 代表のほうが新しい
+        let viewed = pick(
+            at(older, Some(Status::Finished)),
+            at(newer, Some(Status::Reading)),
+        );
+        assert_eq!(viewed.status, Some(Status::Reading));
+        // 代表でないファイルのほうが新しい
+        let viewed = pick(
+            at(newer, Some(Status::Finished)),
+            at(older, Some(Status::Reading)),
+        );
+        assert_eq!(viewed.status, Some(Status::Finished));
+        // 新しい取り消しは、古い印に勝つ (代表でないファイルが取り消し)
+        let viewed = pick(at(newer, None), at(older, Some(Status::Reading)));
+        assert_eq!(viewed.status, None);
+        // 日時が同じなら、取り消しが勝つ。同じ日時で同じ種類なら代表
+        let viewed = pick(at(older, None), at(older, Some(Status::Reading)));
+        assert_eq!(viewed.status, None);
+        let viewed = pick(
+            at(older, Some(Status::Finished)),
+            at(older, Some(Status::Reading)),
+        );
+        assert_eq!(viewed.status, Some(Status::Reading));
+        // 日時の無い (古い) 記録は、いちばん古いものとして扱う
+        let viewed = pick(
+            at("", Some(Status::Finished)),
+            at(older, Some(Status::Reading)),
+        );
+        assert_eq!(viewed.status, Some(Status::Reading));
+        let viewed = pick(
+            at(older, Some(Status::Finished)),
+            at("", Some(Status::Reading)),
+        );
+        assert_eq!(viewed.status, Some(Status::Finished));
+
         let only_mobi: BTreeMap<String, Mark> = [(mobi.clone(), mark(&fp))].into();
-        let viewed = viewed_by_representative(&shelf, &only_mobi).unwrap();
+        let viewed = viewed_by_representative(&shelf, &only_mobi, order).unwrap();
         assert_eq!(viewed[&epub].status, Some(Status::Finished));
-        let only_epub: BTreeMap<String, Mark> = [(epub, on_epub)].into();
-        assert!(viewed_by_representative(&shelf, &only_epub).is_none());
+        let only_epub: BTreeMap<String, Mark> = [(epub, mark(""))].into();
+        assert!(viewed_by_representative(&shelf, &only_epub, order).is_none());
     }
 
     #[test]
@@ -822,6 +877,7 @@ mod tests {
                 [&second],
             )
             .unwrap();
+            crate::db::rebuild_book_files(&conn).unwrap();
             let root = dir.path().join("lib");
             let shelf = Shelf::new(&conn, &root);
             let smaller = first.clone().min(second.clone());
@@ -957,6 +1013,7 @@ mod tests {
             .unwrap();
             fingerprints.push(fingerprint::of_file(&book).unwrap());
         }
+        crate::db::rebuild_book_files(&conn).unwrap();
         (conn, root, fingerprints)
     }
 
@@ -1005,6 +1062,7 @@ mod tests {
         let (conn, root, _) = same_size_shelf(dir.path(), "t.db");
         conn.execute("UPDATE books SET fingerprint = NULL", [])
             .unwrap();
+        crate::db::rebuild_book_files(&conn).unwrap();
         let shelf = Shelf::new(&conn, &root);
         shelf.lookups.set(DIRECT_LOOKUPS);
         let wanted = fingerprint::of_file(&root.join("b02.epub")).unwrap();

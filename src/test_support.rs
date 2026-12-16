@@ -57,6 +57,11 @@ impl Env {
         scan_library(&self.state).unwrap()
     }
 
+    /// 登録済みのライブラリを、もう一度走査する
+    pub(crate) fn rescan(&self) -> ScanProgress {
+        scan_library(&self.state).unwrap()
+    }
+
     pub(crate) fn titles(&self) -> Vec<String> {
         let mut titles: Vec<String> = list_books(&self.state, QueryParams::default())
             .unwrap()

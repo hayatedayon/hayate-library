@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::book_organization::{self as storage, Change, Records};
+use crate::book_organization::{self as storage, BookChanges, Change, Records};
 use crate::error::UserError;
-use crate::{internal, library, moved_books, reading_marks, sync};
+use crate::reading_marks::Limit;
+use crate::{book_files, internal, library, moved_books, reading_marks, sync};
 use crate::{AppState, CommandResult, OpenLibrary};
 
 #[derive(Clone, Debug)]
@@ -153,15 +154,41 @@ pub(crate) fn relink(
     })
 }
 
-/// 本棚に、代表でないファイルがあるか (同じ本が複数のファイルを持っているか)
-fn has_other_files(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM book_files
-                        JOIN books ON books.id = book_files.book_id
-                        WHERE book_files.path <> books.epub_path)",
-        [],
-        |row| row.get(0),
-    )
+/// 1 冊の本のどのファイルの記録も、その本の記録として読むための鍵 (記録のパス) の並び。
+/// 代表のファイルが先、残りはパスの昇順 (記録の並びに依らない)。複数のファイルを持つ本が
+/// 無ければ、`path` だけ (本棚は引かない)
+pub(crate) fn record_keys(conn: &Connection, multi: bool, path: &str) -> Vec<String> {
+    if !multi {
+        return vec![path.to_string()];
+    }
+    let representative =
+        moved_books::representative_of(conn, path).unwrap_or_else(|| path.to_string());
+    let mut keys: Vec<String> = conn
+        .prepare_cached(
+            "SELECT book_files.path FROM book_files JOIN books ON books.id = book_files.book_id
+             WHERE books.epub_path = ?1 ORDER BY book_files.path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([&representative], |row| row.get(0))?
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.retain(|key| *key != representative);
+    keys.insert(0, representative);
+    keys
+}
+
+/// 本の記録を、鍵の並びのとおりに重ねた、見えている記録。お気に入り・評価・コレクション
+/// 入れごとに、どのファイルの記録でも、いちばん新しい日時のものを採る (外した記録も記録なので、
+/// 新しければ古い記録に勝つ)。日時が同じなら、並びの早い鍵の記録が残る
+pub(crate) fn visible_changes(records: &Records, keys: &[String]) -> BookChanges {
+    let mut merged = BookChanges::default();
+    for key in keys {
+        if let Some(record) = records.books.get(key) {
+            merged.merge(&record.changes, &Limit::unlimited());
+        }
+    }
+    merged
 }
 
 /// キャッシュが元の正本と一致しているときは、変更した行だけを同じトランザクションで更新する。
@@ -172,11 +199,8 @@ fn update_cache(
     stamp: Option<&str>,
     changed: Option<Changed>,
 ) -> rusqlite::Result<()> {
-    // 本が複数のファイルを持つときは、どのファイルの記録もその本の記録として読み、代表の
-    // ファイルに寄せて入れる。1 冊ぶんの行を作るには同じ本のほかの記録も要るので、差分ではなく
-    // 作り直す (記録のファイルは書き換えない)
-    let with_other_files = has_other_files(conn)?;
-    let changed = if with_other_files { None } else { changed };
+    // 複数のファイルを持つ本があるときだけ、同じ本の記録をまとめて読む (無ければ引かない)
+    let multi = book_files::any_book_has_other_files(conn);
     let tx = conn.unchecked_transaction()?;
     if changed.is_none() {
         tx.execute_batch(
@@ -232,53 +256,51 @@ fn update_cache(
         )?;
         let mut membership =
             tx.prepare("INSERT INTO collection_books (collection_id, epub_path) VALUES (?1, ?2)")?;
-        // 本ごとの記録の鍵。代表のファイルの鍵が先、残りはパスの昇順 (記録の並びに依らない)
-        let mut keys_by_book: Vec<(String, Vec<&String>)> = Vec::new();
-        if with_other_files {
-            let mut grouped: std::collections::BTreeMap<String, Vec<&String>> =
-                std::collections::BTreeMap::new();
-            for path in books {
-                let target =
-                    moved_books::representative_of(&tx, path).unwrap_or_else(|| path.clone());
-                grouped.entry(target).or_default().push(path);
+        // 本ごとに 1 行。変えた本だけを引き直すときも、同じ本のほかのファイルの記録を重ねる
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        for path in books {
+            let keys = record_keys(&tx, multi, path);
+            let representative = keys[0].clone();
+            if !done.insert(representative.clone()) {
+                continue;
             }
-            for (target, mut keys) in grouped {
-                keys.sort_by(|a, b| ((*a != &target), a).cmp(&((*b != &target), b)));
-                keys_by_book.push((target, keys));
-            }
-        } else {
-            keys_by_book.extend(books.map(|path| (path.clone(), vec![path])));
-        }
-        for (path, keys) in &keys_by_book {
             if changed.is_some() {
-                clear_book.execute([path])?;
-                clear_memberships.execute([path])?;
+                clear_book.execute([&representative])?;
+                clear_memberships.execute([&representative])?;
             }
-            let mut favorite = false;
-            let mut rating = None;
-            let mut joined_ids: BTreeSet<&String> = BTreeSet::new();
-            for key in keys {
-                let changes = &records.books[*key].changes;
-                favorite |= changes
-                    .favorite
-                    .as_ref()
-                    .and_then(|change| change.value)
-                    .unwrap_or(false);
-                rating = rating.or(changes.rating.as_ref().and_then(|change| change.value));
-                joined_ids.extend(changes.memberships.iter().filter_map(|(id, change)| {
+            let merged_owned;
+            let changes = if let [only] = keys.as_slice() {
+                records.books.get(only).map(|record| &record.changes)
+            } else {
+                merged_owned = visible_changes(records, &keys);
+                Some(&merged_owned)
+            };
+            let Some(changes) = changes else {
+                continue;
+            };
+            let favorite = changes
+                .favorite
+                .as_ref()
+                .and_then(|change| change.value)
+                .unwrap_or(false);
+            let rating = changes.rating.as_ref().and_then(|change| change.value);
+            let joined_ids: Vec<&String> = changes
+                .memberships
+                .iter()
+                .filter_map(|(id, change)| {
                     (change.value == Some(true)
                         && records
                             .collections
                             .get(id)
                             .is_some_and(|collection| collection.value.is_some()))
                     .then_some(id)
-                }));
-            }
+                })
+                .collect();
             if (favorite || rating.is_some() || !joined_ids.is_empty())
-                && book.execute(params![path, favorite, rating])? > 0
+                && book.execute(params![representative, favorite, rating])? > 0
             {
                 for id in joined_ids {
-                    membership.execute(params![id, path])?;
+                    membership.execute(params![id, representative])?;
                 }
             }
         }
@@ -544,8 +566,13 @@ fn apply(
     };
 
     let shelf = moved_books::Shelf::new(conn, current.path());
+    let multi = shelf.has_other_files();
     for path in targets {
         let fingerprint = shelf.fingerprint_of(&path);
+        // 同じ本のどのファイルの記録も重ねた、いま見えている記録。切り替えは見えている値から決め、
+        // 日時は、どのファイルの記録よりも後にする (新しい取り消しが古い記録に負けない)
+        let keys = record_keys(conn, multi, &path);
+        let visible = visible_changes(records, &keys);
         changed.books.insert(path.clone());
         let book = records.books.entry(path).or_default();
         if let Some(fingerprint) = fingerprint {
@@ -553,25 +580,31 @@ fn apply(
         }
         match edit {
             Edit::ToggleFavorite(_) => {
-                let slot = &mut book.changes.favorite;
-                let favorite = slot.as_ref().and_then(|change| change.value).is_some();
-                *slot = Some(Change::new((!favorite).then_some(true), now, slot.as_ref()));
+                let favorite = visible
+                    .favorite
+                    .as_ref()
+                    .and_then(|change| change.value)
+                    .is_some();
+                book.changes.favorite = Some(Change::new(
+                    (!favorite).then_some(true),
+                    now,
+                    visible.favorite.as_ref(),
+                ));
             }
             Edit::Rating(_, value) => {
-                let slot = &mut book.changes.rating;
-                *slot = Some(Change::new(value, now, slot.as_ref()));
+                book.changes.rating = Some(Change::new(value, now, visible.rating.as_ref()));
             }
             _ => {}
         }
         if let Some(op) = &membership {
             let (id, add) = match op {
                 MembershipOp::Toggle(id) => {
-                    let previous = book.changes.memberships.get(id);
+                    let previous = visible.memberships.get(id);
                     (id, previous.and_then(|change| change.value).is_none())
                 }
                 MembershipOp::Set(id, add) => (id, *add),
             };
-            let previous = book.changes.memberships.get(id);
+            let previous = visible.memberships.get(id);
             let change = Change::new(add.then_some(true), now, previous);
             book.changes.memberships.insert(id.clone(), change);
         }
@@ -674,6 +707,182 @@ mod tests {
         let records = storage::load_for_update(&file).unwrap();
         assert!(records.books.contains_key(&epub));
         assert!(!records.books.contains_key(&mobi));
+    }
+
+    /// 本に MOBI のファイルを足す (走査はまだ複数のファイルを見つけないので、行を直接足す)
+    fn add_mobi(lib: &OpenLibrary, id: i64, epub: &str) -> String {
+        let mobi = epub.replace(".epub", ".mobi");
+        lib.ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?2, ?1, 'mobi', 5, 1)",
+                params![mobi, id],
+            )
+            .unwrap();
+        mobi
+    }
+
+    /// この端末の優先を変えて、代表を選び直す
+    fn prefer(env: &Env, lib: &OpenLibrary, order: &[crate::book_files::Kind]) {
+        crate::book_files::reselect_primaries(&lib.ingest_db.lock().unwrap(), order).unwrap();
+        crate::ingest_reading_state(&env.state).unwrap();
+    }
+
+    const MOBI_FIRST: [crate::book_files::Kind; 2] =
+        [crate::book_files::Kind::Mobi, crate::book_files::Kind::Epub];
+
+    /// 外したこと (お気に入りの解除・評価の解除・コレクションから外す) は、別のファイルに残った
+    /// 古い記録に負けない。優先を行き来しても、新しい取り消しが残る。外した記録は、外した側の
+    /// ファイルの鍵にだけ書き、もう一方の鍵は書き換えない
+    #[test]
+    fn a_removal_is_not_defeated_by_an_older_record_on_another_file() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let lib = env.state.library();
+        let epub = env.epub("Alpha");
+        let mobi = add_mobi(&lib, id, &epub);
+        edit(&env.state, &lib, Edit::ToggleFavorite(id)).unwrap();
+        edit(&env.state, &lib, Edit::Rating(id, Some(4))).unwrap();
+        let collection = {
+            edit(
+                &env.state,
+                &lib,
+                Edit::Create {
+                    book: id,
+                    name: "棚".into(),
+                },
+            )
+            .unwrap();
+            for_book(&lib.reader().unwrap(), id).unwrap().memberships[0].clone()
+        };
+
+        // MOBI を優先して、取り消す。ここからの記録は MOBI の鍵に書く
+        prefer(&env, &lib, &MOBI_FIRST);
+        let shown = for_book(&lib.reader().unwrap(), id).unwrap();
+        assert!(shown.favorite);
+        assert_eq!(shown.rating, Some(4));
+        edit(&env.state, &lib, Edit::ToggleFavorite(id)).unwrap();
+        edit(&env.state, &lib, Edit::Rating(id, None)).unwrap();
+        edit(
+            &env.state,
+            &lib,
+            Edit::Membership {
+                book: id,
+                collection: collection.clone(),
+                series: false,
+            },
+        )
+        .unwrap();
+        let shown = for_book(&lib.reader().unwrap(), id).unwrap();
+        assert!(!shown.favorite);
+        assert_eq!(shown.rating, None);
+        assert!(shown.memberships.is_empty());
+
+        // EPUB の優先に戻しても、EPUB の鍵に残った古い記録は効かない
+        prefer(&env, &lib, &crate::book_files::DEFAULT_ORDER);
+        let shown = for_book(&lib.reader().unwrap(), id).unwrap();
+        assert!(!shown.favorite);
+        assert_eq!(shown.rating, None);
+        assert!(shown.memberships.is_empty());
+
+        // 記録のファイルは、EPUB の鍵の古い記録を書き換えていない
+        let file = env.state.data_dir().join(storage::FILE_NAME);
+        let records = storage::load_for_update(&file).unwrap();
+        let old = &records.books[&epub].changes;
+        assert_eq!(old.favorite.as_ref().unwrap().value, Some(true));
+        assert_eq!(old.rating.as_ref().unwrap().value, Some(4));
+        assert!(records.books[&mobi].changes.favorite.is_some());
+
+        // もう一度付けると、また効く (取り消しより後の日時になる)
+        edit(&env.state, &lib, Edit::ToggleFavorite(id)).unwrap();
+        assert!(for_book(&lib.reader().unwrap(), id).unwrap().favorite);
+    }
+
+    /// 同じ記録のファイルを、優先の違う 2 台が読んでも、どちらも同じ内容に見える。
+    /// 日時の新しい記録を採り、日時が同じなら取り消しが勝つ。日時の無い (古い) 記録がいちばん古い
+    #[test]
+    fn two_devices_with_different_priorities_see_the_same_record() {
+        use crate::book_organization::{BookRecord, Change};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let lib = env.state.library();
+        let epub = env.epub("Alpha");
+        let mobi = add_mobi(&lib, id, &epub);
+        fn change<T>(value: Option<T>, at: &str) -> Change<T> {
+            Change {
+                value,
+                updated_at: at.to_string(),
+            }
+        }
+        let mut records = storage::Records::default();
+        let mut on_epub = BookRecord::default();
+        on_epub.changes.favorite = Some(change(Some(true), "2026-01-01T00:00:00.000Z"));
+        on_epub.changes.rating = Some(change(Some(3), "2026-01-03T00:00:00.000Z"));
+        let mut on_mobi = BookRecord::default();
+        on_mobi.changes.favorite = Some(change(None, "2026-01-02T00:00:00.000Z"));
+        // 日時の無い評価は、いちばん古い
+        on_mobi.changes.rating = Some(change(Some(5), ""));
+        records.books.insert(epub.clone(), on_epub);
+        records.books.insert(mobi.clone(), on_mobi);
+        let file = env.state.data_dir().join(storage::FILE_NAME);
+        storage::save(&file, &mut records).unwrap();
+
+        let mut seen = Vec::new();
+        for order in [&crate::book_files::DEFAULT_ORDER[..], &MOBI_FIRST[..]] {
+            prefer(&env, &lib, order);
+            let shown = for_book(&lib.reader().unwrap(), id).unwrap();
+            seen.push((shown.favorite, shown.rating));
+        }
+        assert_eq!(seen, [(false, Some(3)), (false, Some(3))]);
+        // 見るだけでは、記録を 1 つの鍵に寄せ直さない (どちらのファイルの鍵も残り、値は変わらない)
+        let after = storage::load_for_update(&file).unwrap();
+        assert_eq!(after.books.keys().cloned().collect::<Vec<_>>(), {
+            let mut keys = vec![epub.clone(), mobi.clone()];
+            keys.sort();
+            keys
+        });
+        let on_epub = &after.books[&epub].changes;
+        assert_eq!(on_epub.favorite.as_ref().unwrap().value, Some(true));
+        assert_eq!(on_epub.rating.as_ref().unwrap().value, Some(3));
+        assert_eq!(
+            after.books[&mobi].changes.favorite.as_ref().unwrap().value,
+            None
+        );
+    }
+
+    /// 複数のファイルを持つ本があっても、1 回の操作で組織のキャッシュ全体は作り直さない
+    #[test]
+    fn one_toggle_does_not_rebuild_the_whole_cache_when_a_book_has_several_files() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let alpha = env.id("Alpha");
+        let beta = env.id("Beta");
+        let lib = env.state.library();
+        add_mobi(&lib, alpha, &env.epub("Alpha"));
+        edit(&env.state, &lib, Edit::Rating(beta, Some(4))).unwrap();
+        lib.ingest_db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER keep_other_ratings BEFORE DELETE ON book_organization
+                 WHEN OLD.rating = 4 BEGIN SELECT RAISE(ABORT, 'unrelated book'); END;",
+            )
+            .unwrap();
+        edit(&env.state, &lib, Edit::ToggleFavorite(alpha)).unwrap();
+        let conn = lib.reader().unwrap();
+        assert!(for_book(&conn, alpha).unwrap().favorite);
+        assert_eq!(for_book(&conn, beta).unwrap().rating, Some(4));
     }
 
     #[test]

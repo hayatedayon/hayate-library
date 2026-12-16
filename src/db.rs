@@ -3,6 +3,7 @@
 //! このデータベースはライブラリを走査して作り直せる純粋なキャッシュなので、
 //! スキーマが変わったときは移行せず作り直す。ただし、本のファイルを `book_files` に分けた
 //! 版 (19) へは、全冊の読み直しを避けるため、18 から作り直さずに移す (`MIGRATED_FROM`)。
+//! 0.3.0 の公開までに版 19 へ足す変更は、版を上げず、`SCHEMA_REVISION` の番号で 1 回ずつ当てる。
 
 use std::path::Path;
 
@@ -14,56 +15,86 @@ use crate::series;
 /// スキーマのバージョン。変えたら既存のキャッシュは作り直される (`MIGRATED_FROM` を除く)
 const SCHEMA_VERSION: i64 = 19;
 
-/// この版のキャッシュは、作り直さずに今の版へ移す。`books` の行は残し、`book_files` を足す。
-/// 0.3.0 の公開までに足す列や表は、この移行に足して 19 のままにする
+/// この版のキャッシュは、作り直さずに今の版へ移す。`books` の行は残し、`book_files` を足す
+/// (`apply_revisions` を最初から当てる)。0.3.0 の公開までに足す列や表は、`SCHEMA_REVISION` を
+/// 上げて足し、版は 19 のままにする
 const MIGRATED_FROM: i64 = 18;
 
 /// 本のファイル。1 冊 (`books` の 1 行) が複数のファイルを持てる。`books.epub_path` とその形式・
-/// 大きさ・更新時刻・指紋は、代表のファイルの値で、ここの同じファイルの行と同じ値を持つ。
-/// 代表を選び直しても、一覧の問い合わせは `books` だけを読めばよい。
+/// 大きさ・更新時刻・指紋は、代表のファイルの値で、ここの同じファイルの行と同じ値を持つ
+/// (`books.epub_path` は、同じ本の `book_files` に必ずある)。代表を選び直しても、一覧の問い合わせ
+/// は `books` だけを読めばよい。
 ///
-/// 1 つだけのファイルを持つ本の行は、`books` の挿入・更新・削除に合わせてトリガーが保つ。
-/// 複数のファイルを持つ本の行は、`book_files` を直接書く側 (走査・代表の選び直し) が保つ
+/// 行を書くのは `book_files.rs` の関数 (走査が呼ぶ `sync_primary`、代表の選び直し、指紋を残す
+/// `write_fingerprint`) だけで、SQL のトリガーは使わない。本を消すと、行も一緒に消える。
+/// 同じファイルが 2 冊の本にあってもよい (どちらの本も行を持ち、片方が奪われない)
 const BOOK_FILES_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS book_files (
-      path TEXT PRIMARY KEY,
-      book_id INTEGER NOT NULL,
+      book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      path TEXT NOT NULL,
       -- 'epub'・'cbz'・'txt'・'mobi'・'kfx'・'pdf'・'cbt' (scanner::Format::as_str)
       format TEXT NOT NULL,
       file_size INTEGER NOT NULL DEFAULT 0,
       -- books.epub_mtime と同じ (ミリ秒)
       mtime INTEGER NOT NULL DEFAULT 0,
-      fingerprint TEXT
+      fingerprint TEXT,
+      PRIMARY KEY (book_id, path)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_book_files_book ON book_files(book_id);
-
-    CREATE TRIGGER IF NOT EXISTS book_files_ai AFTER INSERT ON books BEGIN
-      INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
-      VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
-    END;
-    CREATE TRIGGER IF NOT EXISTS book_files_ad AFTER DELETE ON books BEGIN
-      DELETE FROM book_files WHERE book_id = OLD.id;
-    END;
-    -- ファイルが 1 つの本は、代表のファイルが替わっても行を入れ替えるだけでよい
-    CREATE TRIGGER IF NOT EXISTS book_files_au_single
-    AFTER UPDATE OF epub_path, format, file_size, epub_mtime, fingerprint ON books
-    WHEN (SELECT COUNT(*) FROM book_files WHERE book_id = NEW.id) <= 1 BEGIN
-      DELETE FROM book_files WHERE book_id = NEW.id;
-      INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
-      VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
-    END;
-    -- ファイルが複数ある本は、代表を選び直すときにも books が書き換わる。そのときは行に
-    -- 触らず、同じ代表のファイルの値が変わったときだけ、その行を合わせる
-    CREATE TRIGGER IF NOT EXISTS book_files_au_multi
-    AFTER UPDATE OF format, file_size, epub_mtime, fingerprint ON books
-    WHEN OLD.epub_path = NEW.epub_path
-         AND (SELECT COUNT(*) FROM book_files WHERE book_id = NEW.id) > 1 BEGIN
-      UPDATE book_files
-      SET format = NEW.format, file_size = NEW.file_size, mtime = NEW.epub_mtime,
-          fingerprint = NEW.fingerprint
-      WHERE path = NEW.epub_path;
-    END;
+    -- 記録のパスから本を引く (crate::moved_books)
+    CREATE INDEX IF NOT EXISTS idx_book_files_path ON book_files(path);
+    -- 同じ大きさのファイルだけを、指紋の候補にする
+    CREATE INDEX IF NOT EXISTS idx_book_files_size ON book_files(file_size);
 ";
+
+/// 版 19 の中の追加の番号。0.3.0 の公開までに版 19 へ足す変更は、この番号を 1 つ上げ、
+/// `apply_revisions` にその番号の分を足す。すでに版 19 で開いた開発中のキャッシュには、
+/// `meta` の `schema_revision` が前の番号であれば、足した分が 1 回ずつ当たる
+const SCHEMA_REVISION: i64 = 1;
+
+/// 番号 `from` より後の追加を、1 つずつ当てる
+fn apply_revisions(tx: &Connection, from: i64) -> rusqlite::Result<()> {
+    if from < 1 {
+        // 1: book_files を、外部キーを持つ今の形で作り直し、books から 1 冊 1 ファイルで入れる。
+        // 開発中に使っていたトリガーと古い表を捨てる。0.2.2 に戻したあとの上げ直しでも、0.2.2 は
+        // book_files を知らず消さないので、前に作った古い行が残っている (別の本の番号の行が
+        // 残る) ため、必ず作り直す
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS book_files_ai;
+             DROP TRIGGER IF EXISTS book_files_ad;
+             DROP TRIGGER IF EXISTS book_files_au_single;
+             DROP TRIGGER IF EXISTS book_files_au_multi;
+             DROP TABLE IF EXISTS book_files;",
+        )?;
+        tx.execute_batch(BOOK_FILES_SCHEMA)?;
+        rebuild_book_files(tx)?;
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_revision', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_REVISION.to_string()],
+    )?;
+    Ok(())
+}
+
+/// `book_files` を、`books` の代表のファイルだけ (1 冊 1 ファイル) から作り直す
+pub fn rebuild_book_files(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM book_files;
+         INSERT INTO book_files (book_id, path, format, file_size, mtime, fingerprint)
+         SELECT id, epub_path, format, file_size, epub_mtime, fingerprint FROM books;",
+    )
+}
+
+fn schema_revision(conn: &Connection) -> rusqlite::Result<i64> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS books (
@@ -477,19 +508,21 @@ fn restrict_permissions(path: &Path) {
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // スキーマの構築と user_version の更新を 1 つのトランザクションにまとめてあるので、
-    // 版が合っていれば表とトリガーがすべて揃っている
+    // 版が合っていれば表がすべて揃っている。版 19 の中の追加は、番号で 1 回ずつ当てる
     if current == SCHEMA_VERSION {
-        return Ok(());
+        let revision = schema_revision(conn)?;
+        if revision >= SCHEMA_REVISION {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        apply_revisions(&tx, revision)?;
+        return tx.commit();
     }
     let tx = conn.unchecked_transaction()?;
     if current == MIGRATED_FROM {
         // 作り直さずに移す。books の行はそのまま残し、1 冊 1 ファイルとして book_files を作る。
-        // 全冊を読み直さずに済む (2 万冊で数秒。NAS のライブラリでは読み直しは数十分以上)
-        tx.execute_batch(BOOK_FILES_SCHEMA)?;
-        tx.execute_batch(
-            "INSERT OR IGNORE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
-             SELECT epub_path, id, format, file_size, epub_mtime, fingerprint FROM books;",
-        )?;
+        // 全冊を読み直さずに済む
+        apply_revisions(&tx, 0)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         return tx.commit();
     }
@@ -517,6 +550,10 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     tx.execute_batch(DESCRIPTION_TRIGGER)?;
     tx.execute_batch(FTS_TRIGGERS)?;
     tx.execute_batch(ANNOTATION_TRIGGERS)?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_revision', ?1)",
+        [SCHEMA_REVISION.to_string()],
+    )?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
 }
@@ -564,6 +601,7 @@ fn clear_books(conn: &Connection) -> rusqlite::Result<()> {
         "DROP TRIGGER IF EXISTS books_ad;
          DROP TRIGGER IF EXISTS books_descriptions_ad;
          DELETE FROM book_descriptions;
+         DELETE FROM book_files;
          DELETE FROM books;
          DELETE FROM book_tags;
          DELETE FROM book_groups;
@@ -1246,9 +1284,8 @@ mod tests {
     fn make_v18(file: &std::path::Path) -> Connection {
         let conn = open(file).unwrap();
         conn.execute_batch(
-            "DROP TRIGGER book_files_ai; DROP TRIGGER book_files_ad;
-             DROP TRIGGER book_files_au_single; DROP TRIGGER book_files_au_multi;
-             DROP TABLE book_files;
+            "DROP TABLE book_files;
+             DELETE FROM meta WHERE key = 'schema_revision';
              PRAGMA user_version = 18;",
         )
         .unwrap();
@@ -1307,7 +1344,7 @@ mod tests {
                 ("/lib/b.cbz".into(), "cbz".into(), 33, 44, None),
             ]
         );
-        // 移したあとの books の挿入・削除にも、トリガーが効く
+        // 移したあとに本を消せば、ファイルの行も (外部キーの連鎖で) 消える
         conn.execute("DELETE FROM books WHERE path = '/lib/b.cbz'", [])
             .unwrap();
         let left: i64 = conn
@@ -1406,6 +1443,81 @@ mod tests {
                 .unwrap();
             assert_eq!(files, 1);
         }
+    }
+
+    fn files_of_cache(conn: &Connection) -> Vec<(i64, String)> {
+        let mut stmt = conn
+            .prepare("SELECT book_id, path FROM book_files ORDER BY book_id, path")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// 0.2.2 に戻して、また 0.3.0 に上げる。0.2.2 は `book_files` を知らないので、版 18 として作り
+    /// 直すときに消さず、外部キーも効かせない。残った古い行を、上げるときに捨てて作り直す
+    #[test]
+    fn going_back_to_the_old_app_and_up_again_rebuilds_the_file_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = open(&file).unwrap();
+            insert(&conn, "/lib/a", "A");
+            rebuild_book_files(&conn).unwrap();
+            assert_eq!(files_of_cache(&conn).len(), 1);
+        }
+        {
+            // 0.2.2: 外部キーは効かず、books の行は作り直され、book_files は残る。meta は新しくなる
+            let conn = open(&file).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM books;")
+                .unwrap();
+            insert(&conn, "/lib/b", "B");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key = 'schema_revision'; PRAGMA user_version = 18;",
+            )
+            .unwrap();
+            let stale: i64 = conn
+                .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stale, 1, "古い行が残っている");
+        }
+        let conn = open(&file).unwrap();
+        let rows = files_of_cache(&conn);
+        let expected: Vec<(i64, String)> = conn
+            .prepare("SELECT id, epub_path FROM books")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// 0.3.0 を出す前に版 19 へ足した分は、すでに 19 になっている開発中のキャッシュにも 1 回だけ当たる
+    #[test]
+    fn an_addition_to_version_19_is_applied_once_to_a_cache_already_at_19() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = open(&file).unwrap();
+            insert(&conn, "/lib/a", "A");
+            rebuild_book_files(&conn).unwrap();
+            // 版 19 だが、足す前の番号 (0) で作られたキャッシュ。ファイルの行は食い違っている
+            conn.execute_batch(
+                "DELETE FROM book_files; DELETE FROM meta WHERE key = 'schema_revision';",
+            )
+            .unwrap();
+        }
+        let conn = open(&file).unwrap();
+        assert_eq!(files_of_cache(&conn).len(), 1);
+        assert_eq!(schema_revision(&conn).unwrap(), SCHEMA_REVISION);
+        // 番号が合っていれば、もう当てない (消した行は戻らない)
+        conn.execute("DELETE FROM book_files", []).unwrap();
+        drop(conn);
+        let conn = open(&file).unwrap();
+        assert!(files_of_cache(&conn).is_empty());
     }
 
     #[test]

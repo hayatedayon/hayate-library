@@ -91,6 +91,66 @@ pub fn choose<'a>(files: &'a [File], order: &[Kind]) -> Option<&'a File> {
         .map(|(_, _, file)| file)
 }
 
+/// 本の代表のファイル (`books.epub_path` とその形式・大きさ・更新時刻・指紋) を、`book_files` に
+/// 写す。その本のほかの行は消す (走査は 1 冊に 1 つのファイルだけを見つけている)。
+/// `books` の行を書いたあとに、同じトランザクションで呼ぶ。`book_files` の行を作る・直すのは、
+/// これと [`reselect_primaries`]・[`write_fingerprint`] だけ
+pub fn sync_primary(conn: &Connection, book_id: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM book_files
+         WHERE book_id = ?1 AND path <> (SELECT epub_path FROM books WHERE id = ?1)",
+    )?
+    .execute([book_id])?;
+    conn.prepare_cached(
+        "INSERT INTO book_files (book_id, path, format, file_size, mtime, fingerprint)
+         SELECT id, epub_path, format, file_size, epub_mtime, fingerprint FROM books WHERE id = ?1
+         ON CONFLICT(book_id, path) DO UPDATE SET
+           format = excluded.format, file_size = excluded.file_size,
+           mtime = excluded.mtime, fingerprint = excluded.fingerprint",
+    )?
+    .execute([book_id])?;
+    Ok(())
+}
+
+/// 作った指紋を、そのファイルの行に残す。代表のファイルなら `books` にも残す。更新時刻と大きさが
+/// 引いたときと同じファイルにだけ当てる (読んでいる間に差し替えられたファイルに、前の指紋を
+/// 残さない)。残せたら true
+pub fn write_fingerprint(
+    conn: &Connection,
+    book_id: i64,
+    path: &str,
+    mtime: i64,
+    file_size: i64,
+    value: &str,
+) -> rusqlite::Result<bool> {
+    let in_files = conn
+        .prepare_cached(
+            "UPDATE book_files SET fingerprint = ?1
+             WHERE book_id = ?2 AND path = ?3 AND mtime = ?4 AND file_size = ?5",
+        )?
+        .execute(rusqlite::params![value, book_id, path, mtime, file_size])?;
+    conn.prepare_cached(
+        "UPDATE books SET fingerprint = ?1
+         WHERE id = ?2 AND epub_path = ?3 AND epub_mtime = ?4 AND file_size = ?5",
+    )?
+    .execute(rusqlite::params![value, book_id, path, mtime, file_size])?;
+    Ok(in_files > 0)
+}
+
+/// 本棚に、代表でないファイルがあるか (同じ本が複数のファイルを持つか)。複数のファイルを持つ本が
+/// 1 冊も無ければ、記録を代表に寄せる処理は要らない。数を比べるだけで、全冊は読まない
+pub fn any_book_has_other_files(conn: &Connection) -> bool {
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+    match (
+        count("SELECT COUNT(*) FROM book_files"),
+        count("SELECT COUNT(*) FROM books"),
+    ) {
+        (Ok(files), Ok(books)) => files != books,
+        // 数えられなければ、寄せる側に倒す (寄せて困ることは無い)
+        _ => true,
+    }
+}
+
 /// 代表が替わった本
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -242,14 +302,16 @@ mod tests {
             rusqlite::params![path, epub_path, format],
         )
         .unwrap();
-        conn.last_insert_rowid()
+        let id = conn.last_insert_rowid();
+        sync_primary(conn, id).unwrap();
+        id
     }
 
     fn add_file(conn: &Connection, book_id: i64, path: &str, format: &str) {
         conn.execute(
-            "INSERT INTO book_files (path, book_id, format, file_size, mtime)
+            "INSERT INTO book_files (book_id, path, format, file_size, mtime)
              VALUES (?1, ?2, ?3, 20, 7)",
-            rusqlite::params![path, book_id, format],
+            rusqlite::params![book_id, path, format],
         )
         .unwrap();
     }
@@ -273,8 +335,10 @@ mod tests {
             .collect()
     }
 
+    /// 走査の `sync_primary` が、1 つのファイルの本の行を本の行に合わせる。本を消せば、ファイルの
+    /// 行も (外部キーの連鎖で) 消える。`books.epub_path` は、いつも `book_files` にある
     #[test]
-    fn a_book_row_keeps_its_single_file_row_in_step() {
+    fn the_scanner_keeps_the_single_file_row_in_step_and_deleting_a_book_deletes_its_files() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
         let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
@@ -284,6 +348,7 @@ mod tests {
             [id],
         )
         .unwrap();
+        sync_primary(&conn, id).unwrap();
         assert_eq!(files_of(&conn, id), ["/lib/a/a.cbz"]);
         let fingerprint: Option<String> = conn
             .query_row(
@@ -293,9 +358,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fingerprint.as_deref(), Some("v1:x"));
+        assert_eq!(primary_is_always_a_file(&conn), 0);
         conn.execute("DELETE FROM books WHERE id = ?1", [id])
             .unwrap();
         assert!(files_of(&conn, id).is_empty());
+    }
+
+    /// 代表のパスが `book_files` に無い本の数
+    fn primary_is_always_a_file(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM books WHERE NOT EXISTS
+             (SELECT 1 FROM book_files WHERE book_id = books.id AND path = books.epub_path)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// 同じファイルが 2 冊の本にあっても、片方の行を奪わない (どちらの本も自分の行を持つ)
+    #[test]
+    fn a_path_shared_by_two_books_keeps_a_row_for_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let first = book(&conn, "/lib/a", "/lib/shared.epub", "epub");
+        let second = book(&conn, "/lib/b", "/lib/shared.epub", "epub");
+        assert_eq!(files_of(&conn, first), ["/lib/shared.epub"]);
+        assert_eq!(files_of(&conn, second), ["/lib/shared.epub"]);
+        assert_eq!(primary_is_always_a_file(&conn), 0);
+        // パスで引くと、番号の小さい本
+        assert_eq!(
+            crate::moved_books::representative_of(&conn, "/lib/shared.epub").as_deref(),
+            Some("/lib/shared.epub")
+        );
+        let owner: i64 = conn
+            .query_row(
+                "SELECT book_id FROM book_files WHERE path = '/lib/shared.epub' ORDER BY book_id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, first);
     }
 
     #[test]
@@ -379,31 +481,112 @@ mod tests {
         assert_eq!((shown.progress, shown.finished), (1.0, true));
     }
 
+    /// 指紋はファイルごとに残す。代表でないファイルの指紋は本の行に書かず、代表の指紋は両方に書く。
+    /// 読んでいる間にファイルが変わっていたら (更新時刻か大きさが合わない) 書かない
     #[test]
-    fn a_changed_primary_file_updates_only_its_own_row() {
+    fn a_fingerprint_is_written_to_the_row_of_the_file_that_was_read() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
         let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
         add_file(&conn, id, "/lib/a/a.mobi", "mobi");
-        conn.execute(
-            "UPDATE books SET fingerprint = 'v1:e', file_size = 99 WHERE id = ?1",
-            [id],
+        let of = |path: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT fingerprint FROM book_files WHERE path = ?1",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let in_books = || -> Option<String> {
+            conn.query_row("SELECT fingerprint FROM books WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert!(write_fingerprint(&conn, id, "/lib/a/a.mobi", 7, 20, "v1:m").unwrap());
+        assert_eq!(of("/lib/a/a.mobi").as_deref(), Some("v1:m"));
+        assert_eq!(of("/lib/a/a.epub"), None);
+        assert_eq!(in_books(), None);
+
+        // 合わない更新時刻・大きさでは書かない
+        assert!(!write_fingerprint(&conn, id, "/lib/a/a.epub", 6, 10, "v1:old").unwrap());
+        assert!(!write_fingerprint(&conn, id, "/lib/a/a.epub", 5, 11, "v1:old").unwrap());
+        assert_eq!(of("/lib/a/a.epub"), None);
+
+        assert!(write_fingerprint(&conn, id, "/lib/a/a.epub", 5, 10, "v1:e").unwrap());
+        assert_eq!(of("/lib/a/a.epub").as_deref(), Some("v1:e"));
+        assert_eq!(in_books().as_deref(), Some("v1:e"));
+    }
+
+    #[test]
+    fn the_cheap_check_for_other_files_follows_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        assert!(!any_book_has_other_files(&conn));
+        add_file(&conn, id, "/lib/a/a.mobi", "mobi");
+        assert!(any_book_has_other_files(&conn));
+    }
+
+    /// 走査で本が変わる・消える・動くとき、`book_files` は `books` と食い違わない
+    /// (`books.epub_path` はいつも `book_files` にあり、本を消せばファイルの行も消える)
+    #[test]
+    fn scanning_keeps_the_file_rows_in_step_when_books_change_move_and_go() {
+        use crate::test_support::{add_book, Env};
+        let env = Env::new();
+        let root = env.library("Books");
+        let alpha = add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let library = env.state.library();
+        let rows = |sql: &str| -> i64 {
+            library
+                .ingest_db
+                .lock()
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        let orphans = "SELECT COUNT(*) FROM books WHERE NOT EXISTS
+             (SELECT 1 FROM book_files WHERE book_id = books.id AND path = books.epub_path)";
+        assert_eq!(rows("SELECT COUNT(*) FROM book_files"), 2);
+        assert_eq!(rows(orphans), 0);
+
+        // ファイルが変わると、本の行の更新時刻と大きさが替わり、ファイルの行も同じになる
+        std::fs::write(
+            &alpha,
+            [crate::test_support::ZIP, b"Alpha, longer"].concat(),
         )
         .unwrap();
-        let (epub_size, mobi_size): (i64, i64) = (
-            conn.query_row(
-                "SELECT file_size FROM book_files WHERE path = '/lib/a/a.epub'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap(),
-            conn.query_row(
-                "SELECT file_size FROM book_files WHERE path = '/lib/a/a.mobi'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap(),
+        env.rescan();
+        assert_eq!(rows(orphans), 0);
+        assert_eq!(
+            rows(
+                "SELECT COUNT(*) FROM books JOIN book_files
+                  ON book_files.book_id = books.id AND book_files.path = books.epub_path
+                  WHERE book_files.file_size = books.file_size
+                    AND book_files.mtime = books.epub_mtime"
+            ),
+            2
         );
-        assert_eq!((epub_size, mobi_size), (99, 20));
+
+        // 本を消すと、ファイルの行も消える
+        std::fs::remove_dir_all(alpha.parent().unwrap()).unwrap();
+        env.rescan();
+        assert_eq!(rows("SELECT COUNT(*) FROM books"), 1);
+        assert_eq!(rows("SELECT COUNT(*) FROM book_files"), 1);
+        assert_eq!(rows(orphans), 0);
+
+        // 動かしたファイルは、新しいパスの行になり、古いパスの行は残らない
+        let beta = root.join("Test Author").join("Beta");
+        let moved = root.join("Test Author").join("Moved");
+        std::fs::rename(&beta, &moved).unwrap();
+        env.rescan();
+        assert_eq!(rows("SELECT COUNT(*) FROM book_files"), 1);
+        assert_eq!(
+            rows("SELECT COUNT(*) FROM book_files WHERE path LIKE '%/Moved/%'"),
+            1
+        );
+        assert_eq!(rows(orphans), 0);
     }
 }

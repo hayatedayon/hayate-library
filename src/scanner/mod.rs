@@ -346,6 +346,7 @@ pub fn scan_with_connection(
                                 },
                                 |r| r.get(0),
                             )?;
+                            crate::book_files::sync_primary(&tx, book_id)?;
                             db::replace_book_tags(&tx, book_id, &m.tags)?;
                             db::replace_book_description(&tx, book_id, &m.description)?;
                             if progress.updated == 0 {

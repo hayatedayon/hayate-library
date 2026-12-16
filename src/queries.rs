@@ -254,9 +254,11 @@ fn manual_finishes(
     only_path: Option<&str>,
 ) -> Vec<reading_log::Manual> {
     use rusqlite::OptionalExtension;
-    let Ok(mut select) =
-        conn.prepare_cached("SELECT title, fingerprint FROM books WHERE epub_path = ?1")
-    else {
+    let Ok(mut select) = conn.prepare_cached(
+        "SELECT books.title, book_files.fingerprint FROM book_files
+         JOIN books ON books.id = book_files.book_id WHERE book_files.path = ?1
+         ORDER BY book_files.book_id LIMIT 1",
+    ) else {
         return Vec::new();
     };
     reading_marks::load(&state.reading_marks_file)
@@ -368,7 +370,7 @@ pub(crate) fn finished_days_by_path(
     // 指紋を残してある本。読み終えた記録のある指紋だけを引く
     let mut by_fingerprint: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(mut select) =
-        conn.prepare("SELECT fingerprint, epub_path FROM books WHERE fingerprint IS NOT NULL")
+        conn.prepare("SELECT fingerprint, path FROM book_files WHERE fingerprint IS NOT NULL")
     {
         if let Ok(rows) = select.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?))) {
             for (fingerprint, path) in rows.flatten() {
@@ -426,7 +428,7 @@ fn find_book_with(
     };
     let conn = library.reader()?;
     conn.query_row(
-        "SELECT id FROM books WHERE epub_path = ?1",
+        "SELECT book_id FROM book_files WHERE path = ?1 ORDER BY book_id LIMIT 1",
         [&path],
         |row| row.get(0),
     )
@@ -582,6 +584,53 @@ mod tests {
             Some(env.id("Alpha"))
         );
         assert_eq!(find_book(&env.state, "path:/nowhere.epub").unwrap(), None);
+    }
+
+    /// 代表でないファイルも、指紋でもパスでも本として見つかる (統計の記録は、どのファイルの
+    /// ものでもよい)。指紋は読み取り専用の引きで残してあるものも、これから作るものも使う
+    #[test]
+    fn a_file_that_is_not_the_primary_is_found_as_its_book() {
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let mobi = std::path::Path::new(&epub).with_extension("mobi");
+        std::fs::write(&mobi, b"kindle-book").unwrap();
+        let mobi_path = mobi.to_string_lossy().into_owned();
+        {
+            let library = env.state.library();
+            library
+                .ingest_db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                     VALUES (?1, ?2, 'mobi', 11, 1)",
+                    rusqlite::params![id, mobi_path],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            find_book(&env.state, &format!("path:{mobi_path}")).unwrap(),
+            Some(id)
+        );
+        // 指紋の作り置きが無くても、大きさの合うファイルを読んで探し、作った指紋は残す
+        let fingerprint = crate::fingerprint::of_file(&mobi).unwrap();
+        assert_eq!(find_book(&env.state, &fingerprint).unwrap(), Some(id));
+        let library = env.state.library();
+        let stored =
+            crate::moved_books::stored_fingerprint(&library.reader().unwrap(), &mobi_path).unwrap();
+        assert_eq!(stored.fingerprint.as_deref(), Some(fingerprint.as_str()));
+        // 代表の行の指紋は、代表のファイルを読むまで付かない
+        assert_eq!(
+            crate::moved_books::stored_fingerprint(&library.reader().unwrap(), &epub)
+                .unwrap()
+                .fingerprint,
+            None
+        );
     }
 
     #[test]
