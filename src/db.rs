@@ -20,15 +20,19 @@ const SCHEMA_VERSION: i64 = 19;
 /// 上げて足し、版は 19 のままにする
 const MIGRATED_FROM: i64 = 18;
 
+/// 改訂 1 の `book_files` の DDL。**書き換えない**。改訂 2 以降で列や索引を足すときは、新しい
+/// 番号の `ALTER TABLE` などを `apply_revisions` に足す (この定数を最新の形に直すと、18 から
+/// 移したキャッシュで、改訂 1 のあとの改訂が同じ列を二重に足して開けなくなる)。
+///
 /// 本のファイル。1 冊 (`books` の 1 行) が複数のファイルを持てる。`books.epub_path` とその形式・
 /// 大きさ・更新時刻・指紋は、代表のファイルの値で、ここの同じファイルの行と同じ値を持つ
 /// (`books.epub_path` は、同じ本の `book_files` に必ずある)。代表を選び直しても、一覧の問い合わせ
 /// は `books` だけを読めばよい。
 ///
-/// 行を書くのは `book_files.rs` の関数 (走査が呼ぶ `sync_primary`、代表の選び直し、指紋を残す
+/// 行を書くのは `book_files.rs` の関数 (走査が呼ぶ `sync_files`、代表の選び直し、指紋を残す
 /// `write_fingerprint`) だけで、SQL のトリガーは使わない。本を消すと、行も一緒に消える。
 /// 同じファイルが 2 冊の本にあってもよい (どちらの本も行を持ち、片方が奪われない)
-const BOOK_FILES_SCHEMA: &str = "
+const REVISION_1_BOOK_FILES: &str = "
     CREATE TABLE IF NOT EXISTS book_files (
       book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
       path TEXT NOT NULL,
@@ -40,6 +44,11 @@ const BOOK_FILES_SCHEMA: &str = "
       fingerprint TEXT,
       PRIMARY KEY (book_id, path)
     ) WITHOUT ROWID;
+";
+
+/// 改訂 1 の `book_files` の索引。行を入れたあとに作る (入れる前に作ると、1 行ごとに索引も更新する)。
+/// 書き換えない
+const REVISION_1_BOOK_FILES_INDEXES: &str = "
     -- 記録のパスから本を引く (crate::moved_books)
     CREATE INDEX IF NOT EXISTS idx_book_files_path ON book_files(path);
     -- 同じ大きさのファイルだけを、指紋の候補にする
@@ -65,8 +74,9 @@ fn apply_revisions(tx: &Connection, from: i64) -> rusqlite::Result<()> {
              DROP TRIGGER IF EXISTS book_files_au_multi;
              DROP TABLE IF EXISTS book_files;",
         )?;
-        tx.execute_batch(BOOK_FILES_SCHEMA)?;
+        tx.execute_batch(REVISION_1_BOOK_FILES)?;
         rebuild_book_files(tx)?;
+        tx.execute_batch(REVISION_1_BOOK_FILES_INDEXES)?;
     }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_revision', ?1)
@@ -546,14 +556,11 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          DROP TABLE IF EXISTS meta;",
     )?;
     tx.execute_batch(SCHEMA)?;
-    tx.execute_batch(BOOK_FILES_SCHEMA)?;
     tx.execute_batch(DESCRIPTION_TRIGGER)?;
     tx.execute_batch(FTS_TRIGGERS)?;
     tx.execute_batch(ANNOTATION_TRIGGERS)?;
-    tx.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_revision', ?1)",
-        [SCHEMA_REVISION.to_string()],
-    )?;
+    // 作り直したキャッシュも、18 から移したキャッシュと同じ改訂を、同じ順に当てる
+    apply_revisions(&tx, 0)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
 }
@@ -1417,6 +1424,10 @@ mod tests {
         let files: i64 = conn
             .query_row("SELECT COUNT(*) FROM book_files", [], |r| r.get(0))
             .unwrap();
+        let size = |suffix: &str| {
+            std::fs::metadata(format!("{}{suffix}", file.display())).map_or(0, |m| m.len())
+        };
+        println!("MEASURE db_bytes={} wal_bytes={}", size(""), size("-wal"));
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let hwm = status
             .lines()
@@ -1493,6 +1504,117 @@ mod tests {
             .collect();
         assert_eq!(rows, expected);
         assert_eq!(rows.len(), 1);
+    }
+
+    /// 作り直したキャッシュと、18 から移したキャッシュは、表・索引・トリガーの定義まで同じ
+    #[test]
+    fn a_fresh_cache_and_a_migrated_one_have_the_same_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = |conn: &Connection| -> Vec<(String, String, String, Option<String>)> {
+            conn.prepare(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let fresh = open(&dir.path().join("fresh.db")).unwrap();
+        let migrated_file = dir.path().join("migrated.db");
+        drop(make_v18(&migrated_file));
+        let migrated = open(&migrated_file).unwrap();
+        assert_eq!(schema(&fresh), schema(&migrated));
+        assert_eq!(
+            schema_revision(&fresh).unwrap(),
+            schema_revision(&migrated).unwrap()
+        );
+    }
+
+    /// 3ed24db の形 (主キーが path、トリガーあり、番号なし) の版 19 のキャッシュも、上げ直すと
+    /// 今の形になる。トリガーは消え、行は books から作り直される
+    #[test]
+    fn a_cache_in_the_first_development_form_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = make_v18(&file);
+            conn.execute_batch(
+                "CREATE TABLE book_files (
+                   path TEXT PRIMARY KEY, book_id INTEGER NOT NULL, format TEXT NOT NULL,
+                   file_size INTEGER NOT NULL DEFAULT 0, mtime INTEGER NOT NULL DEFAULT 0,
+                   fingerprint TEXT) WITHOUT ROWID;
+                 CREATE INDEX idx_book_files_book ON book_files(book_id);
+                 CREATE TRIGGER book_files_ai AFTER INSERT ON books BEGIN
+                   INSERT OR REPLACE INTO book_files (path, book_id, format, file_size, mtime, fingerprint)
+                   VALUES (NEW.epub_path, NEW.id, NEW.format, NEW.file_size, NEW.epub_mtime, NEW.fingerprint);
+                 END;
+                 CREATE TRIGGER book_files_ad AFTER DELETE ON books BEGIN
+                   DELETE FROM book_files WHERE book_id = OLD.id;
+                 END;
+                 PRAGMA user_version = 19;",
+            )
+            .unwrap();
+            insert(&conn, "/lib/a", "A");
+            conn.execute(
+                "INSERT INTO book_files (path, book_id, format) VALUES ('/stale', 99, 'epub')",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&file).unwrap();
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'book_files_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 0);
+        let rows = files_of_cache(&conn);
+        let expected: Vec<(i64, String)> = conn
+            .prepare("SELECT id, epub_path FROM books")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(schema_revision(&conn).unwrap(), SCHEMA_REVISION);
+    }
+
+    /// 移行が途中で失敗したら、全部巻き戻る (版は 18 のまま、books は無傷、book_files は無い)
+    #[test]
+    fn a_failed_migration_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        {
+            let conn = make_v18(&file);
+            insert(&conn, "/lib/a", "A");
+            // 改訂 1 の途中 (索引の作成) で失敗させる
+            conn.execute_batch("CREATE TABLE idx_book_files_size (x)")
+                .unwrap();
+        }
+        assert!(open(&file).is_err());
+        let conn = Connection::open(&file).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 18);
+        let books: i64 = conn
+            .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(books, 1);
+        let has_files: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'book_files'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_files, 0);
     }
 
     /// 0.3.0 を出す前に版 19 へ足した分は、すでに 19 になっている開発中のキャッシュにも 1 回だけ当たる

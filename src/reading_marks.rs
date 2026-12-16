@@ -58,6 +58,18 @@ pub struct Mark {
     pub fingerprint: String,
 }
 
+impl Mark {
+    /// 同じ本の印が複数のファイルにあるときの、新しさの順。日時、同じなら外した印、
+    /// それでも同じなら状態の名前。大きいほうが採られる (端末の優先には依らない)
+    pub fn order_key(&self) -> (String, bool, String) {
+        (
+            self.set_at.clone(),
+            self.status.is_none(),
+            format!("{:?}", self.status),
+        )
+    }
+}
+
 impl Fingerprinted for Mark {
     fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -132,7 +144,7 @@ fn write_mark(
     let visible = std::iter::once(epub_path)
         .chain(siblings.iter().map(String::as_str))
         .filter_map(|key| books.get(key))
-        .max_by(|a, b| (&a.set_at, a.status.is_none()).cmp(&(&b.set_at, b.status.is_none())));
+        .max_by_key(|mark| mark.order_key());
     // 前に付けた日時より後にする (ほかの端末の時計が進んでいても、付け直しが負けないように)
     let now = stamp_after(now, visible.map_or("", |mark| mark.set_at.as_str()));
     // 見えている印が無い本の状態を外すのは、何もしないのと同じ

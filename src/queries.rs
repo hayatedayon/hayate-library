@@ -62,7 +62,7 @@ fn get_book_view_with(
     before_fingerprint: &mut dyn FnMut(&str),
 ) -> CommandResult<BookDetailView> {
     let library = state.library();
-    let (mut book, epub, stored) = {
+    let (mut book, epub, stored, visible_marks) = {
         let conn = library.reader()?;
         let mut book = library::get_book(&conn, id)
             .map_err(internal)?
@@ -74,13 +74,13 @@ fn get_book_view_with(
         let stored = epub
             .as_deref()
             .and_then(|path| moved_books::stored_fingerprint(&conn, path));
-        (book, epub, stored)
+        let visible_marks = visible_marks(state, &library, &conn);
+        (book, epub, stored, visible_marks)
     };
     let fingerprint = epub.as_deref().and_then(|path| {
         moved_books::complete_fingerprint(&library, path, stored.as_ref(), before_fingerprint)
     });
-    let reading_marks = reading_marks::load(&state.reading_marks_file);
-    let book_mark = epub.as_deref().and_then(|path| reading_marks.get(path));
+    let book_mark = epub.as_deref().and_then(|path| visible_marks.get(path));
     book.reading_mark = book_mark.and_then(|mark| mark.status);
     let sync = state.current_sync();
 
@@ -132,7 +132,7 @@ pub(crate) fn get_book(state: &AppState, id: i64) -> CommandResult<library::Book
     let epub = library::epub_path(&conn, id).map_err(internal)?;
     if let Some(epub) = &epub {
         // 表示のためだけに読む (ファイルは丸ごと置き換えて書くので、書きかけは読まない)
-        book.reading_mark = reading_marks::load(&state.reading_marks_file)
+        book.reading_mark = visible_marks(state, &library, &conn)
             .get(epub)
             .and_then(|mark| mark.status);
     }
@@ -250,6 +250,7 @@ fn merged_reading_with_hook(
 /// 数える。本の指紋は本棚に残してあるものか、付けたときに控えたもの。無ければパスで結ぶ
 fn manual_finishes(
     state: &AppState,
+    library: &crate::OpenLibrary,
     conn: &rusqlite::Connection,
     only_path: Option<&str>,
 ) -> Vec<reading_log::Manual> {
@@ -261,7 +262,7 @@ fn manual_finishes(
     ) else {
         return Vec::new();
     };
-    reading_marks::load(&state.reading_marks_file)
+    visible_marks(state, library, conn)
         .into_iter()
         .filter(|(path, mark)| {
             mark.status == Some(reading_marks::Status::Finished)
@@ -287,6 +288,20 @@ fn manual_finishes(
         .collect()
 }
 
+/// 手で付けた印を、本の代表のファイルの鍵に寄せた見え方で読む。詳細・統計・書き出しは、
+/// 取り込み (ingest) と同じこの見え方を使うので、別のファイルに新しい取り消しがあれば、
+/// 古い『読了』は数えない (`moved_books::marks_by_representative`)
+fn visible_marks(
+    state: &AppState,
+    library: &crate::OpenLibrary,
+    conn: &rusqlite::Connection,
+) -> reading_marks::Marks {
+    // 表示のためだけに読む (ファイルは丸ごと置き換えて書くので、書きかけは読まない)
+    let marks = reading_marks::load(&state.reading_marks_file);
+    let shelf = moved_books::Shelf::new(conn, library.path());
+    moved_books::marks_by_representative(&shelf, &marks)
+}
+
 /// 指紋の無い本の、手で付けた『読了』の鍵
 fn manual_key(path: &str) -> String {
     format!("path:{path}")
@@ -303,7 +318,7 @@ pub(crate) fn get_book_reading(state: &AppState, id: i64) -> CommandResult<BookR
             .map_err(internal)?
             .ok_or(UserError::new("bookNotFound"))?;
         let stored = moved_books::stored_fingerprint(&conn, &epub);
-        let manual = manual_finishes(state, &conn, Some(&epub));
+        let manual = manual_finishes(state, &library, &conn, Some(&epub));
         (epub, stored, manual)
     };
     // 本が移動していても、Reader の記録は指紋で結ぶ
@@ -340,7 +355,7 @@ fn get_reading_stats_with(
     let library = state.library();
     let manual = {
         let conn = library.reader()?;
-        manual_finishes(state, &conn, None)
+        manual_finishes(state, &library, &conn, None)
     };
     let sync = state.current_sync();
     let merged = merged_reading_with_hook(state, sync.as_ref(), &manual, None, after_log);
@@ -357,7 +372,7 @@ pub(crate) fn finished_days_by_path(
     conn: &rusqlite::Connection,
 ) -> std::collections::HashMap<String, Vec<String>> {
     use std::collections::HashMap;
-    let manual = manual_finishes(state, conn, None);
+    let manual = manual_finishes(state, library, conn, None);
     let merged = merged_reading(state, &manual, None);
     let wanted: Vec<_> = merged
         .iter()
@@ -367,11 +382,13 @@ pub(crate) fn finished_days_by_path(
     if wanted.is_empty() {
         return found;
     }
-    // 指紋を残してある本。読み終えた記録のある指紋だけを引く
+    // 指紋を残してあるファイル。読み終えた記録のある指紋だけを引く。パスは、そのファイルのある
+    // 本の代表のパスに写す (書き出しは本の代表のパスで引くので、代表でないファイルの読了日も落とさない)
     let mut by_fingerprint: HashMap<String, Vec<String>> = HashMap::new();
-    if let Ok(mut select) =
-        conn.prepare("SELECT fingerprint, path FROM book_files WHERE fingerprint IS NOT NULL")
-    {
+    if let Ok(mut select) = conn.prepare(
+        "SELECT book_files.fingerprint, books.epub_path FROM book_files
+         JOIN books ON books.id = book_files.book_id WHERE book_files.fingerprint IS NOT NULL",
+    ) {
         if let Ok(rows) = select.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?))) {
             for (fingerprint, path) in rows.flatten() {
                 if merged.contains_key(&fingerprint) {
@@ -382,7 +399,7 @@ pub(crate) fn finished_days_by_path(
     }
     let shelf = moved_books::Shelf::new(conn, library.path());
     for (key, totals) in wanted {
-        let paths = match key.strip_prefix("path:") {
+        let paths: Vec<String> = match key.strip_prefix("path:") {
             Some(path) => vec![path.to_string()],
             None => by_fingerprint
                 .get(key)
@@ -390,6 +407,7 @@ pub(crate) fn finished_days_by_path(
                 .unwrap_or_else(|| shelf.find(key).into_iter().collect()),
         };
         for path in paths {
+            let path = shelf.representative_of(&path).unwrap_or(path);
             found
                 .entry(path)
                 .or_default()
@@ -584,6 +602,77 @@ mod tests {
             Some(env.id("Alpha"))
         );
         assert_eq!(find_book(&env.state, "path:/nowhere.epub").unwrap(), None);
+    }
+
+    /// 詳細・統計・書き出しは、取り込みと同じ『いちばん新しい印』の見え方を通る。代表でないファイルに
+    /// だけ付けた『読了』も数え、別のファイルの新しい取り消しがあれば数えない
+    #[test]
+    fn detail_stats_and_export_see_the_newest_mark_across_the_files_of_a_book() {
+        use crate::reading_marks::{self, Status};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let mobi = epub.replace(".epub", ".mobi");
+        let library = env.state.library();
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', 5, 1)",
+                rusqlite::params![id, mobi],
+            )
+            .unwrap();
+        let file = &env.state.reading_marks_file;
+        let stats = || get_reading_stats(&env.state).unwrap().finishes.len();
+
+        // 代表でない MOBI の鍵にだけ『読了』がある
+        reading_marks::set(
+            file,
+            &mobi,
+            &[],
+            Some(Status::Finished),
+            String::new(),
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            get_book(&env.state, id).unwrap().reading_mark,
+            Some(Status::Finished)
+        );
+        assert_eq!(
+            get_book_view(&env.state, id).unwrap().book.reading_mark,
+            Some(Status::Finished)
+        );
+        assert_eq!(stats(), 1);
+        let conn = library.reader().unwrap();
+        let days = finished_days_by_path(&env.state, &library, &conn);
+        assert_eq!(days.get(&epub).map(Vec::len), Some(1), "{days:?}");
+        assert!(!days.contains_key(&mobi));
+        drop(conn);
+
+        // 代表の鍵に、あとから付けた取り消し: 古い『読了』は数えない (2 冊とも数えない)
+        reading_marks::set(
+            file,
+            &epub,
+            std::slice::from_ref(&mobi),
+            None,
+            String::new(),
+            "2026-01-02T00:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(get_book(&env.state, id).unwrap().reading_mark, None);
+        assert_eq!(
+            get_book_view(&env.state, id).unwrap().book.reading_mark,
+            None
+        );
+        assert_eq!(stats(), 0);
+        let conn = library.reader().unwrap();
+        assert!(finished_days_by_path(&env.state, &library, &conn).is_empty());
     }
 
     /// 代表でないファイルも、指紋でもパスでも本として見つかる (統計の記録は、どのファイルの
@@ -940,7 +1029,7 @@ mod tests {
         // 前の作り: 接続の鍵を持ったまま、手で付けた『読了』と、同期のフォルダの記録を足し合わせる
         let before = {
             let conn = library.reader().unwrap();
-            let manual = manual_finishes(&env.state, &conn, None);
+            let manual = manual_finishes(&env.state, &library, &conn, None);
             let merged = merged_reading(&env.state, &manual, None);
             reading_log::summarize(&merged)
         };

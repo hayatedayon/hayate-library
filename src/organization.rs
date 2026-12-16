@@ -693,7 +693,10 @@ mod tests {
             .unwrap();
             let changes = crate::book_files::reselect_primaries(
                 &conn,
-                &[crate::book_files::Kind::Mobi, crate::book_files::Kind::Epub],
+                &crate::book_files::Priority::with_kinds(&[
+                    crate::book_files::Kind::Mobi,
+                    crate::book_files::Kind::Epub,
+                ]),
             )
             .unwrap();
             assert_eq!(changes.len(), 1);
@@ -726,7 +729,11 @@ mod tests {
 
     /// この端末の優先を変えて、代表を選び直す
     fn prefer(env: &Env, lib: &OpenLibrary, order: &[crate::book_files::Kind]) {
-        crate::book_files::reselect_primaries(&lib.ingest_db.lock().unwrap(), order).unwrap();
+        crate::book_files::reselect_primaries(
+            &lib.ingest_db.lock().unwrap(),
+            &crate::book_files::Priority::with_kinds(order),
+        )
+        .unwrap();
         crate::ingest_reading_state(&env.state).unwrap();
     }
 
@@ -856,6 +863,46 @@ mod tests {
             after.books[&mobi].changes.favorite.as_ref().unwrap().value,
             None
         );
+    }
+
+    /// 同じ日時の記録が 2 つのファイルにあっても、どちらを代表にしている端末も同じに見える
+    /// (外した記録 → 大きい値)。評価・お気に入り・コレクションの全部
+    #[test]
+    fn equal_stamps_in_two_files_look_the_same_from_either_primary() {
+        use crate::book_organization::{BookRecord, Change};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let lib = env.state.library();
+        let epub = env.epub("Alpha");
+        let mobi = add_mobi(&lib, id, &epub);
+        fn change<T>(value: Option<T>) -> Change<T> {
+            Change {
+                value,
+                updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+            }
+        }
+        let mut records = storage::Records::default();
+        let mut on_epub = BookRecord::default();
+        on_epub.changes.favorite = Some(change(Some(true)));
+        on_epub.changes.rating = Some(change(Some(3)));
+        let mut on_mobi = BookRecord::default();
+        on_mobi.changes.favorite = Some(change(None));
+        on_mobi.changes.rating = Some(change(Some(5)));
+        records.books.insert(epub, on_epub);
+        records.books.insert(mobi, on_mobi);
+        let file = env.state.data_dir().join(storage::FILE_NAME);
+        storage::save(&file, &mut records).unwrap();
+
+        let mut seen = Vec::new();
+        for order in [&crate::book_files::DEFAULT_ORDER[..], &MOBI_FIRST[..]] {
+            prefer(&env, &lib, order);
+            let shown = for_book(&lib.reader().unwrap(), id).unwrap();
+            seen.push((shown.favorite, shown.rating));
+        }
+        assert_eq!(seen, [(false, Some(5)), (false, Some(5))]);
     }
 
     /// 複数のファイルを持つ本があっても、1 回の操作で組織のキャッシュ全体は作り直さない

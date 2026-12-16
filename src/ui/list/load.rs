@@ -498,6 +498,7 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap();
+        crate::test_support::register_files(&conn);
         conn
     }
 

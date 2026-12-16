@@ -130,12 +130,10 @@ pub(crate) fn ingest_reading_state_for(
             reading_marks::load(marks_file)
         }
     };
-    match moved_books::viewed_by_representative(&shelf, &marks, |mark| {
-        (mark.set_at.clone(), mark.status.is_none())
-    }) {
-        Some(viewed) => reading_marks::apply(&mut snapshot, &viewed),
-        None => reading_marks::apply(&mut snapshot, &marks),
-    }
+    reading_marks::apply(
+        &mut snapshot,
+        &moved_books::marks_by_representative(&shelf, &marks),
+    );
 
     let cache_current =
         organization::cache_matches(&conn, organization_stamp.as_deref()).map_err(internal)?;
@@ -386,7 +384,11 @@ mod tests {
         let epub = env.epub("Alpha");
         let library = env.state.library();
         let prefer = |order: &[Kind]| {
-            reselect_primaries(&library.ingest_db.lock().unwrap(), order).unwrap();
+            reselect_primaries(
+                &library.ingest_db.lock().unwrap(),
+                &crate::book_files::Priority::with_kinds(order),
+            )
+            .unwrap();
             ingest_reading_state(&env.state).unwrap();
         };
         library
@@ -413,6 +415,50 @@ mod tests {
         // 付け直せば、また見える
         set_reading_mark(&env.state, id, Some(Mark::Finished)).unwrap();
         assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+    }
+
+    /// まとめて印を付け外すとき (`set_reading_marks`) も、別のファイルに残った古い印に負けない
+    #[test]
+    fn a_batch_clear_beats_the_old_mark_on_another_file_of_the_book() {
+        use crate::book_files::{reselect_primaries, Kind, Priority};
+        let env = Env::new();
+        let root = env.library("Books");
+        add_book(&root, "Alpha", None);
+        add_book(&root, "Beta", None);
+        env.add_and_scan(&root);
+        let id = env.id("Alpha");
+        let epub = env.epub("Alpha");
+        let library = env.state.library();
+        library
+            .ingest_db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_files (book_id, path, format, file_size, mtime)
+                 VALUES (?1, ?2, 'mobi', 5, 1)",
+                rusqlite::params![id, epub.replace(".epub", ".mobi")],
+            )
+            .unwrap();
+        let prefer = |kinds: &[Kind]| {
+            reselect_primaries(
+                &library.ingest_db.lock().unwrap(),
+                &Priority::with_kinds(kinds),
+            )
+            .unwrap();
+            ingest_reading_state(&env.state).unwrap();
+        };
+        let both = all_books(&env, &["Alpha", "Beta"]);
+        set_reading_marks(&env.state, &library, &both, Some(Mark::Finished)).unwrap();
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+
+        prefer(&[Kind::Mobi, Kind::Epub]);
+        assert!(env.reading("Alpha").is_some_and(|r| r.finished));
+        set_reading_marks(&env.state, &library, &both, None).unwrap();
+        assert!(env.reading("Alpha").is_none());
+        assert!(env.reading("Beta").is_none());
+
+        prefer(&[Kind::Epub, Kind::Mobi]);
+        assert!(env.reading("Alpha").is_none());
     }
 
     #[test]

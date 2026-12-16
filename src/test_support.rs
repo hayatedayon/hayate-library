@@ -177,3 +177,30 @@ pub(crate) fn add_book(root: &Path, title: &str, series: Option<(&str, f64)>) ->
     fs::write(&epub, [ZIP, title.as_bytes()].concat()).unwrap();
     epub
 }
+
+/// テストが `books` に直接足した行を、走査と同じ道 (`book_files::sync_files`) で `book_files` にも入れる
+pub(crate) fn register_files(conn: &rusqlite::Connection) {
+    let books: Vec<(i64, String, String, i64, i64)> = conn
+        .prepare("SELECT id, epub_path, format, file_size, epub_mtime FROM books")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (id, path, format, file_size, mtime) in books {
+        crate::book_files::sync_files(
+            conn,
+            id,
+            &[crate::book_files::Found {
+                path,
+                format,
+                file_size,
+                mtime,
+            }],
+            &crate::book_files::Priority::default(),
+        )
+        .unwrap();
+    }
+}

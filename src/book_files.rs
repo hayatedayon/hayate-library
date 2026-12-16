@@ -17,7 +17,7 @@ use crate::scanner::Format;
 
 /// 代表を選ぶときに順位を付ける、ファイルの種類。形式の系統 (`Format`) より細かく、
 /// MOBI 系は拡張子で AZW3 と MOBI を分ける。`.kepub`・`.ibooks` は EPUB と同じ
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Epub,
     Comic,
@@ -41,6 +41,66 @@ pub const DEFAULT_ORDER: [Kind; 8] = [
     Kind::ComicTar,
     Kind::Text,
 ];
+
+/// 項目 (`Kind`) の中の拡張子の既定の順。EPUB は .epub → .kepub → .ibooks、KFX は
+/// .kfx → .kfx-zip → .azw8、MOBI は .mobi → .azw → .prc。ほかの項目は拡張子が 1 つ
+pub fn default_extensions(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Epub => &["epub", "kepub", "ibooks"],
+        Kind::Comic => &["cbz"],
+        Kind::Kfx => &["kfx", "kfx-zip", "azw8"],
+        Kind::Azw3 => &["azw3"],
+        Kind::Mobi => &["mobi", "azw", "prc"],
+        Kind::Pdf => &["pdf"],
+        Kind::ComicTar => &["cbt"],
+        Kind::Text => &["txt"],
+    }
+}
+
+/// 代表を選ぶ優先。項目の順 → 項目の中の拡張子の順 → パスの名前順で決める。
+/// 設定に持つ形は後で決めるので、選ぶ側は既定の順を引数で受け取る
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Priority {
+    /// 項目の順
+    pub kinds: Vec<Kind>,
+    /// 項目ごとの拡張子の順 (小文字、ドット無し)。無い項目は既定の順
+    pub extensions: BTreeMap<Kind, Vec<String>>,
+}
+
+impl Priority {
+    /// 項目の順だけを指定し、項目の中の拡張子の順は既定にする
+    pub fn with_kinds(kinds: &[Kind]) -> Self {
+        Self {
+            kinds: kinds.to_vec(),
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    /// `path` の拡張子の、項目の中での順位。順に無い拡張子は、あるものより後
+    fn extension_rank(&self, kind: Kind, path: &str) -> usize {
+        let extension = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match self.extensions.get(&kind) {
+            Some(order) => order
+                .iter()
+                .position(|e| *e == extension)
+                .unwrap_or(order.len()),
+            None => default_extensions(kind)
+                .iter()
+                .position(|e| *e == extension)
+                .unwrap_or(default_extensions(kind).len()),
+        }
+    }
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::with_kinds(&DEFAULT_ORDER)
+    }
+}
 
 impl Kind {
     /// `books.format` の値と、本のファイルのパスから
@@ -73,42 +133,119 @@ pub struct File {
     pub fingerprint: Option<String>,
 }
 
-/// 順番の中で先にある種類のファイルを代表にする。同じ種類が複数あるときはパスの昇順で先の
-/// もの (走査の順に依らず、いつも同じファイルになる)。順番に無い種類と、知らない形式の値の
-/// ファイルは、順番にある種類のファイルが無いときだけ、同じ規則で選ぶ
-pub fn choose<'a>(files: &'a [File], order: &[Kind]) -> Option<&'a File> {
+/// 優先で先にあるファイルを代表にする。項目の順、項目の中の拡張子の順の順に比べ、それでも
+/// 決まらない (同じ拡張子のファイルが 2 つ以上) ときは、パスの昇順で先のもの (走査の順にも
+/// 端末にも依らず、いつも同じファイルになる)。項目の順に無い項目と、知らない形式の値のファイルは、
+/// 順にある項目のファイルが無いときだけ、同じ規則で選ぶ
+pub fn choose<'a>(files: &'a [File], priority: &Priority) -> Option<&'a File> {
     files
         .iter()
         .filter_map(|file| {
             let format = Format::from_db(&file.format)?;
-            let rank = order
+            let kind = Kind::of(format, &file.path);
+            let rank = priority
+                .kinds
                 .iter()
-                .position(|kind| *kind == Kind::of(format, &file.path))
-                .unwrap_or(order.len());
-            Some((rank, &file.path, file))
+                .position(|k| *k == kind)
+                .unwrap_or(priority.kinds.len());
+            Some((
+                rank,
+                priority.extension_rank(kind, &file.path),
+                &file.path,
+                file,
+            ))
         })
-        .min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
-        .map(|(_, _, file)| file)
+        .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)))
+        .map(|(_, _, _, file)| file)
 }
 
-/// 本の代表のファイル (`books.epub_path` とその形式・大きさ・更新時刻・指紋) を、`book_files` に
-/// 写す。その本のほかの行は消す (走査は 1 冊に 1 つのファイルだけを見つけている)。
-/// `books` の行を書いたあとに、同じトランザクションで呼ぶ。`book_files` の行を作る・直すのは、
-/// これと [`reselect_primaries`]・[`write_fingerprint`] だけ
-pub fn sync_primary(conn: &Connection, book_id: i64) -> rusqlite::Result<()> {
+/// 走査が見つけたファイル
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub path: String,
+    pub format: String,
+    pub file_size: i64,
+    pub mtime: i64,
+}
+
+/// 走査が見つけたファイルの集合で、本の `book_files` の行を置き換え、代表を `order` で選び直して
+/// `books` に写す。見つからなくなったファイルの行は消し、見つかったファイルは行を足すか直す。
+/// 更新時刻と大きさが前と同じファイルは、残してある指紋を引き継ぎ、変わったファイルは捨てる。
+/// 走査が `books` の行を書いたあと (書いた行の代表は、走査が見つけたファイルの 1 つ) に、同じ
+/// トランザクションで呼ぶので、優先で選んでいた代表は、走査のあとも変わらない。
+/// `book_files` の行を作る・直すのは、これと [`reselect_primaries`]・[`write_fingerprint`] だけ
+pub fn sync_files(
+    conn: &Connection,
+    book_id: i64,
+    found: &[Found],
+    order: &Priority,
+) -> rusqlite::Result<()> {
+    let existing: BTreeMap<String, (i64, i64, Option<String>)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, mtime, file_size, fingerprint FROM book_files WHERE book_id = ?1",
+        )?;
+        let rows = stmt.query_map([book_id], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for path in existing.keys() {
+        if !found.iter().any(|file| &file.path == path) {
+            conn.prepare_cached("DELETE FROM book_files WHERE book_id = ?1 AND path = ?2")?
+                .execute(rusqlite::params![book_id, path])?;
+        }
+    }
+    let mut files = Vec::with_capacity(found.len());
+    for file in found {
+        let fingerprint = existing
+            .get(&file.path)
+            .filter(|(mtime, size, _)| *mtime == file.mtime && *size == file.file_size)
+            .and_then(|(_, _, fingerprint)| fingerprint.clone());
+        conn.prepare_cached(
+            "INSERT INTO book_files (book_id, path, format, file_size, mtime, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(book_id, path) DO UPDATE SET
+               format = excluded.format, file_size = excluded.file_size,
+               mtime = excluded.mtime, fingerprint = excluded.fingerprint",
+        )?
+        .execute(rusqlite::params![
+            book_id,
+            file.path,
+            file.format,
+            file.file_size,
+            file.mtime,
+            fingerprint
+        ])?;
+        files.push(File {
+            path: file.path.clone(),
+            format: file.format.clone(),
+            file_size: file.file_size,
+            mtime: file.mtime,
+            fingerprint,
+        });
+    }
+    // 選べなければ (知らない形式だけ)、走査が書いた代表のまま
+    if let Some(chosen) = choose(&files, order) {
+        set_primary(conn, book_id, chosen)?;
+    }
+    Ok(())
+}
+
+/// `books` の代表のファイルの列を、選んだファイルの値にする
+fn set_primary(conn: &Connection, book_id: i64, chosen: &File) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "DELETE FROM book_files
-         WHERE book_id = ?1 AND path <> (SELECT epub_path FROM books WHERE id = ?1)",
+        "UPDATE books SET epub_path = ?1, format = ?2, file_size = ?3, epub_mtime = ?4,
+                          fingerprint = ?5
+         WHERE id = ?6",
     )?
-    .execute([book_id])?;
-    conn.prepare_cached(
-        "INSERT INTO book_files (book_id, path, format, file_size, mtime, fingerprint)
-         SELECT id, epub_path, format, file_size, epub_mtime, fingerprint FROM books WHERE id = ?1
-         ON CONFLICT(book_id, path) DO UPDATE SET
-           format = excluded.format, file_size = excluded.file_size,
-           mtime = excluded.mtime, fingerprint = excluded.fingerprint",
-    )?
-    .execute([book_id])?;
+    .execute(rusqlite::params![
+        chosen.path,
+        chosen.format,
+        chosen.file_size,
+        chosen.mtime,
+        chosen.fingerprint,
+        book_id
+    ])?;
     Ok(())
 }
 
@@ -137,18 +274,17 @@ pub fn write_fingerprint(
     Ok(in_files > 0)
 }
 
-/// 本棚に、代表でないファイルがあるか (同じ本が複数のファイルを持つか)。複数のファイルを持つ本が
-/// 1 冊も無ければ、記録を代表に寄せる処理は要らない。数を比べるだけで、全冊は読まない
+/// 本棚に、複数のファイルを持つ本があるか。1 冊も無ければ、記録を代表に寄せる処理は要らない。
+/// 主キーの並び (本の番号順) を 1 回たどり、同じ本の 2 行目が見つかれば止める。無いと答えるときは、
+/// 全行をたどる (2 万冊で 1 ミリ秒ほどの見込みだが、測っていない)
 pub fn any_book_has_other_files(conn: &Connection) -> bool {
-    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
-    match (
-        count("SELECT COUNT(*) FROM book_files"),
-        count("SELECT COUNT(*) FROM books"),
-    ) {
-        (Ok(files), Ok(books)) => files != books,
-        // 数えられなければ、寄せる側に倒す (寄せて困ることは無い)
-        _ => true,
-    }
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM book_files GROUP BY book_id HAVING COUNT(*) > 1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    // 引けなければ、寄せる側に倒す (寄せて困ることは無い)
+    .unwrap_or(true)
 }
 
 /// 代表が替わった本
@@ -164,7 +300,7 @@ pub struct Change {
 ///
 /// 一覧に出す題名・著者・表紙は代表を替えても変えない (本のフォルダの書誌と表紙はどのファイルでも
 /// 同じ。ファイルごとに書誌が違う本は、まとめる側がファイルごとの書誌を持ってから扱う)
-pub fn reselect_primaries(conn: &Connection, order: &[Kind]) -> rusqlite::Result<Vec<Change>> {
+pub fn reselect_primaries(conn: &Connection, order: &Priority) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.unchecked_transaction()?;
     let mut by_book: BTreeMap<i64, Vec<File>> = BTreeMap::new();
     {
@@ -199,19 +335,7 @@ pub fn reselect_primaries(conn: &Connection, order: &[Kind]) -> rusqlite::Result
         if current == chosen.path {
             continue;
         }
-        tx.execute(
-            "UPDATE books SET epub_path = ?1, format = ?2, file_size = ?3, epub_mtime = ?4,
-                              fingerprint = ?5
-             WHERE id = ?6",
-            rusqlite::params![
-                chosen.path,
-                chosen.format,
-                chosen.file_size,
-                chosen.mtime,
-                chosen.fingerprint,
-                book_id
-            ],
-        )?;
+        set_primary(&tx, book_id, chosen)?;
         changes.push(Change {
             book_id,
             old_path: current,
@@ -241,7 +365,7 @@ mod tests {
         }
     }
 
-    fn picked(files: &[File], order: &[Kind]) -> Option<String> {
+    fn picked(files: &[File], order: &Priority) -> Option<String> {
         choose(files, order).map(|f| f.path.clone())
     }
 
@@ -254,17 +378,29 @@ mod tests {
             file("/b/x.kfx", "kfx"),
             file("/b/x.epub", "epub"),
         ];
-        assert_eq!(picked(&files, &DEFAULT_ORDER).unwrap(), "/b/x.epub");
-        assert_eq!(picked(&files[..4], &DEFAULT_ORDER).unwrap(), "/b/x.kfx");
-        assert_eq!(picked(&files[..3], &DEFAULT_ORDER).unwrap(), "/b/x.azw3");
-        assert_eq!(picked(&files[..2], &DEFAULT_ORDER).unwrap(), "/b/x.mobi");
-        assert_eq!(picked(&files[..1], &DEFAULT_ORDER).unwrap(), "/b/x.pdf");
+        assert_eq!(picked(&files, &Priority::default()).unwrap(), "/b/x.epub");
+        assert_eq!(
+            picked(&files[..4], &Priority::default()).unwrap(),
+            "/b/x.kfx"
+        );
+        assert_eq!(
+            picked(&files[..3], &Priority::default()).unwrap(),
+            "/b/x.azw3"
+        );
+        assert_eq!(
+            picked(&files[..2], &Priority::default()).unwrap(),
+            "/b/x.mobi"
+        );
+        assert_eq!(
+            picked(&files[..1], &Priority::default()).unwrap(),
+            "/b/x.pdf"
+        );
     }
 
     #[test]
     fn kepub_and_ibooks_rank_as_epub() {
         let files = [file("/b/x.pdf", "pdf"), file("/b/x.kepub", "epub")];
-        assert_eq!(picked(&files, &DEFAULT_ORDER).unwrap(), "/b/x.kepub");
+        assert_eq!(picked(&files, &Priority::default()).unwrap(), "/b/x.kepub");
     }
 
     #[test]
@@ -272,27 +408,80 @@ mod tests {
         let a = file("/b/a.epub", "epub");
         let b = file("/b/b.epub", "epub");
         assert_eq!(
-            picked(&[a.clone(), b.clone()], &DEFAULT_ORDER).unwrap(),
+            picked(&[a.clone(), b.clone()], &Priority::default()).unwrap(),
             "/b/a.epub"
         );
-        assert_eq!(picked(&[b, a], &DEFAULT_ORDER).unwrap(), "/b/a.epub");
+        assert_eq!(picked(&[b, a], &Priority::default()).unwrap(), "/b/a.epub");
     }
 
     #[test]
     fn a_custom_order_changes_the_choice_and_missing_kinds_come_last() {
         let files = [file("/b/x.epub", "epub"), file("/b/x.pdf", "pdf")];
         assert_eq!(
-            picked(&files, &[Kind::Pdf, Kind::Epub]).unwrap(),
+            picked(&files, &Priority::with_kinds(&[Kind::Pdf, Kind::Epub])).unwrap(),
             "/b/x.pdf"
         );
-        assert_eq!(picked(&files, &[Kind::Pdf]).unwrap(), "/b/x.pdf");
-        assert_eq!(picked(&files, &[Kind::Mobi]).unwrap(), "/b/x.epub");
+        assert_eq!(
+            picked(&files, &Priority::with_kinds(&[Kind::Pdf])).unwrap(),
+            "/b/x.pdf"
+        );
+        assert_eq!(
+            picked(&files, &Priority::with_kinds(&[Kind::Mobi])).unwrap(),
+            "/b/x.epub"
+        );
     }
 
     #[test]
     fn files_of_an_unknown_format_are_never_chosen() {
         let files = [file("/b/x.zzz", "zzz")];
-        assert_eq!(picked(&files, &DEFAULT_ORDER), None);
+        assert_eq!(picked(&files, &Priority::default()), None);
+    }
+
+    /// 項目の順 → 項目の中の拡張子の順 → パスの名前順で決まる
+    #[test]
+    fn the_extension_order_inside_an_item_comes_before_the_path() {
+        let d = Priority::default();
+        // EPUB: .epub → .kepub → .ibooks
+        let epubs = [
+            file("/b/a.ibooks", "epub"),
+            file("/b/a.kepub", "epub"),
+            file("/b/z.epub", "epub"),
+        ];
+        assert_eq!(picked(&epubs, &d).unwrap(), "/b/z.epub");
+        assert_eq!(picked(&epubs[..2], &d).unwrap(), "/b/a.kepub");
+        // KFX: .kfx → .kfx-zip → .azw8
+        let kfx = [file("/b/a.azw8", "kfx"), file("/b/b.kfx-zip", "kfx")];
+        assert_eq!(picked(&kfx, &d).unwrap(), "/b/b.kfx-zip");
+        // MOBI: .mobi → .azw → .prc。AZW3 は別の項目 (MOBI より先)
+        let mobi = [
+            file("/b/a.prc", "mobi"),
+            file("/b/b.azw", "mobi"),
+            file("/b/c.mobi", "mobi"),
+        ];
+        assert_eq!(picked(&mobi, &d).unwrap(), "/b/c.mobi");
+        assert_eq!(picked(&mobi[..2], &d).unwrap(), "/b/b.azw");
+        // 拡張子の大小は区別しない。項目の順は拡張子の順より先
+        let mixed = [file("/b/a.EPUB", "epub"), file("/b/a.kfx", "kfx")];
+        assert_eq!(picked(&mixed, &d).unwrap(), "/b/a.EPUB");
+        // それでも決まらない (同じ拡張子) ときはパスの名前順の先頭
+        let same = [file("/b/y.epub", "epub"), file("/b/x.epub", "epub")];
+        assert_eq!(picked(&same, &d).unwrap(), "/b/x.epub");
+        // 順に無い拡張子は、順にある拡張子より後
+        let unlisted = [file("/b/a.epubx", "epub"), file("/b/z.ibooks", "epub")];
+        assert_eq!(picked(&unlisted, &d).unwrap(), "/b/z.ibooks");
+    }
+
+    /// 項目の中の拡張子の順は、引数で替えられる
+    #[test]
+    fn the_extension_order_can_be_given() {
+        let mut priority = Priority::default();
+        priority.extensions.insert(
+            Kind::Epub,
+            vec!["ibooks".into(), "kepub".into(), "epub".into()],
+        );
+        let files = [file("/b/a.epub", "epub"), file("/b/a.kepub", "epub")];
+        assert_eq!(picked(&files, &priority).unwrap(), "/b/a.kepub");
+        assert_eq!(picked(&files, &Priority::default()).unwrap(), "/b/a.epub");
     }
 
     fn book(conn: &Connection, path: &str, epub_path: &str, format: &str) -> i64 {
@@ -303,8 +492,28 @@ mod tests {
         )
         .unwrap();
         let id = conn.last_insert_rowid();
-        sync_primary(conn, id).unwrap();
+        sync_files(
+            conn,
+            id,
+            &[Found {
+                path: epub_path.into(),
+                format: format.into(),
+                file_size: 10,
+                mtime: 5,
+            }],
+            &Priority::default(),
+        )
+        .unwrap();
         id
+    }
+
+    fn found(path: &str, format: &str, file_size: i64, mtime: i64) -> Found {
+        Found {
+            path: path.into(),
+            format: format.into(),
+            file_size,
+            mtime,
+        }
     }
 
     fn add_file(conn: &Connection, book_id: i64, path: &str, format: &str) {
@@ -335,33 +544,95 @@ mod tests {
             .collect()
     }
 
-    /// 走査の `sync_primary` が、1 つのファイルの本の行を本の行に合わせる。本を消せば、ファイルの
-    /// 行も (外部キーの連鎖で) 消える。`books.epub_path` は、いつも `book_files` にある
+    /// 走査の `sync_files` が、見つけたファイルの集合で行を置き換える。本を消せば、ファイルの行も
+    /// (外部キーの連鎖で) 消える。`books.epub_path` は、いつも `book_files` にある
     #[test]
-    fn the_scanner_keeps_the_single_file_row_in_step_and_deleting_a_book_deletes_its_files() {
+    fn the_scanner_replaces_the_rows_with_the_files_it_found_and_deleting_a_book_deletes_its_files()
+    {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
         let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
         assert_eq!(files_of(&conn, id), ["/lib/a/a.epub"]);
+        assert!(write_fingerprint(&conn, id, "/lib/a/a.epub", 5, 10, "v1:x").unwrap());
+        // 走査が別のファイルを見つけたら、前のファイルの行は消える
         conn.execute(
-            "UPDATE books SET epub_path = '/lib/a/a.cbz', format = 'cbz', fingerprint = 'v1:x' WHERE id = ?1",
+            "UPDATE books SET epub_path = '/lib/a/a.cbz', format = 'cbz' WHERE id = ?1",
             [id],
         )
         .unwrap();
-        sync_primary(&conn, id).unwrap();
+        sync_files(
+            &conn,
+            id,
+            &[found("/lib/a/a.cbz", "cbz", 10, 5)],
+            &Priority::default(),
+        )
+        .unwrap();
         assert_eq!(files_of(&conn, id), ["/lib/a/a.cbz"]);
-        let fingerprint: Option<String> = conn
-            .query_row(
-                "SELECT fingerprint FROM book_files WHERE book_id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(fingerprint.as_deref(), Some("v1:x"));
+        assert_eq!(primary(&conn, id).0, "/lib/a/a.cbz");
         assert_eq!(primary_is_always_a_file(&conn), 0);
         conn.execute("DELETE FROM books WHERE id = ?1", [id])
             .unwrap();
         assert!(files_of(&conn, id).is_empty());
+    }
+
+    /// 代表を選び直した本を走査がもう一度見つけても、見つけたファイルがそろっていれば、選んだ
+    /// 代表のままで、ほかのファイルの行も消えない。見つからなくなったファイルの行だけが消える。
+    /// 指紋は、更新時刻と大きさが同じファイルだけ引き継ぐ
+    #[test]
+    fn a_rescan_keeps_the_chosen_primary_and_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let id = book(&conn, "/lib/a", "/lib/a/a.epub", "epub");
+        add_file(&conn, id, "/lib/a/a.mobi", "mobi");
+        let order = Priority::with_kinds(&[Kind::Mobi, Kind::Epub]);
+        reselect_primaries(&conn, &order).unwrap();
+        assert_eq!(primary(&conn, id).0, "/lib/a/a.mobi");
+        assert!(write_fingerprint(&conn, id, "/lib/a/a.mobi", 7, 20, "v1:m").unwrap());
+
+        // 走査の書き込み: 本の行は、見つけた最初のファイルに戻る
+        let rescan = |files: &[Found]| {
+            conn.execute(
+                "UPDATE books SET epub_path = '/lib/a/a.epub', format = 'epub',
+                                  file_size = 10, epub_mtime = 5, fingerprint = NULL WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+            sync_files(&conn, id, files, &order).unwrap();
+        };
+        let both = [
+            found("/lib/a/a.epub", "epub", 10, 5),
+            found("/lib/a/a.mobi", "mobi", 20, 7),
+        ];
+        rescan(&both);
+        assert_eq!(files_of(&conn, id), ["/lib/a/a.epub", "/lib/a/a.mobi"]);
+        assert_eq!(
+            primary(&conn, id),
+            ("/lib/a/a.mobi".into(), "mobi".into(), 20, 7)
+        );
+        let fingerprint: Option<String> = conn
+            .query_row("SELECT fingerprint FROM books WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fingerprint.as_deref(), Some("v1:m"));
+
+        // 更新時刻の変わったファイルの指紋は捨てる
+        rescan(&[
+            found("/lib/a/a.epub", "epub", 10, 5),
+            found("/lib/a/a.mobi", "mobi", 20, 8),
+        ]);
+        let fingerprint: Option<String> = conn
+            .query_row("SELECT fingerprint FROM books WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fingerprint, None);
+
+        // MOBI が見つからなくなれば、その行は消え、代表は EPUB になる
+        rescan(&[found("/lib/a/a.epub", "epub", 10, 5)]);
+        assert_eq!(files_of(&conn, id), ["/lib/a/a.epub"]);
+        assert_eq!(primary(&conn, id).0, "/lib/a/a.epub");
+        assert_eq!(primary_is_always_a_file(&conn), 0);
     }
 
     /// 代表のパスが `book_files` に無い本の数
@@ -409,7 +680,7 @@ mod tests {
         let single = book(&conn, "/lib/b", "/lib/b/b.pdf", "pdf");
 
         // 既定の順なら EPUB のまま。何も替わらない
-        assert!(reselect_primaries(&conn, &DEFAULT_ORDER)
+        assert!(reselect_primaries(&conn, &Priority::default())
             .unwrap()
             .is_empty());
 
@@ -418,7 +689,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let order = [Kind::Mobi, Kind::Epub];
+        let order = Priority::with_kinds(&[Kind::Mobi, Kind::Epub]);
         let changes = reselect_primaries(&conn, &order).unwrap();
         assert_eq!(
             changes,
@@ -446,7 +717,7 @@ mod tests {
             .unwrap();
         assert_eq!(stamps, 0);
         // 戻すと元の代表に戻る (優先を切り替えて戻しても、ファイルの行は増えも減りもしない)
-        let back = reselect_primaries(&conn, &DEFAULT_ORDER).unwrap();
+        let back = reselect_primaries(&conn, &Priority::default()).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(primary(&conn, id).0, "/lib/a/a.epub");
         assert_eq!(files_of(&conn, id).len(), 2);
@@ -476,7 +747,7 @@ mod tests {
         let shown = reading(&conn).unwrap();
         assert_eq!((shown.progress, shown.finished), (0.25, false));
 
-        reselect_primaries(&conn, &[Kind::Mobi, Kind::Epub]).unwrap();
+        reselect_primaries(&conn, &Priority::with_kinds(&[Kind::Mobi, Kind::Epub])).unwrap();
         let shown = reading(&conn).unwrap();
         assert_eq!((shown.progress, shown.finished), (1.0, true));
     }

@@ -346,7 +346,19 @@ pub fn scan_with_connection(
                                 },
                                 |r| r.get(0),
                             )?;
-                            crate::book_files::sync_primary(&tx, book_id)?;
+                            // 代表は、走査のあとも優先の順で選ぶ (今は 1 冊に 1 つのファイルだけを
+                            // 見つける)
+                            crate::book_files::sync_files(
+                                &tx,
+                                book_id,
+                                &[crate::book_files::Found {
+                                    path: row.epub_path.clone(),
+                                    format: row.format.as_str().to_string(),
+                                    file_size: row.file_size,
+                                    mtime: row.epub_mtime,
+                                }],
+                                &crate::book_files::Priority::default(),
+                            )?;
                             db::replace_book_tags(&tx, book_id, &m.tags)?;
                             db::replace_book_description(&tx, book_id, &m.description)?;
                             if progress.updated == 0 {
@@ -1825,8 +1837,23 @@ mod tests {
         let conn = db::open(&data.path().join("t.db")).unwrap();
         let dir = make_book(lib.path(), "One (1)", &opf("One", ""));
         scan(&conn, lib.path());
-        conn.execute("UPDATE books SET fingerprint = 'v1:8:0000000000000000'", [])
+        // 指紋は、本番と同じ道 (ファイルの行と本の行に書く) で残す
+        let (id, path, mtime, size): (i64, String, i64, i64) = conn
+            .query_row(
+                "SELECT id, epub_path, epub_mtime, file_size FROM books",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .unwrap();
+        assert!(crate::book_files::write_fingerprint(
+            &conn,
+            id,
+            &path,
+            mtime,
+            size,
+            "v1:8:0000000000000000"
+        )
+        .unwrap());
 
         // metadata.opf だけが変わった: 本のファイルは同じなので指紋は残る
         std::thread::sleep(std::time::Duration::from_millis(20));
