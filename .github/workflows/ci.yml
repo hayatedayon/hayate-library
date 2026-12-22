@@ -141,7 +141,7 @@ jobs:
       # コミットが孤立する (zizmor の impostor-commit)。master のコミットで固定し、toolchain を入力で
       # 渡す (`@stable` と同じ)。上げるときは master の先頭のコミットにする。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: clippy, rustfmt
@@ -240,7 +240,7 @@ jobs:
       # Cargo.toml の rust-version と揃える。
       # dtolnay/rust-toolchain は master のコミットで固定する (理由は ci.yml の Install Rust toolchain)。
       - name: Install Rust 1.96
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: '1.96'
 
@@ -304,7 +304,7 @@ jobs:
 
       # dtolnay/rust-toolchain は master のコミットで固定する (理由は ci.yml の Install Rust toolchain)。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
